@@ -6,6 +6,8 @@
 //!             device-address capable (every Buffer).
 //!   dmabuf  — device-local, exportable as a dma-buf fd (images handed to the
 //!             compositor or other processes).
+//!   imported — someone else's dma-buf (e.g. a screencast frame) bound to our
+//!             image; the memory is theirs, the VkDeviceMemory handle ours.
 //!
 //! Every allocation is currently dedicated (one VkDeviceMemory per resource) — the
 //! NVIDIA-preferred path for images and the only legal one for exported dmabufs.
@@ -17,7 +19,7 @@ const std = @import("std");
 const vk = @import("vulkan");
 const SpinLock = @import("sys").SpinLock;
 
-pub const Kind = enum { device, mapped, dmabuf };
+pub const Kind = enum { device, mapped, dmabuf, imported };
 
 pub const Allocation = struct {
     memory: vk.DeviceMemory,
@@ -48,6 +50,7 @@ pub fn deinit(self: *Memory) void {
 fn properties(kind: Kind) vk.MemoryPropertyFlags {
     return switch (kind) {
         .device, .dmabuf => .{ .device_local = true },
+        .imported => .{},
         .mapped => .{ .device_local = true, .host_visible = true, .host_coherent = true },
     };
 }
@@ -91,6 +94,7 @@ fn allocate(self: *Memory, req: vk.MemoryRequirements, kind: Kind, dedicated: vk
         .device => null,
         .mapped => &flags,
         .dmabuf => &exp,
+        .imported => unreachable,
     };
     const memory = try self.device.allocateMemory(&.{
         .p_next = &ded,
@@ -113,6 +117,29 @@ pub fn free(self: *Memory, a: Allocation) void {
     const s = self.stats.getPtr(a.kind);
     s.count -= 1;
     s.bytes -= a.size;
+}
+
+/// Bind an external dma-buf (`fd`, not consumed: dup'd for Vulkan) to `handle`.
+pub fn importDmabuf(self: *Memory, handle: vk.Image, fd: std.posix.fd_t) !Allocation {
+    const req = self.device.getImageMemoryRequirements(handle);
+    var fd_props: vk.MemoryFdPropertiesKHR = .{ .memory_type_bits = 0 };
+    try self.device.getMemoryFdPropertiesKHR(.{ .dma_buf_ext = true }, fd, &fd_props);
+    const dup: std.posix.fd_t = @intCast(std.os.linux.fcntl(fd, std.os.linux.F.DUPFD_CLOEXEC, 3));
+    const import: vk.ImportMemoryFdInfoKHR = .{ .handle_type = .{ .dma_buf_ext = true }, .fd = dup }; // Vulkan owns `dup` on success
+    const ded: vk.MemoryDedicatedAllocateInfo = .{ .p_next = &import, .image = handle };
+    const memory = try self.device.allocateMemory(&.{
+        .p_next = &ded,
+        .allocation_size = req.size,
+        .memory_type_index = self.typeIndex(req.memory_type_bits & fd_props.memory_type_bits, .imported),
+    }, null);
+    errdefer self.device.freeMemory(memory, null);
+    try self.device.bindImageMemory(handle, memory, 0);
+    self.lock.lock();
+    defer self.lock.unlock();
+    const s = self.stats.getPtr(.imported);
+    s.count += 1;
+    s.bytes += req.size;
+    return .{ .memory = memory, .size = req.size, .kind = .imported };
 }
 
 /// New dma-buf fd for an allocation of kind `.dmabuf`. Caller owns it.

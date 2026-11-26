@@ -15,6 +15,8 @@ pub const extensions = [_][*:0]const u8{
     vk.device_extensions.nv_optical_flow.name,
     vk.device_extensions.khr_external_memory_fd.name,
     vk.device_extensions.ext_external_memory_dma_buf.name,
+    // Imported dmabufs (screencast frames) are acquired from their producer's queue.
+    vk.device_extensions.ext_queue_family_foreign.name,
     vk.device_extensions.ext_image_drm_format_modifier.name,
     vk.device_extensions.ext_physical_device_drm.name,
     vk.device_extensions.khr_external_semaphore_fd.name,

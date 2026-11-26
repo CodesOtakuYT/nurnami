@@ -9,6 +9,8 @@
 //!               transfer (video decode targets, multi-planar YUV).
 //!   dmabuf    — DRM-format-modifier tiling (driver picks one of the modifiers),
 //!               `.dmabuf` memory, exported fd + plane layout for zero-copy handoff.
+//!   import    — someone else's dma-buf (fd + modifier + plane layouts), e.g. a
+//!               screencast frame: our image over their memory, zero copy.
 //! `device` and `dmabuf` images get their first layout transition on the GPU:
 //! `initBarrier` records it on first use (see `needs_init`).
 //! Multi-planar formats get no default view; use `Heap.plane` for per-plane views.
@@ -41,6 +43,14 @@ pub const Tiling = union(enum) {
     device,
     /// Export as dma-buf with one of these DRM format modifiers.
     dmabuf: []const u64,
+    import: Import,
+};
+
+pub const Import = struct {
+    fd: std.posix.fd_t,
+    modifier: u64,
+    /// Per memory plane: offset and row pitch.
+    planes: []const struct { offset: u64, stride: u64 },
 };
 
 pub const Desc = struct {
@@ -75,6 +85,8 @@ pub fn init(ctx: *const Context, desc: Desc) !Image {
     var usage = desc.usage;
     var ext_mem: vk.ExternalMemoryImageCreateInfo = .{ .handle_types = .{ .dma_buf_ext = true } };
     var mod_list: vk.ImageDrmFormatModifierListCreateInfoEXT = undefined;
+    var explicit: vk.ImageDrmFormatModifierExplicitCreateInfoEXT = undefined;
+    var layouts: [4]vk.SubresourceLayout = undefined;
     var p_next: ?*const anyopaque = desc.p_next;
     var tiling: vk.ImageTiling = .optimal;
     switch (desc.tiling) {
@@ -84,6 +96,13 @@ pub fn init(ctx: *const Context, desc: Desc) !Image {
             ext_mem.p_next = p_next;
             mod_list = .{ .p_next = &ext_mem, .drm_format_modifier_count = @intCast(mods.len), .p_drm_format_modifiers = mods.ptr };
             p_next = &mod_list;
+            tiling = .drm_format_modifier_ext;
+        },
+        .import => |im| {
+            for (im.planes, 0..) |pl, i| layouts[i] = .{ .offset = pl.offset, .size = 0, .row_pitch = pl.stride, .array_pitch = 0, .depth_pitch = 0 };
+            ext_mem.p_next = p_next;
+            explicit = .{ .p_next = &ext_mem, .drm_format_modifier = im.modifier, .drm_format_modifier_plane_count = @intCast(im.planes.len), .p_plane_layouts = &layouts };
+            p_next = &explicit;
             tiling = .drm_format_modifier_ext;
         },
     }
@@ -107,7 +126,10 @@ pub fn init(ctx: *const Context, desc: Desc) !Image {
     }, null);
     errdefer ctx.device.destroyImage(handle, null);
 
-    const allocation = try ctx.memory.image(handle, if (is_dmabuf) .dmabuf else .device);
+    const allocation = switch (desc.tiling) {
+        .import => |im| try ctx.memory.importDmabuf(handle, im.fd),
+        else => try ctx.memory.image(handle, if (is_dmabuf) .dmabuf else .device),
+    };
     errdefer ctx.memory.free(allocation);
 
     var dmabuf: ?Dmabuf = null;
@@ -140,7 +162,9 @@ pub fn init(ctx: *const Context, desc: Desc) !Image {
         .view = view,
         .format = desc.format,
         .extent = desc.extent,
-        .needs_init = desc.tiling != .host,
+        // Imported images hold someone else's content: no discarding UNDEFINED
+        // transition — their user acquires them from the foreign queue each frame.
+        .needs_init = desc.tiling != .host and desc.tiling != .import,
         .dmabuf = dmabuf,
     };
 }
@@ -150,6 +174,25 @@ pub fn deinit(self: *Image, ctx: *const Context) void {
     if (self.view != .null) ctx.device.destroyImageView(self.view, null);
     ctx.device.destroyImage(self.handle, null);
     ctx.memory.free(self.allocation);
+}
+
+/// Barrier taking an imported image from its external producer (foreign queue)
+/// before `use` — every frame, the producer wrote it since we last read it.
+/// `family`: the queue family `cmd` runs on.
+pub fn acquireForeign(self: *const Image, cmd: vk.CommandBufferProxy, family: u32, use: @import("root.zig").Scope) void {
+    const b: vk.ImageMemoryBarrier2 = .{
+        .src_stage_mask = .{},
+        .src_access_mask = .{},
+        .dst_stage_mask = use.stage,
+        .dst_access_mask = use.access,
+        .old_layout = layout,
+        .new_layout = layout,
+        .src_queue_family_index = vk.QUEUE_FAMILY_FOREIGN_EXT,
+        .dst_queue_family_index = family,
+        .image = self.handle,
+        .subresource_range = range(),
+    };
+    cmd.pipelineBarrier2(&.{ .image_memory_barrier_count = 1, .p_image_memory_barriers = @ptrCast(&b) });
 }
 
 /// Record UNDEFINED → GENERAL if this image still needs it (dmabuf images, first use),
