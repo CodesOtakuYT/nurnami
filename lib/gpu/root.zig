@@ -273,3 +273,25 @@ test "heap descriptors: a reused slot gets a new generation" {
     try std.testing.expectEqual(a.slot(), b.slot()); // same slot reused
     try std.testing.expect(a != b); // a is stale: releasing it would panic
 }
+
+test "small images share a memory block" {
+    const gpa = std.testing.allocator;
+    var single: Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    const desc: Image.Desc = .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 64, .height = 64 }, .usage = .{ .sampled = true } };
+    const a = try ctx.resources.createImage(ctx, "test: a", desc);
+    defer ctx.resources.destroy(ctx, .image, a);
+    const b = try ctx.resources.createImage(ctx, "test: b", desc);
+    defer ctx.resources.destroy(ctx, .image, b);
+    const ma = ctx.resources.get(.image, a).allocation;
+    const mb = ctx.resources.get(.image, b).allocation;
+    try std.testing.expect(ma.block != null and ma.memory == mb.memory and ma.offset != mb.offset);
+    var px: [64 * 64 * 4]u8 = undefined;
+    for (&px, 0..) |*x, i| x.* = @truncate(i);
+    try ctx.resources.get(.image, b).upload(ctx, &px); // bound at an offset, still correct
+    var back: [64 * 64 * 4]u8 = undefined;
+    try ctx.resources.get(.image, b).readback(ctx, &back);
+    try std.testing.expectEqualSlices(u8, &px, &back);
+}

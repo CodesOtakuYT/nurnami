@@ -94,6 +94,7 @@ fn newSurface(pc: *PoolCtx) ![*c]c.AVBufferRef {
     f.tiling = c.VK_IMAGE_TILING_OPTIMAL;
     f.mem[0] = Device.raw(c.VkDeviceMemory, s.image.allocation.memory);
     f.size[0] = @intCast(s.image.allocation.size);
+    f.offset[0] = @intCast(s.image.allocation.offset); // non-zero when sub-allocated
     f.flags = c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     f.access[0] = 0;
     f.layout[0] = c.VK_IMAGE_LAYOUT_UNDEFINED;

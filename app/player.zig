@@ -610,7 +610,7 @@ const App = struct {
                 }
             };
             const gap: f32 = 10;
-            const row_labels = [_][]const u8{ "vram", "arena storage", "arena device", "arena heap", "descriptors", "upload (draw)", "upload (decode)", "resources" };
+            const row_labels = [_][]const u8{ "vram", "image blocks", "arena storage", "arena device", "arena heap", "descriptors", "upload (draw)", "upload (decode)", "resources" };
             var key_w: f32 = 0;
             for (row_labels) |l| key_w = @max(key_w, d.width("{s}", .{l}));
             const bar_x: f32 = 8 + key_w + gap;
@@ -640,6 +640,15 @@ const App = struct {
                 }
             }
             y += 20;
+            // image memory: shared blocks vs what the driver wanted dedicated
+            {
+                const im = c.images;
+                const f = @as(f32, @floatFromInt(im.used)) / @as(f32, @floatFromInt(@max(1, im.reserved)));
+                d.label(8, y, white, "image blocks", .{});
+                Bar.draw(g, bar_x, y + 2, bar_w, f, blue, off);
+                d.label(val_x, y, white, "{d} images {d:.1}/{d:.0}M in {d} blocks  {d} dedicated", .{ im.images, MiB(im.used), MiB(im.reserved), im.blocks, im.dedicated_images });
+                y += 18;
+            }
             // megabuffer classes: used of reserved, fragmentation
             inline for (.{ .{ "storage", "arena storage" }, .{ "device", "arena device" }, .{ "descriptor_heap", "arena heap" } }) |cl| {
                 const a_ = c.arena.get(@field(gpu.Arena.Class, cl[0]));

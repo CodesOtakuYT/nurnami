@@ -95,7 +95,7 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
     self.retire = try gpa.create(Retire);
     self.retire.* = Retire.init(gpa);
     self.memory = try gpa.create(Memory);
-    self.memory.* = Memory.init(self.device, self.instance.getPhysicalDeviceMemoryProperties(physical));
+    self.memory.* = Memory.init(gpa, self.device, self.instance.getPhysicalDeviceMemoryProperties(physical));
     self.memory.requireRebar();
     self.arena = try gpa.create(Arena);
     self.arena.* = Arena.init(gpa);
@@ -119,6 +119,7 @@ pub const Stats = struct {
     vram_usage: u64,
     vram_budget: u64,
     vram_size: u64,
+    images: Memory.BlockStats,
     arena: std.EnumArray(Arena.Class, Arena.ClassStats),
     resources: Resources.Counts,
     retire_pending: usize,
@@ -139,12 +140,14 @@ pub fn stats(self: *const Context) Stats {
     };
     self.memory.lock.lock();
     const mem = self.memory.stats;
+    const img = self.memory.image_stats;
     self.memory.lock.unlock();
     return .{
         .memory = mem,
         .vram_usage = usage,
         .vram_budget = bud,
         .vram_size = size,
+        .images = img,
         .arena = self.arena.stats(),
         .resources = self.resources.counts(),
         .retire_pending = self.retire.pending(),
