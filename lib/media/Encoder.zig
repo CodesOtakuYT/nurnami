@@ -3,8 +3,13 @@
 //! copied GPU→GPU (vkCmdCopyImage per plane) into the encoder's source frames —
 //! our images, from `Frames` — and only the compressed packets come back.
 //!
-//! Frame sync follows FFmpeg's AVVkFrame protocol on both frames: lock, wait at
-//! `sem_value`, signal `sem_value + 1`, unlock.
+//! Two inputs:
+//!   * `encode(Decoder.Frame)` — a decoded frame, copied plane by plane (transcode);
+//!   * `encodeImage(rgb image)` — any RGB image (e.g. a screencast frame),
+//!     converted by a compute pass (rgb_to_nv12) straight into the source frame.
+//!
+//! Frame sync follows FFmpeg's AVVkFrame protocol: lock, wait at `sem_value`,
+//! signal `sem_value + 1`, unlock.
 const Encoder = @This();
 const std = @import("std");
 const gpu = @import("gpu");
@@ -14,6 +19,7 @@ const Decoder = @import("Decoder.zig");
 const Frames = @import("Frames.zig");
 const averr = @import("container").averr;
 const vk = gpu.vk;
+const spirv = @import("spirv");
 
 pub const Codec = enum { h264, hevc };
 
@@ -30,6 +36,10 @@ pub const Options = struct {
     qp: ?u8 = null,
     /// Output container wants codec headers out of band (MP4, MKV).
     global_header: bool = true,
+    /// For `encodeImage` (RGB input): the descriptor heap the conversion uses.
+    heap: ?*gpu.Heap = null,
+    /// What the input RGB is (tagged on the stream).
+    rgb_is_srgb: bool = false,
 };
 
 gpa: std.mem.Allocator,
@@ -41,6 +51,8 @@ pools: std.ArrayList(*c.AVBufferPool) = .empty,
 rec: gpu.Recorder,
 params: *c.AVCodecParameters,
 frames_in: u64 = 0,
+heap: ?*gpu.Heap = null,
+rgb_shader: ?vk.ShaderEXT = null,
 
 pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
     const self = try gpa.create(Encoder);
@@ -59,6 +71,13 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
     codec.*.pix_fmt = c.AV_PIX_FMT_VULKAN;
     codec.*.hw_device_ctx = c.av_buffer_ref(device.hw);
     if (o.global_header) codec.*.flags |= c.AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (o.heap != null) {
+        // RGB input converted with BT.709 limited range (rgb_to_nv12).
+        codec.*.colorspace = c.AVCOL_SPC_BT709;
+        codec.*.color_range = c.AVCOL_RANGE_MPEG;
+        codec.*.color_primaries = c.AVCOL_PRI_BT709;
+        codec.*.color_trc = if (o.rgb_is_srgb) c.AVCOL_TRC_IEC61966_2_1 else c.AVCOL_TRC_BT709;
+    }
     if (o.qp) |qp| {
         _ = c.av_opt_set_int(codec.*.priv_data, "qp", qp, 0);
         _ = c.av_opt_set(codec.*.priv_data, "rc_mode", "cqp", 0);
@@ -71,7 +90,12 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
         .frames_ref = c.av_hwframe_ctx_alloc(device.hw) orelse return error.OutOfMemory,
         .rec = try gpu.Recorder.init(device.ctx, device.ctx.main),
         .params = c.avcodec_parameters_alloc() orelse return error.OutOfMemory,
+        .heap = o.heap,
     };
+    if (o.heap != null) {
+        std.debug.assert(!o.deep); // 8-bit RGB sources → NV12
+        self.rgb_shader = try gpu.Shader.create(device.ctx, .compute, spirv.@"rgb_to_nv12.comp");
+    }
     // Source frames: ours (Frames), usable by any encode profile (video
     // maintenance 1), filled by transfer copies.
     const hwfc: *c.AVHWFramesContext = @ptrCast(@alignCast(self.frames_ref.*.data));
@@ -82,6 +106,11 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
     const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(hwfc.hwctx));
     vkfc.usage = c.VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | c.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     vkfc.img_flags = c.VK_IMAGE_CREATE_VIDEO_PROFILE_INDEPENDENT_BIT_KHR;
+    if (o.heap != null) {
+        // Per-plane storage views for the RGB conversion.
+        vkfc.usage |= c.VK_IMAGE_USAGE_STORAGE_BIT;
+        vkfc.img_flags |= c.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | c.VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    }
     try Frames.usePool(gpa, device.ctx, hwfc, &self.pools);
     var r = c.av_hwframe_ctx_init(self.frames_ref);
     if (r < 0) return averr("av_hwframe_ctx_init (encoder)", r);
@@ -95,6 +124,7 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
 
 pub fn close(self: *Encoder) void {
     self.rec.deinit(self.ctx); // waits for our copies
+    if (self.rgb_shader) |sh| gpu.Shader.destroy(self.ctx, sh);
     var codec: [*c]c.AVCodecContext = self.codec;
     c.avcodec_free_context(&codec);
     c.av_buffer_unref(&self.frames_ref);
@@ -123,6 +153,69 @@ pub fn encode(self: *Encoder, src: Decoder.Frame) !void {
     r = c.avcodec_send_frame(self.codec, dst);
     if (r < 0) return averr("avcodec_send_frame", r);
     self.frames_in += 1;
+}
+
+/// Encode an RGB image (sampled, `width`×`height`): converted on the GPU into a
+/// source frame. Waits `wait` (e.g. the producer's write fence) first. `pts` is in
+/// `Options.time_base`. Returns the point on `timeline()` after which `src` is no
+/// longer read.
+pub fn encodeImage(self: *Encoder, src: *const gpu.Image, wait: ?vk.SemaphoreSubmitInfo, pts: i64) !u64 {
+    const heap = self.heap.?;
+    const dst: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
+    defer {
+        var f: [*c]c.AVFrame = dst;
+        c.av_frame_free(&f);
+    }
+    var r = c.av_hwframe_get_buffer(self.frames_ref, dst, 0);
+    if (r < 0) return averr("av_hwframe_get_buffer", r);
+    const d = Frames.surfaceOf(dst);
+    const fc: *c.AVHWFramesContext = @ptrCast(@alignCast(dst.hw_frames_ctx.*.data));
+    const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(fc.hwctx));
+    vkfc.lock_frame.?(fc, d.vkf);
+
+    // Views for this conversion; their slots are freed once the GPU is past it.
+    const src_i = try heap.image(self.ctx, .sampled, src.handle, src.format);
+    const y_i = try heap.plane(self.ctx, .storage, d.image.handle, .r8_unorm, 0);
+    const uv_i = try heap.plane(self.ctx, .storage, d.image.handle, .r8g8_unorm, 1);
+
+    const cmd = try self.rec.begin(self.ctx);
+    const range: vk.ImageSubresourceRange = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 };
+    const bar: vk.ImageMemoryBarrier2 = .{ .src_stage_mask = .{ .compute_shader = true }, .src_access_mask = .{}, .dst_stage_mask = .{ .compute_shader = true }, .dst_access_mask = .{ .shader_storage_write = true }, .old_layout = @enumFromInt(d.vkf.layout[0]), .new_layout = gpu.Image.layout, .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED, .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED, .image = d.image.handle, .subresource_range = range };
+    cmd.pipelineBarrier2(&.{ .image_memory_barrier_count = 1, .p_image_memory_barriers = @ptrCast(&bar) });
+    heap.bind(cmd);
+    gpu.Shader.bindCompute(cmd, self.rgb_shader.?);
+    const w: u32 = @intCast(dst.width);
+    const h: u32 = @intCast(dst.height);
+    const Push = extern struct { size: [2]u32, src: u32, y: u32, uv: u32 };
+    gpu.Heap.push(cmd, &Push{ .size = .{ w, h }, .src = @intFromEnum(src_i), .y = @intFromEnum(y_i), .uv = @intFromEnum(uv_i) });
+    cmd.dispatch((w / 2 + 15) / 16, (h / 2 + 7) / 8, 1);
+
+    var waits: [2]vk.SemaphoreSubmitInfo = undefined;
+    var nw: usize = 0;
+    waits[nw] = .{ .semaphore = d.sem.semaphore, .value = d.vkf.sem_value[0], .stage_mask = .{ .compute_shader = true }, .device_index = 0 };
+    nw += 1;
+    if (wait) |x| {
+        waits[nw] = x;
+        nw += 1;
+    }
+    const signal: vk.SemaphoreSubmitInfo = .{ .semaphore = d.sem.semaphore, .value = d.vkf.sem_value[0] + 1, .stage_mask = .{ .compute_shader = true }, .device_index = 0 };
+    const value = try self.rec.submit(self.ctx, waits[0..nw], &.{signal});
+    for ([_]gpu.Heap.Index{ src_i, y_i, uv_i }) |i| self.ctx.retire.after(&self.rec.timeline, value, .{ .heap_slot = .{ .heap = heap, .index = i } });
+    d.vkf.sem_value[0] += 1;
+    d.vkf.layout[0] = c.VK_IMAGE_LAYOUT_GENERAL;
+    d.vkf.access[0] = c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    vkfc.unlock_frame.?(fc, d.vkf);
+
+    dst.pts = pts;
+    r = c.avcodec_send_frame(self.codec, dst);
+    if (r < 0) return averr("avcodec_send_frame", r);
+    self.frames_in += 1;
+    return value;
+}
+
+/// The timeline `encodeImage`'s return values refer to.
+pub fn timeline(self: *const Encoder) *const gpu.Timeline {
+    return &self.rec.timeline;
 }
 
 /// No more frames: the encoder drains what it holds.

@@ -10,6 +10,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 pub const drm = @import("drm.zig");
+pub const dmabuf = @import("dmabuf.zig");
 pub const SpinLock = @import("SpinLock.zig");
 pub const time = @import("time.zig");
 pub const log = @import("log.zig");

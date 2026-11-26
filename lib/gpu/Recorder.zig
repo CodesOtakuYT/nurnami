@@ -32,11 +32,13 @@ pub fn init(ctx: *const Context, queue: Context.Queue) !Recorder {
 
 pub fn deinit(self: *Recorder, ctx: *const Context) void {
     self.timeline.wait(ctx, self.timeline.value) catch {};
+    ctx.retire.collect(ctx); // nothing queued may refer to this timeline after it's gone
     self.timeline.deinit(ctx);
     ctx.device.destroyCommandPool(self.pool, null);
 }
 
 pub fn begin(self: *Recorder, ctx: *const Context) !vk.CommandBufferProxy {
+    ctx.retire.collect(ctx);
     self.current = try self.pick(ctx);
     const cmd = vk.CommandBufferProxy.init(self.cmds[self.current], ctx.device.wrapper);
     try cmd.resetCommandBuffer(.{});

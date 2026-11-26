@@ -7,6 +7,7 @@ const vk = @import("vulkan");
 const features = @import("features.zig");
 const Instance = @import("Instance.zig");
 const Memory = @import("Memory.zig");
+const Retire = @import("Retire.zig");
 
 pub const Queue = struct {
     family: u32,
@@ -20,6 +21,8 @@ physical: vk.PhysicalDevice,
 props: vk.PhysicalDeviceProperties,
 /// All device memory goes through here. Pointer so `*const Context` users can allocate.
 memory: *Memory,
+/// The one removal queue (resources freed when the GPU passes a timeline point).
+retire: *Retire,
 /// graphics + compute + transfer
 main: Queue,
 /// async compute, distinct family from `main`
@@ -80,6 +83,8 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
     self.vkd = try gpa.create(vk.DeviceWrapper);
     self.vkd.* = vk.DeviceWrapper.load(device, self.instance.wrapper.dispatch.vkGetDeviceProcAddr.?);
     self.device = vk.DeviceProxy.init(device, self.vkd);
+    self.retire = try gpa.create(Retire);
+    self.retire.* = Retire.init(gpa);
     self.memory = try gpa.create(Memory);
     self.memory.* = Memory.init(self.device, self.instance.getPhysicalDeviceMemoryProperties(physical));
 
@@ -92,6 +97,8 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
 }
 
 pub fn deinit(self: *Context, gpa: std.mem.Allocator) void {
+    self.retire.drain(self);
+    gpa.destroy(self.retire);
     self.memory.deinit();
     gpa.destroy(self.memory);
     self.device.destroyDevice(null);

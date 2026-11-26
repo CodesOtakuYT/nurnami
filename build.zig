@@ -63,10 +63,11 @@ const libs = [_]Lib{
         },
     },
     .{ .name = "pipewire", .deps = &.{"sys"}, .c_libs = &.{"libpipewire-0.3"} },
+    .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats" }, .c_from = "pipewire" },
     .{ .name = "audio", .deps = &.{ "sys", "formats", "pipewire" }, .c_from = "pipewire" },
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" }, .shaders = &.{ "glyph.vert", "glyph.frag" } },
-    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "yuv_to_rgba.comp", "mix.comp" } },
+    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "yuv_to_rgba.comp", "mix.comp", "rgb_to_nv12.comp" } },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)

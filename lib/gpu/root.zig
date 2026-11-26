@@ -54,6 +54,7 @@ pub const Scope = struct {
 
 /// With unified image layouts, a barrier is only ever an execution+memory dependency.
 pub const color = @import("color.zig");
+pub const Retire = @import("Retire.zig");
 
 pub fn barrier(cmd: vk.CommandBufferProxy, src: Scope, dst: Scope) void {
     const mb: vk.MemoryBarrier2 = .{ .src_stage_mask = src.stage, .src_access_mask = src.access, .dst_stage_mask = dst.stage, .dst_access_mask = dst.access };
