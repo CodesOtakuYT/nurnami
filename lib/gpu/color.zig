@@ -7,8 +7,13 @@
 //!     are given sRGB-encoded (what designers write) and linearized at the boundary
 //!     (`srgbToLinear`), so blending happens in linear light.
 //!   * Video: the stream's own primaries; the mixer applies the source transfer
-//!     function (BT.1886 / sRGB / PQ / HLG) per texel, so frame blending is linear
-//!     too. HDR keeps absolute luminance (PQ: up to 10000 cd/m², reference white
+//!     function (SDR / PQ / HLG) per texel, so frame blending is linear too.
+//!
+//! SDR signals (sRGB UI colors and BT.709/601/2020 SDR video alike) are decoded with
+//! a pure 2.2 power: that is how the desktop compositor (KWin: tf gamma22) displays
+//! every untagged/sRGB surface, so our content matches every other app exactly.
+//! (BT.1886's 2.4 is the broadcast dim-surround EOTF; on a desktop it reads as too
+//! dark/contrasty next to everything else.) HDR keeps absolute luminance (PQ: up to 10000 cd/m², reference white
 //!     203) for the compositor to tone-map.
 //!
 //! Shader side: `shaders/color.glsl` (Transfer ids match).
@@ -37,9 +42,8 @@ pub const Primaries = enum {
 /// Encoding of the samples (ids shared with color.glsl).
 pub const Transfer = enum(u32) {
     linear = 0,
-    srgb = 1,
-    /// BT.709/BT.601/BT.2020 SDR video: displayed with the BT.1886 EOTF (γ 2.4).
-    bt1886 = 2,
+    /// Every SDR signal: sRGB UI colors and SDR video (see above).
+    gamma22 = 1,
     pq = 3,
     hlg = 4,
 };
@@ -68,7 +72,7 @@ pub const Mastering = struct {
 pub const Space = struct {
     primaries: Primaries = .bt709,
     /// How the *source samples* are encoded (what is rendered is always linear).
-    transfer: Transfer = .srgb,
+    transfer: Transfer = .gamma22,
     mastering: ?Mastering = null,
     /// Content light levels (cd/m²), 0 = unknown.
     max_cll: u32 = 0,
@@ -82,7 +86,7 @@ pub const Space = struct {
         return switch (s.transfer) {
             .pq => Luminance.pq,
             .hlg => Luminance.hlg,
-            .linear, .srgb, .bt1886 => Luminance.sdr,
+            .linear, .gamma22 => Luminance.sdr,
         };
     }
 
@@ -91,14 +95,13 @@ pub const Space = struct {
     }
 };
 
-/// sRGB-encoded component → linear (IEC 61966-2-1).
+/// SDR-encoded component → linear (pure 2.2, as the compositor displays sRGB).
 pub fn srgbDecode(v: f32) f32 {
-    return if (v <= 0.04045) v / 12.92 else std.math.pow(f32, (v + 0.055) / 1.055, 2.4);
+    return std.math.pow(f32, @max(v, 0), 2.2);
 }
 
 pub fn srgbEncode(v: f32) f32 {
-    const x = std.math.clamp(v, 0, 1);
-    return if (x <= 0.0031308) x * 12.92 else 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
+    return std.math.pow(f32, std.math.clamp(v, 0, 1), 1.0 / 2.2);
 }
 
 /// A premultiplied, sRGB-encoded RGBA color (API colors) → premultiplied linear.
@@ -114,7 +117,7 @@ pub fn srgbToLinear(c: [4]f32) [4]f32 {
 test "srgb round trip and premultiplied conversion" {
     for ([_]f32{ 0, 0.01, 0.2, 0.5, 0.9, 1 }) |v| try std.testing.expectApproxEqAbs(v, srgbEncode(srgbDecode(v)), 1e-5);
     const l = srgbToLinear(.{ 0.5, 0.5, 0.5, 1 });
-    try std.testing.expectApproxEqAbs(@as(f32, 0.2140), l[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2176), l[0], 1e-3);
     const half = srgbToLinear(.{ 0.25, 0, 0, 0.5 }); // 50% of sRGB 0.5 red
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5 * 0.2140), half[0], 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5 * 0.2176), half[0], 1e-3);
 }

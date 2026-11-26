@@ -233,9 +233,9 @@ test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference
                 return (Ref.hlg(e) - l.min) / (l.max - l.min);
             }
         }.f },
-        .{ .tf = .bt1886, .want = struct {
+        .{ .tf = .gamma22, .want = struct {
             fn f(e: f64) f64 {
-                return std.math.pow(f64, e, 2.4);
+                return std.math.pow(f64, e, 2.2);
             }
         }.f },
     };

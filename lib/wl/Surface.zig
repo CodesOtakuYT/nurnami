@@ -1,7 +1,20 @@
 //! The core primitive: one wl_surface with its viewport, fifo, fractional scale and
-//! (on demand) explicit-sync object. A root surface becomes a window; any other
-//! surface is a subsurface of a parent and can be re-stacked, moved, switched
-//! between sync and desync, cropped (viewport source) and unmapped.
+//! (on demand) explicit-sync and color-management objects. A root surface becomes a
+//! window; any other surface is a subsurface of a parent.
+//!
+//! **The single owner of the surface's protocol state.** Wayland surface state is
+//! double-buffered: requests accumulate and apply atomically on commit. This type
+//! mirrors that model, and nothing else talks to the wl_surface:
+//!
+//!   * persistent state (`desired`: viewport size/source, image description) is set
+//!     by value; `commit` sends only what differs from what was last sent;
+//!   * per-commit state (`staged`: buffer attach with acquire/release points and
+//!     damage, frame callback, presentation feedback, xdg configure ack) is staged
+//!     and sent with the next commit;
+//!   * subsurface-role state (position, stacking, sync mode) belongs to the *parent's*
+//!     commit: it is sent at once and marks the parent as needing a commit;
+//!   * `commit` is the only wl_surface.commit. A sync subsurface's commit is cached
+//!     until its parent commits, so it marks the parent too.
 //!
 //! Every commit can carry presentation feedback; the latest result is kept in
 //! `presented` / `discarded` (timestamps on `Display.presentation_clock`).
@@ -25,6 +38,34 @@ pub const Presented = struct {
     flags: u32,
 };
 
+pub const Mode = enum { sync, desync };
+
+pub const State = struct {
+    /// wp_viewport destination, logical units (0×0 = unset).
+    size: [2]i32 = .{ 0, 0 },
+    /// wp_viewport source, buffer pixels (null = whole buffer).
+    source: ?[4]f64 = null,
+    description: ?*c.struct_wp_image_description_v1 = null,
+};
+
+pub const Buffer = union(enum) {
+    /// A dmabuf with explicit-sync points (full damage).
+    dmabuf: struct { buffer: *c.struct_wl_buffer, timeline: *c.struct_wp_linux_drm_syncobj_timeline_v1, acquire: u64, release: u64 },
+    /// An implicitly synced buffer, e.g. single-pixel (full damage).
+    plain: *c.struct_wl_buffer,
+    /// No buffer: unmap.
+    detach,
+};
+
+pub const Staged = struct {
+    buffer: ?Buffer = null,
+    /// Request a frame callback with this commit (see `frame_wanted`).
+    frame: bool = false,
+    feedback: bool = false,
+    /// xdg_surface.ack_configure sent right before this commit.
+    ack: ?struct { xdg_surface: *c.struct_xdg_surface, serial: u32 } = null,
+};
+
 display: *Display,
 surface: *c.struct_wl_surface,
 /// Whoever owns this surface (e.g. a runtime Layer); found from a wl_surface via `of`.
@@ -32,14 +73,26 @@ owner: ?*anyopaque = null,
 viewport: *c.struct_wp_viewport,
 fifo: *c.struct_wp_fifo_v1,
 fractional: *c.struct_wp_fractional_scale_v1,
-/// Created on first `explicitSync`: buffers attached to a surface that has one must
-/// be dmabufs, so surfaces showing e.g. single-pixel buffers never get one.
+/// Created on the first dmabuf attach: buffers attached to a surface that has one
+/// must be dmabufs, so surfaces showing e.g. single-pixel buffers never get one.
 syncobj: ?*c.struct_wp_linux_drm_syncobj_surface_v1 = null,
-subsurface: ?*c.struct_wl_subsurface = null,
-/// Color management for this surface (created on first `describe`), and the
-/// description last set.
+/// Created on the first image description.
 color: ?*c.struct_wp_color_management_surface_v1 = null,
-described: ?*c.struct_wp_image_description_v1 = null,
+subsurface: ?*c.struct_wl_subsurface = null,
+parent: ?*Surface = null,
+mode: Mode = .desync,
+/// Persistent state: what the surface should have, and what was last sent.
+desired: State = .{},
+sent: State = .{},
+/// Per-commit state for the next commit.
+staged: Staged = .{},
+/// Frame pacing: false from a commit that requested a frame callback until it fires
+/// (the compositor wants a new frame). One outstanding callback per surface.
+frame_wanted: bool = true,
+frame_cb: ?*c.struct_wl_callback = null,
+/// Something only a commit of this surface applies (a child's subsurface state, a
+/// sync child's cached commit).
+needs_commit: bool = false,
 /// Preferred scale ×120 (wp_fractional_scale); 120 = 1.0.
 scale120: u32 = 120,
 /// Outputs this surface is currently on.
@@ -48,9 +101,9 @@ outputs: [max_outputs]?*c.struct_wl_output = @splat(null),
 presented: ?Presented = null,
 presented_count: u64 = 0,
 discarded_count: u64 = 0,
-/// Every feedback result in arrival order, tagged with the sequence number
-/// `requestFeedback` returned for that commit; `presented == null` = discarded.
-/// Ring of the last `log_len`; `log_total` counts all.
+/// Every feedback result in arrival order, tagged with the sequence number `commit`
+/// returned; `presented == null` = discarded. Ring of the last `log_len`;
+/// `log_total` counts all.
 log: [log_len]Feedback = undefined,
 log_total: u64 = 0,
 next_seq: u64 = 1,
@@ -81,6 +134,7 @@ pub fn of(s: *c.struct_wl_surface) *Surface {
 }
 
 pub fn deinit(self: *Surface) void {
+    if (self.frame_cb) |cb| c.wl_callback_destroy(cb);
     for (self.feedbacks) |f| if (f) |e| c.wp_presentation_feedback_destroy(e.fb);
     if (self.subsurface) |ss| c.wl_subsurface_destroy(ss);
     if (self.syncobj) |so| c.wp_linux_drm_syncobj_surface_v1_destroy(so);
@@ -91,81 +145,152 @@ pub fn deinit(self: *Surface) void {
     c.wl_surface_destroy(self.surface);
 }
 
-/// Describe what this surface's buffers contain (applied on the next commit).
-pub fn describe(self: *Surface, desc: *c.struct_wp_image_description_v1) void {
-    if (self.described == desc) return;
-    const cs = self.color orelse blk: {
-        const x = c.wp_color_manager_v1_get_surface(self.display.globals.wp_color_manager_v1, self.surface).?;
-        self.color = x;
-        break :blk x;
+// ---- persistent state (by value; sent on change) ---------------------------
+
+/// Logical size on screen; the buffer can be any pixel size (viewport scales).
+pub fn setSize(self: *Surface, w: i32, h: i32) void {
+    self.desired.size = .{ w, h };
+}
+
+/// Show only this rectangle of the buffer (buffer pixels, fractional allowed); null
+/// = the whole buffer. The compositor crops and scales; no GPU work on our side.
+pub fn setSource(self: *Surface, rect: ?[4]f64) void {
+    self.desired.source = rect;
+}
+
+/// What this surface's buffers contain.
+pub fn setDescription(self: *Surface, desc: *c.struct_wp_image_description_v1) void {
+    self.desired.description = desc;
+}
+
+// ---- per-commit state ------------------------------------------------------
+
+pub fn stageBuffer(self: *Surface, b: Buffer) void {
+    self.staged.buffer = b;
+}
+
+pub fn stageFrame(self: *Surface) void {
+    self.staged.frame = true;
+}
+
+pub fn stageFeedback(self: *Surface) void {
+    self.staged.feedback = true;
+}
+
+pub fn stageAck(self: *Surface, xdg_surface: *c.struct_xdg_surface, serial: u32) void {
+    self.staged.ack = .{ .xdg_surface = xdg_surface, .serial = serial };
+}
+
+/// Anything for a commit to carry?
+pub fn dirty(self: *const Surface) bool {
+    return self.needs_commit or !std.meta.eql(self.desired, self.sent) or !std.meta.eql(self.staged, Staged{});
+}
+
+/// The one commit: send changed persistent state and everything staged, commit.
+/// Returns the presentation-feedback sequence if feedback was staged (see `log`).
+pub fn commit(self: *Surface) ?u64 {
+    const d = self.desired;
+    if (!std.meta.eql(d.size, self.sent.size)) c.wp_viewport_set_destination(self.viewport, d.size[0], d.size[1]);
+    if (!std.meta.eql(d.source, self.sent.source)) {
+        if (d.source) |r| {
+            c.wp_viewport_set_source(self.viewport, c.wl_fixed_from_double(r[0]), c.wl_fixed_from_double(r[1]), c.wl_fixed_from_double(r[2]), c.wl_fixed_from_double(r[3]));
+        } else {
+            const none = c.wl_fixed_from_int(-1);
+            c.wp_viewport_set_source(self.viewport, none, none, none, none);
+        }
+    }
+    if (d.description != self.sent.description) if (d.description) |desc| {
+        const cs = self.color orelse blk: {
+            const x = c.wp_color_manager_v1_get_surface(self.display.globals.wp_color_manager_v1, self.surface).?;
+            self.color = x;
+            break :blk x;
+        };
+        c.wp_color_management_surface_v1_set_image_description(cs, desc, c.WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
     };
-    c.wp_color_management_surface_v1_set_image_description(cs, desc, c.WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
-    self.described = desc;
+    self.sent = d;
+
+    const st = self.staged;
+    self.staged = .{};
+    if (st.buffer) |b| switch (b) {
+        .dmabuf => |x| {
+            if (self.syncobj == null) self.syncobj = c.wp_linux_drm_syncobj_manager_v1_get_surface(self.display.globals.wp_linux_drm_syncobj_manager_v1, self.surface).?;
+            const sync = self.syncobj.?;
+            c.wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync, x.timeline, @truncate(x.acquire >> 32), @truncate(x.acquire));
+            c.wp_linux_drm_syncobj_surface_v1_set_release_point(sync, x.timeline, @truncate(x.release >> 32), @truncate(x.release));
+            c.wl_surface_attach(self.surface, x.buffer, 0, 0);
+            c.wl_surface_damage_buffer(self.surface, 0, 0, std.math.maxInt(i32), std.math.maxInt(i32));
+        },
+        .plain => |buf| {
+            c.wl_surface_attach(self.surface, buf, 0, 0);
+            c.wl_surface_damage_buffer(self.surface, 0, 0, std.math.maxInt(i32), std.math.maxInt(i32));
+        },
+        .detach => c.wl_surface_attach(self.surface, null, 0, 0),
+    };
+    if (st.frame) {
+        std.debug.assert(self.frame_cb == null);
+        self.frame_cb = c.wl_surface_frame(self.surface).?;
+        _ = c.wl_callback_add_listener(self.frame_cb, &frame_l, self);
+        self.frame_wanted = false;
+    }
+    const seq = if (st.feedback) self.requestFeedback() else null;
+    if (st.ack) |a| c.xdg_surface_ack_configure(a.xdg_surface, a.serial);
+    c.wl_surface_commit(self.surface);
+    self.needs_commit = false;
+    // A sync child's commit is cached until the parent commits.
+    if (self.parent) |p| if (self.mode == .sync) {
+        p.needs_commit = true;
+    };
+    return seq;
 }
 
-/// Explicit-sync object for dmabuf presentation (created once).
-pub fn explicitSync(self: *Surface) *c.struct_wp_linux_drm_syncobj_surface_v1 {
-    if (self.syncobj == null)
-        self.syncobj = c.wp_linux_drm_syncobj_manager_v1_get_surface(self.display.globals.wp_linux_drm_syncobj_manager_v1, self.surface).?;
-    return self.syncobj.?;
+/// Unmap now: no buffer → the surface (and its subsurface tree) disappears.
+pub fn unmap(self: *Surface) void {
+    self.stageBuffer(.detach);
+    _ = self.commit();
 }
 
-pub const Mode = enum { sync, desync };
+// ---- subsurface role (applies on the parent's commit) -----------------------
 
 /// Make `self` a subsurface of `parent`. `sync` children apply their state on the
 /// parent's next commit (atomic with it); `desync` children present on their own.
-pub fn attachTo(self: *Surface, parent: *const Surface, mode: Mode) void {
+pub fn attachTo(self: *Surface, parent: *Surface, mode: Mode) void {
     std.debug.assert(self.subsurface == null);
     self.subsurface = c.wl_subcompositor_get_subsurface(self.display.globals.wl_subcompositor, self.surface, parent.surface).?;
+    self.parent = parent;
     self.setMode(mode);
 }
 
 pub fn setMode(self: *Surface, mode: Mode) void {
+    self.mode = mode;
     switch (mode) {
         .sync => c.wl_subsurface_set_sync(self.subsurface.?),
         .desync => c.wl_subsurface_set_desync(self.subsurface.?),
     }
+    self.parent.?.needs_commit = true;
 }
 
-/// Position relative to the parent, logical units (applied on the parent's next commit).
+/// Position relative to the parent, logical units.
 pub fn setPosition(self: *Surface, x: i32, y: i32) void {
     c.wl_subsurface_set_position(self.subsurface.?, x, y);
+    self.parent.?.needs_commit = true;
 }
 
-/// Stack directly above / below a sibling or the parent (applied on the parent's next commit).
+/// Stack directly above / below a sibling or the parent.
 pub fn placeAbove(self: *Surface, other: *const Surface) void {
     c.wl_subsurface_place_above(self.subsurface.?, other.surface);
+    self.parent.?.needs_commit = true;
 }
 
 pub fn placeBelow(self: *Surface, other: *const Surface) void {
     c.wl_subsurface_place_below(self.subsurface.?, other.surface);
+    self.parent.?.needs_commit = true;
 }
 
-/// Logical size on screen; the buffer can be any pixel size (viewport scales).
-pub fn setSize(self: *Surface, w: i32, h: i32) void {
-    c.wp_viewport_set_destination(self.viewport, w, h);
-}
+// ---- feedback / output tracking --------------------------------------------
 
-/// Show only this rectangle of the buffer (buffer pixels, fractional allowed).
-/// The compositor crops and scales; no GPU work on our side.
-pub fn setSource(self: *Surface, x: f64, y: f64, w: f64, h: f64) void {
-    c.wp_viewport_set_source(self.viewport, c.wl_fixed_from_double(x), c.wl_fixed_from_double(y), c.wl_fixed_from_double(w), c.wl_fixed_from_double(h));
-}
-
-pub fn clearSource(self: *Surface) void {
-    const none = c.wl_fixed_from_int(-1);
-    c.wp_viewport_set_source(self.viewport, none, none, none, none);
-}
-
-/// Unmap: no buffer → the surface (and its subsurface tree) disappears on commit.
-pub fn unmap(self: *Surface) void {
-    c.wl_surface_attach(self.surface, null, 0, 0);
-    self.commit();
-}
-
-/// Ask for presentation feedback on the next commit; returns its sequence number
-/// (matched in `log`). Null if 8 are already in flight (compositor far behind).
-pub fn requestFeedback(self: *Surface) ?u64 {
+/// Presentation feedback for the commit being sent; its sequence number. Null if 8
+/// are already in flight (compositor far behind).
+fn requestFeedback(self: *Surface) ?u64 {
     const slot = for (&self.feedbacks) |*f| {
         if (f.* == null) break f;
     } else return null;
@@ -184,10 +309,6 @@ fn finishFeedback(self: *Surface, fb: ?*c.struct_wp_presentation_feedback, prese
         f.* = null;
     };
     c.wp_presentation_feedback_destroy(fb);
-}
-
-pub fn commit(self: *Surface) void {
-    c.wl_surface_commit(self.surface);
 }
 
 pub fn isOn(self: *const Surface, output: *c.struct_wl_output) bool {
@@ -214,6 +335,15 @@ const surface_l = listener.fill(c.struct_wl_surface_listener, struct {
         };
     }
 });
+
+const frame_l: c.struct_wl_callback_listener = .{ .done = struct {
+    fn f(data: ?*anyopaque, cb: ?*c.struct_wl_callback, _: u32) callconv(.c) void {
+        const self = from(data);
+        c.wl_callback_destroy(cb);
+        self.frame_cb = null;
+        self.frame_wanted = true;
+    }
+}.f };
 
 const fractional_l = listener.fill(c.struct_wp_fractional_scale_v1_listener, struct {
     pub fn preferred_scale(data: ?*anyopaque, _: ?*c.struct_wp_fractional_scale_v1, scale: u32) callconv(.c) void {

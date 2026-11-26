@@ -120,6 +120,9 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Headless tests: every non-GUI layer + the harness (no windows, no audio)");
     const test_gui_step = b.step("test-gui", "Tests that open windows / play audio on the desktop (wl, present, audio, runtime)");
+    // Compile every test (GUI ones included) without running any: catches breakage in
+    // suites that only run on request.
+    const check_step = b.step("check", "Compile all tests and executables, run nothing");
 
     inline for (libs) |l| {
         const m = b.addModule(l.name, .{
@@ -161,6 +164,7 @@ pub fn build(b: *std.Build) void {
             if (std.mem.eql(u8, g, l.name)) break true;
         } else false;
         (if (gui) test_gui_step else test_step).dependOn(&b.addRunArtifact(t).step);
+        check_step.dependOn(&t.step);
     }
 
     const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8 };

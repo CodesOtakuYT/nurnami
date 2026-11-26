@@ -142,11 +142,8 @@ pub fn attach(self: *Buffer, ctx: *const gpu.Context, surface: *wl.Surface, acqu
         self.timeline.signal(a);
     }
 
-    const sync = surface.explicitSync();
-    c.wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync, self.timeline_wl, @truncate(a >> 32), @truncate(a));
-    c.wp_linux_drm_syncobj_surface_v1_set_release_point(sync, self.timeline_wl, @truncate(r >> 32), @truncate(r));
-    c.wl_surface_attach(surface.surface, self.buffer, 0, 0);
-    c.wl_surface_damage_buffer(surface.surface, 0, 0, std.math.maxInt(i32), std.math.maxInt(i32));
+    // Staged: goes out with the surface's next commit (the owner commits).
+    surface.stageBuffer(.{ .dmabuf = .{ .buffer = self.buffer, .timeline = self.timeline_wl, .acquire = a, .release = r } });
 
     self.timeline.eventfd(r, .available, self.efd);
     self.loop.read(&self.op, self.efd, std.mem.asBytes(&self.count), 0);

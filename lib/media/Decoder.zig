@@ -392,9 +392,8 @@ fn spaceOf(frame: *const c.AVFrame) gpu.color.Space {
         .transfer = switch (frame.color_trc) {
             c.AVCOL_TRC_SMPTE2084 => .pq,
             c.AVCOL_TRC_ARIB_STD_B67 => .hlg,
-            c.AVCOL_TRC_IEC61966_2_1 => .srgb,
             c.AVCOL_TRC_LINEAR => .linear,
-            else => .bt1886, // BT.709/601/2020 SDR video, and unspecified
+            else => .gamma22, // every SDR transfer (see gpu.color)
         },
     };
     if (c.av_frame_get_side_data(frame, c.AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) |sd| {

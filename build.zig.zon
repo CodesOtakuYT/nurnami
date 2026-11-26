@@ -20,6 +20,10 @@
             .url = "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
             .hash = "N-V-__8AAAv-sAOXPycbcfSerQ5vsDx3k-PZC5fy2p9ScNi8",
         },
+        .libdrm = .{
+            .url = "https://gitlab.freedesktop.org/mesa/drm/-/archive/libdrm-2.4.124/drm-libdrm-2.4.124.tar.gz",
+            .hash = "N-V-__8AAEb1NgB9UCYQMh12DMaS3yP6u1M8L7Ajud2y_Icu",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "shaders" },
 }

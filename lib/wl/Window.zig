@@ -11,18 +11,29 @@ root: Surface,
 xdg_surface: *c.struct_xdg_surface,
 toplevel: *c.struct_xdg_toplevel,
 decoration: *c.struct_zxdg_toplevel_decoration_v1,
-/// Logical size from the last configure (0 = we choose).
-width: i32,
-height: i32,
-configured: bool = false,
+/// Configure state machine. xdg_toplevel.configure fills `incoming`; the closing
+/// xdg_surface.configure (serial) turns it into `pending`. The owner then applies
+/// `pending` to its content and acks the serial *in the commit that shows it*
+/// (`Surface.stageAck`) — the compositor never sees an ack for a size we don't have.
+incoming: Configure = .{},
+pending: ?Configure = null,
 /// Size the window last had while floating (not maximized/fullscreen/tiled): what a
-/// 0×0 configure ("client chooses", e.g. dragging out of maximized) restores.
+/// 0×0 configure ("client chooses", e.g. dragging out of maximized) resolves to.
 floating: [2]i32 = .{ 0, 0 },
-/// Set by configure; cleared by the owner after it resizes its buffers.
-resized: bool = false,
 close_requested: bool = false,
 
-/// In place. Blocks (roundtrips) until the first configure arrives.
+pub const Configure = struct {
+    serial: u32 = 0,
+    /// Logical size to use (0×0 from the compositor already resolved).
+    width: i32 = 0,
+    height: i32 = 0,
+    /// Maximized/fullscreen/tiled: the compositor dictates the size.
+    constrained: bool = false,
+    fullscreen: bool = false,
+};
+
+/// In place. Blocks (roundtrips) until the first configure arrives (left pending for
+/// the owner to apply and ack).
 pub fn init(self: *Window, d: *Display, title: [:0]const u8, width: i32, height: i32) void {
     self.root.init(d);
     self.* = .{
@@ -30,8 +41,6 @@ pub fn init(self: *Window, d: *Display, title: [:0]const u8, width: i32, height:
         .xdg_surface = c.xdg_wm_base_get_xdg_surface(d.globals.xdg_wm_base, self.root.surface).?,
         .toplevel = undefined,
         .decoration = undefined,
-        .width = width,
-        .height = height,
         .floating = .{ width, height },
     };
     _ = c.xdg_surface_add_listener(self.xdg_surface, &xdg_surface_l, self);
@@ -41,8 +50,8 @@ pub fn init(self: *Window, d: *Display, title: [:0]const u8, width: i32, height:
     c.xdg_toplevel_set_app_id(self.toplevel, "nurnami");
     self.decoration = c.zxdg_decoration_manager_v1_get_toplevel_decoration(d.globals.zxdg_decoration_manager_v1, self.toplevel).?;
     c.zxdg_toplevel_decoration_v1_set_mode(self.decoration, c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-    self.root.commit();
-    while (!self.configured) d.roundtrip();
+    _ = self.root.commit(); // initial commit, no buffer: asks for the first configure
+    while (self.pending == null) d.roundtrip();
 }
 
 pub fn setFullscreen(self: *Window, on: bool) void {
@@ -65,33 +74,44 @@ fn from(data: ?*anyopaque) *Window {
 }
 
 const xdg_surface_l = listener.fill(c.struct_xdg_surface_listener, struct {
-    pub fn configure(data: ?*anyopaque, s: ?*c.struct_xdg_surface, serial: u32) callconv(.c) void {
-        c.xdg_surface_ack_configure(s, serial);
-        from(data).configured = true;
+    pub fn configure(data: ?*anyopaque, _: ?*c.struct_xdg_surface, serial: u32) callconv(.c) void {
+        const self = from(data);
+        var cfg = self.incoming;
+        cfg.serial = serial;
+        self.pending = cfg; // a newer configure supersedes an unapplied one
     }
 });
 
 const toplevel_l = listener.fill(c.struct_xdg_toplevel_listener, struct {
     pub fn configure(data: ?*anyopaque, _: ?*c.struct_xdg_toplevel, w: i32, h: i32, states: [*c]c.struct_wl_array) callconv(.c) void {
         const self = from(data);
-        // Constrained states size the window for us; otherwise it floats.
-        var constrained = false;
+        var cfg: Configure = .{};
         const st: [*]const u32 = @ptrCast(@alignCast(states.*.data));
         for (st[0 .. states.*.size / 4]) |s| switch (s) {
-            c.XDG_TOPLEVEL_STATE_MAXIMIZED, c.XDG_TOPLEVEL_STATE_FULLSCREEN, c.XDG_TOPLEVEL_STATE_TILED_LEFT, c.XDG_TOPLEVEL_STATE_TILED_RIGHT, c.XDG_TOPLEVEL_STATE_TILED_TOP, c.XDG_TOPLEVEL_STATE_TILED_BOTTOM => constrained = true,
+            c.XDG_TOPLEVEL_STATE_FULLSCREEN => {
+                cfg.fullscreen = true;
+                cfg.constrained = true;
+            },
+            c.XDG_TOPLEVEL_STATE_MAXIMIZED, c.XDG_TOPLEVEL_STATE_TILED_LEFT, c.XDG_TOPLEVEL_STATE_TILED_RIGHT, c.XDG_TOPLEVEL_STATE_TILED_TOP, c.XDG_TOPLEVEL_STATE_TILED_BOTTOM => cfg.constrained = true,
             else => {},
         };
-        // 0 = we choose: back to the floating size.
-        const nw = if (w > 0) w else self.floating[0];
-        const nh = if (h > 0) h else self.floating[1];
-        if (!constrained) self.floating = .{ nw, nh };
-        if (nw != self.width or nh != self.height) {
-            self.width = nw;
-            self.height = nh;
-            self.resized = true;
-        }
+        // 0 = we choose: the floating size.
+        cfg.width = if (w > 0) w else self.floating[0];
+        cfg.height = if (h > 0) h else self.floating[1];
+        if (!cfg.constrained) self.floating = .{ cfg.width, cfg.height };
+        std.log.scoped(.wl).debug("configure {d}x{d} → {d}x{d} constrained={}", .{ w, h, cfg.width, cfg.height, cfg.constrained });
+        self.incoming = cfg;
     }
     pub fn close(data: ?*anyopaque, _: ?*c.struct_xdg_toplevel) callconv(.c) void {
         from(data).close_requested = true;
     }
 });
+
+/// The configure to apply now (cleared): the owner resizes its content to it and
+/// stages the ack on the root surface's next commit.
+pub fn takeConfigure(self: *Window) ?Configure {
+    const cfg = self.pending orelse return null;
+    self.pending = null;
+    self.root.stageAck(self.xdg_surface, cfg.serial);
+    return cfg;
+}

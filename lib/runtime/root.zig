@@ -166,9 +166,11 @@ pub const Runtime = struct {
     /// threads' eventfds, buffer-release eventfds, signals.
     pub fn tick(rt: *Runtime) !void {
         rt.routeInput();
-        for (rt.windows.items) |w| if (w.wl_window.resized) {
-            w.wl_window.resized = false;
-            w.root.resize(@floatFromInt(w.wl_window.width), @floatFromInt(w.wl_window.height));
+        // Configure state machine: apply the compositor's latest configure to the
+        // layer tree; its ack rides on the root's next commit (this tick).
+        for (rt.windows.items) |w| if (w.wl_window.takeConfigure()) |cfg| {
+            w.root.resize(@floatFromInt(cfg.width), @floatFromInt(cfg.height));
+            w.fullscreen = cfg.fullscreen;
         };
         if (rt.audio_ctx) |a| a.dispatch();
         for (rt.players.items) |p| try p.update();
@@ -419,10 +421,7 @@ pub const Layer = struct {
     // .solid
     solid_buffer: ?*c.struct_wl_buffer = null,
 
-    /// Structural change (child added/moved/restacked, sync child committed) waiting
-    /// for this surface's next commit.
-    needs_commit: bool = false,
-    /// Solid/visibility state must be re-attached on the next update.
+    /// Solid content changed: re-stage its buffer on the next update.
     dirty: bool = true,
     trace_last: TraceState = .drew,
     trace_since: i64 = 0,
@@ -446,7 +445,6 @@ pub const Layer = struct {
             l.surface = &l.owned_surface;
             l.surface.attachTo(parent.?.surface, o.mode);
             l.surface.setPosition(o.x, o.y);
-            parent.?.needs_commit = true;
         }
         l.surface.setSize(@intFromFloat(l.logical[0]), @intFromFloat(l.logical[1]));
         l.surface.owner = l;
@@ -469,7 +467,7 @@ pub const Layer = struct {
             _ = p.children.orderedRemove(i);
             break;
         };
-        p.needs_commit = true;
+        p.surface.needs_commit = true; // the subsurface goes away with the parent's commit
         l.device.ctx.device.deviceWaitIdle() catch {};
         l.teardown();
     }
@@ -522,19 +520,13 @@ pub const Layer = struct {
 
     pub fn move(l: *Layer, x: i32, y: i32) void {
         l.surface.setPosition(x, y);
-        l.parent.?.needs_commit = true;
     }
 
-    /// New logical size. Buffers follow on the next update (views: rebuilt at the new
-    /// size without unmapping; custom/solid: the compositor scales).
+    /// New logical size: the surface's viewport follows on this layer's next commit;
+    /// buffers too (views: rebuilt at the new size; custom/solid: the compositor scales).
     pub fn resize(l: *Layer, w: f32, h: f32) void {
-        if (l.logical[0] == w and l.logical[1] == h) return;
         l.logical = .{ w, h };
         l.surface.setSize(@intFromFloat(w), @intFromFloat(h));
-        l.dirty = true;
-        // Viewport state is double-buffered: commit it (a sync child also needs its
-        // parent to commit).
-        if (l.mapped) l.commitNow(null);
     }
 
     pub fn setVisible(l: *Layer, v: bool) void {
@@ -546,14 +538,11 @@ pub const Layer = struct {
     pub fn setMode(l: *Layer, m: Mode) void {
         l.mode = m;
         l.surface.setMode(m);
-        l.parent.?.needs_commit = true;
     }
 
     /// Crop the buffer (buffer pixels); null = whole buffer.
     pub fn setSource(l: *Layer, rect: ?[4]f64) void {
-        if (rect) |r| l.surface.setSource(r[0], r[1], r[2], r[3]) else l.surface.clearSource();
-        l.dirty = true;
-        if (l.mapped) l.commitNow(null);
+        l.surface.setSource(rect);
     }
 
     /// Change a solid layer's color.
@@ -563,7 +552,8 @@ pub const Layer = struct {
         l.space = s;
     }
 
-    /// The surface's image description for `space` (cached by the display).
+    /// The surface's image description for `space` (cached by the display; sent by
+    /// the surface only when it changes).
     fn describe(l: *Layer) void {
         const s = l.space;
         const lum = s.luminance();
@@ -576,7 +566,7 @@ pub const Layer = struct {
             .max_cll = s.max_cll,
             .max_fall = s.max_fall,
         }) catch |e| std.debug.panic("runtime: image description: {t}", .{e});
-        l.surface.describe(desc);
+        l.surface.setDescription(desc);
     }
 
     /// Solid color: premultiplied, sRGB-encoded (linearized for the surface).
@@ -619,7 +609,7 @@ pub const Layer = struct {
             if (x == sibling) break i;
         } else unreachable;
         list.insertAssumeCapacity(if (above) at + 1 else at, l); // removed one above: capacity is there
-        p.needs_commit = true;
+        // (the surface marked the parent: stacking applies on its commit)
     }
 
     /// Latest presentation feedback for this layer's surface.
@@ -649,18 +639,6 @@ pub const Layer = struct {
         }
     }
 
-    fn commitNow(l: *Layer, tag: ?i64) void {
-        l.describe();
-        const seq = l.surface.requestFeedback();
-        l.surface.commit();
-        if (tag) |t| l.tracker.committed(seq, sys.time.monotonicNs(), t);
-        l.needs_commit = false;
-        // A sync child's state applies on the parent's next commit.
-        if (l.parent) |p| if (l.mode == .sync) {
-            p.needs_commit = true;
-        };
-    }
-
     fn bufferExtent(l: *const Layer) ?vk.Extent2D {
         return switch (l.content) {
             .custom => |cu| cu.extent(cu.ctx),
@@ -671,23 +649,30 @@ pub const Layer = struct {
         };
     }
 
-    /// Children first, then this surface (draw/attach if due, commit if needed).
+    /// One step of this layer's state machine per tick, children first:
+    ///
+    ///   hidden & mapped  → stage detach (unmap); swapchain retired
+    ///   visible          → stage new content if due (a drawn frame / a solid buffer)
+    ///   always           → describe the content's color space
+    ///   then             → one commit if the surface has anything to carry
+    ///
+    /// The commit is the only one this layer makes; everything else only stages.
     fn update(l: *Layer) !void {
         for (l.children.items) |ch| try ch.update();
         l.tracker.update(l.surface);
         l.freeRetired();
 
+        var drawn: ?Drawn = null;
         if (!l.visible) {
             if (l.mapped) {
-                // Unmap once; buffers come back from the compositor and are freed
-                // like a retired swapchain.
+                // Buffers come back from the compositor and are freed like a retired
+                // swapchain.
                 try l.retire();
-                l.surface.unmap();
+                l.surface.stageBuffer(.detach);
                 l.mapped = false;
-                if (l.parent) |p| p.needs_commit = true;
             }
         } else switch (l.content) {
-            .views, .custom => try l.drawSwapchain(),
+            .views, .custom => drawn = try l.drawSwapchain(),
             .solid => |rgba| if (l.dirty or !l.mapped) {
                 if (l.solid_buffer == null) {
                     const ch = struct {
@@ -698,21 +683,27 @@ pub const Layer = struct {
                     const lin = gpu.color.srgbToLinear(rgba); // the surface is linear
                     l.solid_buffer = c.wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(l.rt.display.globals.wp_single_pixel_buffer_manager_v1, ch(lin[0]), ch(lin[1]), ch(lin[2]), ch(lin[3])).?;
                 }
-                c.wl_surface_attach(l.surface.surface, l.solid_buffer, 0, 0);
-                c.wl_surface_damage_buffer(l.surface.surface, 0, 0, 1, 1);
-                l.commitNow(null);
+                l.surface.stageBuffer(.{ .plain = l.solid_buffer.? });
                 l.mapped = true;
             },
         }
         l.dirty = false;
-        if (l.needs_commit) l.commitNow(null);
+        l.describe();
+        if (l.surface.dirty()) {
+            const seq = l.surface.commit();
+            if (drawn) |d| l.tracker.committed(seq, d.at, d.tag);
+        }
     }
 
-    fn drawSwapchain(l: *Layer) !void {
+    const Drawn = struct { at: i64, tag: i64 };
+
+    /// Render and stage a frame if the compositor wants one and there is something to
+    /// show; the caller commits.
+    fn drawSwapchain(l: *Layer) !?Drawn {
         const rt = l.rt;
         const d = l.device;
         if (l.content == .views and l.surface.scale120 != l.scale120) l.scale120 = l.surface.scale120;
-        const want = l.bufferExtent() orelse return;
+        const want = l.bufferExtent() orelse return null;
         if (l.swapchain) |sc| {
             if (sc.extent.width != want.width or sc.extent.height != want.height) try l.retire();
         }
@@ -727,15 +718,15 @@ pub const Layer = struct {
         }
         const sc = l.swapchain.?;
         if (!sc.ready()) {
-            l.traceState(if (sc.wanted) .no_free_buffer else .waiting_frame_callback);
-            return;
+            l.traceState(if (l.surface.frame_wanted) .no_free_buffer else .waiting_frame_callback);
+            return null;
         }
 
         const now = sys.time.monotonicNs();
         const tag: i64 = switch (l.content) {
             .custom => |cu| try cu.plan(cu.ctx, now + l.latency()) orelse {
                 l.traceState(.plan_skipped);
-                return;
+                return null;
             },
             else => now,
         };
@@ -761,13 +752,9 @@ pub const Layer = struct {
             nw += 1;
         }
         const value = try d.rec.submit(&d.ctx, waits[0..nw], &.{f.signal});
-        const seq = try sc.present(&d.ctx, f, &d.rec.timeline, value);
-        l.tracker.committed(seq, now, tag);
-        l.needs_commit = false;
+        try sc.present(&d.ctx, f, &d.rec.timeline, value);
         l.mapped = true;
-        if (l.parent) |p| if (l.mode == .sync) {
-            p.needs_commit = true;
-        };
+        return .{ .at = now, .tag = tag };
     }
 
     /// Move the current swapchain to `retired` without touching the surface; it is
@@ -815,18 +802,18 @@ pub const Window = struct {
     rt: *Runtime,
     wl_window: wl.Window,
     root: *Layer,
+    /// From the latest applied configure.
+    fullscreen: bool = false,
 
     pub fn create(rt: *Runtime, title: [:0]const u8, o: LayerOptions) !*Window {
         try rt.windows.ensureUnusedCapacity(rt.gpa, 1);
         const w = try rt.gpa.create(Window);
         errdefer rt.gpa.destroy(w);
-        w.rt = rt;
+        w.* = .{ .rt = rt, .wl_window = undefined, .root = undefined };
         w.wl_window.init(&rt.display, title, @intCast(o.width), @intCast(o.height));
         errdefer w.wl_window.deinit();
-        var ro = o;
-        ro.width = @intCast(w.wl_window.width);
-        ro.height = @intCast(w.wl_window.height);
-        w.root = try Layer.create(rt, null, &w.wl_window.root, ro);
+        // The first configure is applied (and acked) by the first tick like any other.
+        w.root = try Layer.create(rt, null, &w.wl_window.root, o);
         rt.windows.appendAssumeCapacity(w);
         return w;
     }

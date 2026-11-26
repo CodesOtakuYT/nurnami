@@ -38,10 +38,12 @@ test "toplevel with a desync subsurface" {
     child.attachTo(&w.root, .desync);
     child.setPosition(10, 10);
     child.setSize(100, 100);
-    child.commit();
-    w.root.commit();
+    const cfg = w.takeConfigure().?; // init waited for the first configure
+    try std.testing.expect(cfg.width > 0 and cfg.height > 0);
+    _ = child.commit();
+    _ = w.root.commit(); // carries the ack and the child's placement
     d.roundtrip();
-    try std.testing.expect(w.configured);
+    try std.testing.expect(!w.root.dirty());
 }
 
 test "outputs are bound and report a mode" {

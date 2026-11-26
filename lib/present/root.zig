@@ -29,6 +29,7 @@ const Env = struct {
         self.d.attach(&self.loop);
         self.drm = sys.drm.Device.open(self.single.ctx.drm_render);
         self.w.init(&self.d, "nurnami present test", 640, 360);
+        _ = self.w.takeConfigure(); // acked with the first commit
     }
 
     fn deinit(self: *Env, gpa: std.mem.Allocator) void {
@@ -67,7 +68,8 @@ test "swapchain: 60 frames with presentation feedback" {
             const t: f32 = @as(f32, @floatFromInt(sc.frames)) / 60.0;
             cmd.clearColorImage(f.image.handle, gpu.Image.layout, &.{ .float_32 = .{ t, 0.2, 1 - t, 1 } }, &.{gpu.Image.range()});
             const v = try e.rec.submit(ctx, f.waits(), &.{f.signal});
-            _ = try sc.present(ctx, f, &e.rec.timeline, v);
+            try sc.present(ctx, f, &e.rec.timeline, v);
+            _ = e.w.root.commit();
         }
         e.pump();
     }
@@ -88,9 +90,9 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
     // The parent must be mapped for the subsurface to show: give it a solid buffer.
     const bg = c.wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(e.d.globals.wp_single_pixel_buffer_manager_v1, 0, 0, 0, std.math.maxInt(u32)).?;
     defer c.wl_buffer_destroy(bg);
-    c.wl_surface_attach(e.w.root.surface, bg, 0, 0);
+    e.w.root.stageBuffer(.{ .plain = bg });
     e.w.root.setSize(640, 360);
-    e.w.root.commit();
+    _ = e.w.root.commit();
 
     var child: wl.Surface = undefined;
     child.init(&e.d);
@@ -98,8 +100,9 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
     child.attachTo(&e.w.root, .desync);
     child.setPosition(20, 20);
     child.setSize(128, 72);
-    child.setSource(0, 0, 128, 72); // show the top-left quarter of the 256x144 images
-    e.w.root.commit();
+    child.setSource(.{ 0, 0, 128, 72 }); // show the top-left quarter of the 256x144 images
+    _ = child.commit();
+    _ = e.w.root.commit();
 
     // A producer (e.g. a video decoder) owns these; two, because the compositor keeps
     // the on-screen buffer until the next one replaces it.
@@ -135,8 +138,8 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
         const fence = try done.exportSyncFile(ctx);
         try bufs[k].attach(ctx, &child, .{ .sync_file = fence });
         if (fence >= 0) _ = std.os.linux.close(fence);
-        _ = child.requestFeedback();
-        child.commit();
+        child.stageFeedback();
+        _ = child.commit();
     }
     while (child.presented_count + child.discarded_count < 6) e.pump();
     try std.testing.expect(child.presented_count >= 1);

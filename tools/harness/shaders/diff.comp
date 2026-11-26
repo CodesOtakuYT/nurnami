@@ -13,9 +13,8 @@ layout(descriptor_heap, rgba16f) uniform readonly image2D linear_images[];
 layout(buffer_reference, scalar) buffer Result { uint bad; uint max_delta; };
 layout(push_constant, scalar) uniform Push { Result result; uint a; uint b; uvec2 size; uint tolerance; uint a_linear; } p;
 
-vec3 srgb_oetf(vec3 l) {
-    l = clamp(l, 0.0, 1.0);
-    return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, greaterThan(l, vec3(0.0031308)));
+vec3 srgb_oetf(vec3 l) { // as the compositor encodes sRGB (pure 2.2, gpu.color)
+    return pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.2));
 }
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;

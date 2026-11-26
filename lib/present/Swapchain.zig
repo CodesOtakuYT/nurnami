@@ -1,5 +1,5 @@
 //! A ring of `slots` owned dmabuf images, each a `present.Buffer`, presented on one
-//! surface. First-free buffer choice; pacing by wl_surface.frame callbacks.
+//! surface. First-free buffer choice; pacing by the surface's frame callbacks.
 //! `ready()` = the compositor asked for a frame and a buffer is free.
 //!
 //! Replacing a swapchain (resize, scale change) must never unmap the surface: the
@@ -29,9 +29,6 @@ frames: u64 = 0,
 /// be rendered by different queues/timelines). A retired swapchain is freed only
 /// after all of them completed.
 last_submit: [slots]?struct { timeline: *const gpu.Timeline, value: u64 } = @splat(null),
-/// Frame callback arrived (or first frame).
-wanted: bool = true,
-callback: ?*c.struct_wl_callback = null,
 
 pub const Frame = struct {
     slot: usize,
@@ -96,12 +93,11 @@ fn free(self: *Swapchain, ctx: *const gpu.Context) void {
         buf.deinit(ctx);
         img.deinit(ctx);
     }
-    if (self.callback) |cb| c.wl_callback_destroy(cb);
-    self.callback = null;
 }
 
+/// The compositor wants a frame (surface frame callback) and a buffer is free.
 pub fn ready(self: *const Swapchain) bool {
-    if (!self.wanted) return false;
+    if (!self.surface.frame_wanted) return false;
     for (&self.buffers) |*b| if (b.idle) return true;
     return false;
 }
@@ -116,28 +112,15 @@ pub fn next(self: *Swapchain, ctx: *const gpu.Context, cmd: vk.CommandBufferProx
     return .{ .slot = i, .image = &self.images[i], .wait = try b.writeWait(ctx), .signal = b.signal() };
 }
 
-/// Attach, request feedback + frame callback, commit. Call after the render
-/// submission (`submitted` on `timeline`) that waits/signals per `frame`.
-/// Returns the feedback sequence of this commit (see present.Tracker).
-pub fn present(self: *Swapchain, ctx: *const gpu.Context, frame: Frame, timeline: *const gpu.Timeline, submitted: u64) !?u64 {
+/// Stage the frame on the surface (buffer, frame callback, feedback) for its owner's
+/// next commit. Call after the render submission (`submitted` on `timeline`) that
+/// waits/signals per `frame`.
+pub fn present(self: *Swapchain, ctx: *const gpu.Context, frame: Frame, timeline: *const gpu.Timeline, submitted: u64) !void {
     const b = &self.buffers[frame.slot];
     if (frame.wait != null) b.consumed(timeline, submitted);
     self.last_submit[frame.slot] = .{ .timeline = timeline, .value = submitted };
     try b.attach(ctx, self.surface, .done);
-    self.wanted = false;
-    self.callback = c.wl_surface_frame(self.surface.surface).?;
-    _ = c.wl_callback_add_listener(self.callback, &frame_l, self);
-    const seq = self.surface.requestFeedback();
-    self.surface.commit();
+    self.surface.stageFrame();
+    self.surface.stageFeedback();
     self.frames += 1;
-    return seq;
-}
-
-const frame_l: c.struct_wl_callback_listener = .{ .done = onFrame };
-
-fn onFrame(data: ?*anyopaque, cb: ?*c.struct_wl_callback, _: u32) callconv(.c) void {
-    const self: *Swapchain = @ptrCast(@alignCast(data));
-    c.wl_callback_destroy(cb);
-    self.callback = null;
-    self.wanted = true;
 }
