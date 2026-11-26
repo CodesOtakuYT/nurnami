@@ -8,6 +8,8 @@ const features = @import("features.zig");
 const Instance = @import("Instance.zig");
 const Memory = @import("Memory.zig");
 const Retire = @import("Retire.zig");
+const Arena = @import("Arena.zig");
+const Upload = @import("Upload.zig");
 
 pub const Queue = struct {
     family: u32,
@@ -23,6 +25,10 @@ props: vk.PhysicalDeviceProperties,
 memory: *Memory,
 /// The one removal queue (resources freed when the GPU passes a timeline point).
 retire: *Retire,
+/// Megabuffers: every gpu.Buffer is a range of one of these.
+arena: *Arena,
+/// The per-frame upload ring.
+upload: *Upload,
 /// graphics + compute + transfer
 main: Queue,
 /// async compute, distinct family from `main`
@@ -87,6 +93,10 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
     self.retire.* = Retire.init(gpa);
     self.memory = try gpa.create(Memory);
     self.memory.* = Memory.init(self.device, self.instance.getPhysicalDeviceMemoryProperties(physical));
+    self.arena = try gpa.create(Arena);
+    self.arena.* = Arena.init(gpa);
+    self.upload = try gpa.create(Upload);
+    self.upload.* = try Upload.init(&self, gpa);
 
     self.main = self.queue(fams[0]);
     self.compute = self.queue(fams[1]);
@@ -97,8 +107,12 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
 }
 
 pub fn deinit(self: *Context, gpa: std.mem.Allocator) void {
-    self.retire.drain(self);
+    self.retire.drain(self); // may free buffers (arena ranges)
     gpa.destroy(self.retire);
+    self.upload.deinit(self);
+    gpa.destroy(self.upload);
+    self.arena.deinit(self);
+    gpa.destroy(self.arena);
     self.memory.deinit();
     gpa.destroy(self.memory);
     self.device.destroyDevice(null);

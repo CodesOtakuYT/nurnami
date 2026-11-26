@@ -234,7 +234,7 @@ pub fn main(init: std.process.Init) !u8 {
         .bus = try dbus.Bus.openSession(),
         .cast = undefined,
         .gpu_single = &single,
-        .heap = try gpu.Heap.init(&single.ctx),
+        .heap = try gpu.Heap.init(&single.ctx, gpa),
         .dev = try media.Device.init(&single.ctx),
         .pkt = c.av_packet_alloc().?,
     };

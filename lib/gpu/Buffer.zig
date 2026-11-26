@@ -1,35 +1,29 @@
-//! Buffer in `.mapped` memory (device-local + host-visible, ReBAR on the 3050): always
-//! mapped, always addressable from shaders by device address. One kind of buffer, no staging.
+//! A GPU buffer: a range of a megabuffer (`ctx.arena`), in `.mapped` memory
+//! (device-local + host-visible, ReBAR): always mapped, always addressable from
+//! shaders by device address. One kind of buffer, no staging, no per-buffer memory.
 const Buffer = @This();
 const std = @import("std");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
-const Memory = @import("Memory.zig");
+const Arena = @import("Arena.zig");
 
-handle: vk.Buffer,
-allocation: Memory.Allocation,
+range_: Arena.Slice,
 size: u64,
 address: vk.DeviceAddress,
 mapped: []u8,
 
-pub fn init(ctx: *const Context, size: u64, usage: vk.BufferUsageFlags) !Buffer {
-    var u = usage;
-    u.shader_device_address = true;
-    const handle = try ctx.device.createBuffer(&.{ .size = size, .usage = u, .sharing_mode = .exclusive }, null);
-    errdefer ctx.device.destroyBuffer(handle, null);
-    const allocation = try ctx.memory.buffer(handle, .mapped);
-    return .{
-        .handle = handle,
-        .allocation = allocation,
-        .size = size,
-        .address = ctx.device.getBufferDeviceAddress(&.{ .buffer = handle }),
-        .mapped = allocation.mapped[0..size],
-    };
+/// Storage data (by device address). 256-byte aligned: covers every buffer use.
+pub fn init(ctx: *const Context, size: u64) !Buffer {
+    return initIn(ctx, .storage, size, 256);
+}
+
+pub fn initIn(ctx: *const Context, class: Arena.Class, size: u64, alignment: u64) !Buffer {
+    const s = try ctx.arena.alloc(ctx, class, size, alignment);
+    return .{ .range_ = s, .size = size, .address = s.address, .mapped = s.mapped };
 }
 
 pub fn deinit(self: *Buffer, ctx: *const Context) void {
-    ctx.device.destroyBuffer(self.handle, null);
-    ctx.memory.free(self.allocation);
+    ctx.arena.free(self.range_);
 }
 
 pub fn slice(self: *const Buffer, comptime T: type) []T {

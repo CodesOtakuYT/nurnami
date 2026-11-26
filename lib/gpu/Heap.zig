@@ -4,6 +4,7 @@
 //! push data. Buffers never get descriptors — shaders use device addresses.
 const Heap = @This();
 const std = @import("std");
+const sys = @import("sys");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
 const Buffer = @import("Buffer.zig");
@@ -33,10 +34,9 @@ stride: u64,
 sampler_stride: u64,
 reserved: u64,
 sampler_reserved: u64,
-/// Free single slots / free runs of N slots (YCbCr descriptors span up to 3).
-free: std.ArrayList(u32) = .empty,
-free_runs: [4]std.ArrayList(u32) = @splat(.empty),
-next: u32 = 0,
+/// Descriptor slots (runs of up to 3 for YCbCr): the range math is sys.RangeAllocator.
+slots: sys.RangeAllocator,
+gpa: std.mem.Allocator,
 next_sampler: u32 = 0,
 /// Standard samplers, written once at init. Shaders take their index in push data.
 /// Guards slot allocation (take/release): decode threads write descriptors too.
@@ -45,7 +45,7 @@ lock: SpinLock = .{},
 nearest: u32 = undefined,
 linear: u32 = undefined,
 
-pub fn init(ctx: *const Context) !Heap {
+pub fn init(ctx: *const Context, gpa: std.mem.Allocator) !Heap {
     const p = ctx.heap_props;
     const stride = std.mem.alignForward(u64, @max(p.image_descriptor_size, p.buffer_descriptor_size), @max(p.image_descriptor_alignment, p.buffer_descriptor_alignment));
     const sampler_stride = std.mem.alignForward(u64, p.sampler_descriptor_size, p.sampler_descriptor_alignment);
@@ -53,8 +53,10 @@ pub fn init(ctx: *const Context) !Heap {
     // Embedded (YCbCr) samplers are in use, so reserve the larger range.
     const sampler_reserved = std.mem.alignForward(u64, p.min_sampler_heap_reserved_range_with_embedded, p.sampler_heap_alignment);
     var self: Heap = .{
-        .resources = try Buffer.init(ctx, stride * capacity + reserved, .{ .descriptor_heap_ext = true }),
-        .samplers = try Buffer.init(ctx, sampler_stride * sampler_capacity + sampler_reserved, .{ .descriptor_heap_ext = true }),
+        .resources = try Buffer.initIn(ctx, .descriptor_heap, stride * capacity + reserved, p.resource_heap_alignment),
+        .samplers = try Buffer.initIn(ctx, .descriptor_heap, sampler_stride * sampler_capacity + sampler_reserved, p.sampler_heap_alignment),
+        .slots = try sys.RangeAllocator.init(gpa, capacity),
+        .gpa = gpa,
         .stride = stride,
         .sampler_stride = sampler_stride,
         .reserved = reserved,
@@ -86,8 +88,8 @@ fn samplerInfo(filter: vk.Filter) vk.SamplerCreateInfo {
 }
 
 pub fn deinit(self: *Heap, ctx: *const Context, gpa: std.mem.Allocator) void {
-    self.free.deinit(gpa);
-    for (&self.free_runs) |*r| r.deinit(gpa);
+    _ = gpa;
+    self.slots.deinit(self.gpa);
     self.resources.deinit(ctx);
     self.samplers.deinit(ctx);
 }
@@ -110,12 +112,8 @@ pub fn plane(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format
 fn take(self: *Heap, n: u32) u32 {
     self.lock.lock();
     defer self.lock.unlock();
-    const list = if (n == 1) &self.free else &self.free_runs[n];
-    return list.pop() orelse blk: {
-        std.debug.assert(self.next + n <= capacity);
-        self.next += n;
-        break :blk self.next - n;
-    };
+    const at = (self.slots.alloc(self.gpa, n, 1) catch @panic("oom")) orelse std.debug.panic("gpu.Heap: {d} descriptor slots in use", .{capacity});
+    return @intCast(at);
 }
 
 /// A YCbCr image descriptor (view of the whole multi-planar image with the
@@ -144,10 +142,10 @@ pub fn ycbcr(self: *Heap, ctx: *const Context, img: vk.Image, conv: *const Ycbcr
 }
 
 pub fn releaseRun(self: *Heap, gpa: std.mem.Allocator, i: Index, slots: u32) void {
-    if (slots == 1) return self.release(gpa, i);
+    _ = gpa;
     self.lock.lock();
     defer self.lock.unlock();
-    self.free_runs[slots].append(gpa, @intFromEnum(i)) catch @panic("oom");
+    self.slots.release(self.gpa, @intFromEnum(i), slots) catch @panic("oom");
 }
 
 fn view(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format: vk.Format, aspect: vk.ImageAspectFlags) !Index {
@@ -168,9 +166,7 @@ fn view(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format: vk.
 }
 
 pub fn release(self: *Heap, gpa: std.mem.Allocator, i: Index) void {
-    self.lock.lock();
-    defer self.lock.unlock();
-    self.free.append(gpa, @intFromEnum(i)) catch @panic("oom");
+    self.releaseRun(gpa, i, 1);
 }
 
 fn sampler(self: *Heap, ctx: *const Context, info: vk.SamplerCreateInfo) !u32 {

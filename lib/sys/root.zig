@@ -21,6 +21,8 @@ pub const BlockingIo = @import("BlockingIo.zig");
 pub const thread = @import("thread.zig");
 pub const Signals = @import("Signals.zig");
 pub const cli = @import("cli.zig");
+pub const RangeAllocator = @import("RangeAllocator.zig");
+pub const RingAllocator = @import("RingAllocator.zig").RingAllocator;
 
 pub const Loop = struct {
     ring: linux.IoUring,

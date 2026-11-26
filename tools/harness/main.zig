@@ -120,7 +120,7 @@ pub fn main(init: std.process.Init) !u8 {
     const ctx = &single.ctx;
     var rec = try gpu.Recorder.init(ctx, ctx.main);
     defer rec.deinit(ctx);
-    var heap = try gpu.Heap.init(ctx);
+    var heap = try gpu.Heap.init(ctx, gpa);
     defer heap.deinit(ctx, gpa);
     var converter = media.Converter.init(gpa, ctx);
     defer converter.deinit();
@@ -128,7 +128,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const diff_shader = try gpu.Shader.create(ctx, .compute, spirv.@"diff.comp");
     defer gpu.Shader.destroy(ctx, diff_shader);
-    var result = try gpu.Buffer.init(ctx, @sizeOf(Diff), .{ .storage_buffer = true });
+    var result = try gpu.Buffer.init(ctx, @sizeOf(Diff));
     defer result.deinit(ctx);
 
     const dir = std.Io.Dir.cwd();

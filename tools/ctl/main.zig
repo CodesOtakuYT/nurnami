@@ -135,7 +135,7 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_p
     const ctx = &single.ctx;
     var rec = try gpu.Recorder.init(ctx, ctx.main);
     defer rec.deinit(ctx);
-    var heap = try gpu.Heap.init(ctx);
+    var heap = try gpu.Heap.init(ctx, gpa);
     defer heap.deinit(ctx, gpa);
     var dev = try media.Device.init(ctx);
     defer dev.deinit();

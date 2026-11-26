@@ -51,7 +51,7 @@ fn texturedTriangle(h: *H) !gpu.Image {
     const smp = heap.nearest;
 
     const Vertex = extern struct { pos: [2]f32, uv: [2]f32, color: [4]f32 };
-    var vb = try gpu.Buffer.init(h.ctx, 3 * @sizeOf(Vertex), .{ .storage_buffer = true });
+    var vb = try gpu.Buffer.init(h.ctx, 3 * @sizeOf(Vertex));
     defer vb.deinit(h.ctx);
     @memcpy(vb.slice(Vertex)[0..3], &[_]Vertex{
         .{ .pos = .{ 0, -0.8 }, .uv = .{ 0.5, 0 }, .color = gpu.color.srgbToLinear(.{ 1, 0.2, 0.2, 1 }) },

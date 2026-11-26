@@ -57,7 +57,7 @@ pub const Device = struct {
         errdefer d.ctx.deinit(gpa);
         d.rec = try gpu.Recorder.init(&d.ctx, d.ctx.main);
         errdefer d.rec.deinit(&d.ctx);
-        d.heap = try gpu.Heap.init(&d.ctx);
+        d.heap = try gpu.Heap.init(&d.ctx, gpa);
         d.drm = sys.drm.Device.open(d.ctx.drm_render);
         d.media_device = null;
         d.converter_ = null;

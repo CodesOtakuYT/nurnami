@@ -128,7 +128,7 @@ test "compute shader writes a heap-indexed storage image" {
     const ctx = &single.ctx;
     var rec = try Recorder.init(ctx, ctx.main);
     defer rec.deinit(ctx);
-    var heap = try Heap.init(ctx);
+    var heap = try Heap.init(ctx, gpa);
     defer heap.deinit(ctx, gpa);
     var img = try Image.init(ctx, .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 16, .height = 16 }, .usage = .{ .storage = true } });
     defer img.deinit(ctx);
