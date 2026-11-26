@@ -91,8 +91,8 @@ fn textCase(h: *H) !gpu.Image {
     defer big.deinit();
     var small = text.Font.init(&lib, fonts.inter_regular, 14);
     defer small.deinit();
-    var atlas = try text.Atlas.init(h.ctx, h.heap);
-    defer atlas.deinit(h.ctx, h.gpa, h.heap);
+    var atlas = try text.Atlas.init(h.gpa);
+    defer atlas.deinit();
     var r = try text.Renderer.init(h.ctx, h.heap);
     defer r.deinit(h.ctx);
 
@@ -102,13 +102,13 @@ fn textCase(h: *H) !gpu.Image {
     defer sub.deinit(h.gpa);
 
     r.begin();
-    try r.run(h.ctx, h.gpa, &atlas, &big, title, 12, 12 + big.ascent(), .{ 1, 1, 1, 1 });
-    try r.run(h.ctx, h.gpa, &atlas, &small, sub, 12, 60 + small.ascent(), .{ 0.6, 0.8, 1, 1 });
+    try r.run(&atlas, &big, title, 12, 12 + big.ascent(), .{ 1, 1, 1, 1 });
+    try r.run(&atlas, &small, sub, 12, 60 + small.ascent(), .{ 0.6, 0.8, 1, 1 });
 
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
     gpu.beginRendering(cmd, target.view, ext, .{ 0.07, 0.07, 0.1, 1 });
-    r.draw(cmd, &atlas, gpu.fullRect(ext));
+    try r.draw(cmd, &atlas, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
     return target;
@@ -125,8 +125,8 @@ fn paragraphCase(h: *H) !gpu.Image {
     defer lib.deinit();
     var font = text.Font.init(&lib, fonts.inter_regular, 16);
     defer font.deinit();
-    var atlas = try text.Atlas.init(h.ctx, h.heap);
-    defer atlas.deinit(h.ctx, h.gpa, h.heap);
+    var atlas = try text.Atlas.init(h.gpa);
+    defer atlas.deinit();
     var r = try text.Renderer.init(h.ctx, h.heap);
     defer r.deinit(h.ctx);
 
@@ -136,11 +136,11 @@ fn paragraphCase(h: *H) !gpu.Image {
     defer l.deinit(h.gpa);
 
     r.begin();
-    try r.layout(h.ctx, h.gpa, &atlas, &font, l, 20, 12, .{ 0.9, 0.92, 1, 1 });
+    try r.layout(&atlas, &font, l, 20, 12, .{ 0.9, 0.92, 1, 1 });
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
     gpu.beginRendering(cmd, target.view, ext, .{ 0.07, 0.07, 0.1, 1 });
-    r.draw(cmd, &atlas, gpu.fullRect(ext));
+    try r.draw(cmd, &atlas, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
     return target;
@@ -160,8 +160,8 @@ fn viewsCase(h: *H) !gpu.Image {
     defer lib.deinit();
     var font = text.Font.init(&lib, fonts.inter_regular, 18); // device pixels at 1.5x
     defer font.deinit();
-    var atlas = try text.Atlas.init(h.ctx, h.heap);
-    defer atlas.deinit(h.ctx, h.gpa, h.heap);
+    var atlas = try text.Atlas.init(h.gpa);
+    defer atlas.deinit();
     var r = try text.Renderer.init(h.ctx, h.heap);
     defer r.deinit(h.ctx);
 
@@ -175,8 +175,8 @@ fn viewsCase(h: *H) !gpu.Image {
             const l: *@This() = @ptrCast(@alignCast(ctx));
             const run = l.font.shape(l.h.gpa, l.s) catch unreachable;
             defer run.deinit(l.h.gpa);
-            l.r.run(t.ctx, l.h.gpa, l.atlas, l.font, run, 8, 8 + l.font.ascent(), .{ 1, 1, 1, 1 }) catch unreachable;
-            l.r.draw(cmd, l.atlas, t.area);
+            l.r.run(l.atlas, l.font, run, 8, 8 + l.font.ascent(), .{ 1, 1, 1, 1 }) catch unreachable;
+            l.r.draw(cmd, l.atlas, t.area) catch unreachable;
         }
     };
     const Noop = struct {

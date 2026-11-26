@@ -28,14 +28,14 @@ const Text = struct {
     fn init(t: *Text, gpa: std.mem.Allocator, dev: *rtm.Device) !void {
         t.lib = text.Font.Library.init();
         t.font = text.Font.init(&t.lib, fonts.inter_regular, 15);
-        t.atlas = try text.Atlas.init(&dev.ctx, &dev.heap);
+        t.atlas = try text.Atlas.init(gpa);
         t.renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
         t.gpa = gpa;
     }
 
     fn deinit(t: *Text, dev: *rtm.Device) void {
         t.renderer.deinit(&dev.ctx);
-        t.atlas.deinit(&dev.ctx, t.gpa, &dev.heap);
+        t.atlas.deinit();
         t.font.deinit();
         t.lib.deinit();
     }
@@ -54,7 +54,7 @@ const Text = struct {
         const tx = t.text;
         const r = tx.font.shape(tx.gpa, s) catch return;
         defer r.deinit(tx.gpa);
-        tx.renderer.run(t.vt.ctx, tx.gpa, &tx.atlas, &tx.font, r, 12 * t.k, t.y + tx.font.ascent(), t.color) catch return;
+        tx.renderer.run(&tx.atlas, &tx.font, r, 12 * t.k, t.y + tx.font.ascent(), t.color) catch return;
         t.y += tx.font.lineHeight();
     }
 
@@ -100,7 +100,7 @@ const App = struct {
         t.color = .{ 0.55, 0.65, 0.75, 1 };
         Text.line(&t, "drag panel · Space restack · H hide", .{});
         Text.line(&t, "S sync/desync · Esc quit", .{});
-        a.text.renderer.draw(cmd, &a.text.atlas, vt.area);
+        a.text.renderer.draw(cmd, &a.text.atlas, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
     }
 
     fn panelRender(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
@@ -112,7 +112,7 @@ const App = struct {
         Text.line(&t, "subsurface panel", .{});
         Text.line(&t, "mode {s}", .{if (a.panel_sync) "sync" else "desync"});
         Text.line(&t, "pointer {d:.0}, {d:.0}", .{ a.pointer[0], a.pointer[1] });
-        a.text.renderer.draw(cmd, &a.text.atlas, vt.area);
+        a.text.renderer.draw(cmd, &a.text.atlas, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
     }
 
     fn input(ctx: *anyopaque, e: scene.Event) void {

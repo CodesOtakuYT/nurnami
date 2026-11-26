@@ -1,5 +1,5 @@
-//! Draws shaped runs as instanced glyph quads sampling the atlas through the
-//! descriptor heap. Pixel-aligned, nearest sampling (glyphs are rasterized at size).
+//! Draws shaped runs as instanced glyph quads sampling this device's texture of the
+//! (shared) atlas through the descriptor heap. One renderer per device. Pixel-aligned, nearest sampling (glyphs are rasterized at size).
 //! Instance data lives in `frames` ring buffers (device-local, host-visible).
 const Renderer = @This();
 const std = @import("std");
@@ -14,6 +14,8 @@ pub const max_glyphs = 16384;
 
 pub const Instance = extern struct { pos: [2]f32, size: [2]f32, uv: [2]f32, color: [4]f32 };
 
+ctx: *const gpu.Context,
+heap: *gpu.Heap,
 vs: vk.ShaderEXT,
 fs: vk.ShaderEXT,
 sampler: u32,
@@ -27,6 +29,8 @@ drawn: u32 = 0,
 
 pub fn init(ctx: *const gpu.Context, heap: *gpu.Heap) !Renderer {
     var self: Renderer = .{
+        .ctx = ctx,
+        .heap = heap,
         .vs = try gpu.Shader.create(ctx, .vertex, spirv.@"glyph.vert"),
         .fs = try gpu.Shader.create(ctx, .fragment, spirv.@"glyph.frag"),
         .sampler = heap.nearest,
@@ -52,10 +56,10 @@ pub fn begin(self: *Renderer) void {
 }
 
 /// Queue a shaped run with its baseline origin at (x, y) in target pixels.
-pub fn run(self: *Renderer, ctx: *const gpu.Context, gpa: std.mem.Allocator, atlas: *Atlas, font: *const Font, r: Font.Run, x: f32, y: f32, color: [4]f32) !void {
+pub fn run(self: *Renderer, atlas: *Atlas, font: *const Font, r: Font.Run, x: f32, y: f32, color: [4]f32) !void {
     const out = self.ring[self.frame].slice(Instance);
     for (r.glyphs) |g| {
-        const e = try atlas.get(ctx, gpa, font, g.id);
+        const e = try atlas.get(font, g.id);
         if (e.w == 0) continue;
         std.debug.assert(self.count < max_glyphs);
         out[self.count] = .{
@@ -69,17 +73,18 @@ pub fn run(self: *Renderer, ctx: *const gpu.Context, gpa: std.mem.Allocator, atl
 }
 
 /// Queue a laid-out paragraph with its top-left at (x, y).
-pub fn layout(self: *Renderer, ctx: *const gpu.Context, gpa: std.mem.Allocator, atlas: *Atlas, font: *const Font, l: @import("Layout.zig"), x: f32, y: f32, color: [4]f32) !void {
+pub fn layout(self: *Renderer, atlas: *Atlas, font: *const Font, l: @import("Layout.zig"), x: f32, y: f32, color: [4]f32) !void {
     for (l.lines) |line| {
-        for (line.runs) |p| try self.run(ctx, gpa, atlas, font, p.run, x + p.x, y + line.baseline, color);
+        for (line.runs) |p| try self.run(atlas, font, p.run, x + p.x, y + line.baseline, color);
     }
 }
 
 /// Record the draw for everything queued, in `area` of the render target (glyph
 /// positions are relative to the area's top-left). Must be inside dynamic rendering
 /// with the heap bound.
-pub fn draw(self: *Renderer, cmd: vk.CommandBufferProxy, atlas: *const Atlas, area: vk.Rect2D) void {
+pub fn draw(self: *Renderer, cmd: vk.CommandBufferProxy, atlas: *Atlas, area: vk.Rect2D) !void {
     if (self.count == self.drawn) return;
+    const tex = try atlas.texture(self.ctx, self.heap);
     defer self.drawn = self.count;
     const extent = area.extent;
     gpu.Shader.defaultGraphicsState(cmd, area);
@@ -89,7 +94,7 @@ pub fn draw(self: *Renderer, cmd: vk.CommandBufferProxy, atlas: *const Atlas, ar
     gpu.Heap.push(cmd, &Push{
         .glyphs = self.ring[self.frame].address,
         .target_size = .{ @floatFromInt(extent.width), @floatFromInt(extent.height) },
-        .atlas = @intFromEnum(atlas.index),
+        .atlas = @intFromEnum(tex.index),
         .sampler_index = self.sampler,
     });
     cmd.draw(6, self.count - self.drawn, 0, self.drawn);

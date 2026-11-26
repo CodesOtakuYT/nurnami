@@ -402,7 +402,7 @@ const App = struct {
                 const s = std.fmt.bufPrint(&buf, f, args) catch return;
                 const r = d.a.font.shape(d.a.rt.gpa, s) catch return;
                 defer r.deinit(d.a.rt.gpa);
-                d.a.dbg_renderer.run(d.vt.ctx, d.a.rt.gpa, &d.a.atlas, &d.a.font, r, x * d.k, y * d.k + d.a.font.ascent(), color) catch {};
+                d.a.dbg_renderer.run(&d.a.atlas, &d.a.font, r, x * d.k, y * d.k + d.a.font.ascent(), color) catch {};
             }
         };
         const d: D = .{ .a = a, .vt = vt, .k = k };
@@ -563,7 +563,7 @@ const App = struct {
             d.label(100, y, if (ago < 3) white else dim, "{s}", .{e.text[0..e.len]});
             y += 18;
         }
-        a.dbg_renderer.draw(cmd, &a.atlas, vt.area);
+        a.dbg_renderer.draw(cmd, &a.atlas, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
     }
 
     fn planColor(p: rtm.Video.Plan, green: [4]f32, amber: [4]f32, red: [4]f32, blue: [4]f32, off: [4]f32) [4]f32 {
@@ -588,8 +588,8 @@ const App = struct {
         }) catch return;
         const r = a.font.shape(a.rt.gpa, s) catch return;
         defer r.deinit(a.rt.gpa);
-        a.renderer.run(vt.ctx, a.rt.gpa, &a.atlas, &a.font, r, 0, a.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
-        a.renderer.draw(cmd, &a.atlas, vt.area);
+        a.renderer.run(&a.atlas, &a.font, r, 0, a.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
+        a.renderer.draw(cmd, &a.atlas, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
     }
 };
 
@@ -612,8 +612,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer a.lib.deinit();
     a.font = text.Font.init(&a.lib, fonts.inter_regular, 16);
     defer a.font.deinit();
-    a.atlas = try text.Atlas.init(&dev.ctx, &dev.heap);
-    defer a.atlas.deinit(&dev.ctx, gpa, &dev.heap);
+    a.atlas = try text.Atlas.init(gpa);
+    defer a.atlas.deinit();
     a.renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
     defer a.renderer.deinit(&dev.ctx);
     a.dbg_renderer = try text.Renderer.init(&dev.ctx, &dev.heap);

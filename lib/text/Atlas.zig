@@ -1,6 +1,11 @@
-//! Single-channel (R8 coverage) glyph atlas on the GPU. Glyphs are rasterized by
-//! FreeType on first use and written straight into the image with host image copy:
-//! no staging buffer, no command buffer. Shelf packing; never evicts (grow later).
+//! Single-channel (R8 coverage) glyph atlas: one glyph cache, a texture per device.
+//!
+//! The cache (glyph → rect, shelf packing, the coverage pixels) is CPU-side and
+//! shared by every renderer on every GPU, so a glyph is rasterized by FreeType once.
+//! Each device that draws text gets its own R8 image (`texture(ctx, heap)`), brought
+//! up to date with host image copy right before use: only rects added since that
+//! device last synced are written — no staging buffer, no command buffer.
+//! Never evicts (grow later).
 const Atlas = @This();
 const std = @import("std");
 const gpu = @import("gpu");
@@ -22,30 +27,72 @@ pub const Entry = struct {
 
 const Key = struct { font: u32, glyph: u32 };
 
-image: gpu.Image,
-index: gpu.Heap.Index,
+gpa: std.mem.Allocator,
 map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
 shelf_x: u32 = 1,
 shelf_y: u32 = 1,
 shelf_h: u32 = 0,
+/// Coverage of the whole atlas (size × size), the source for every device texture.
+pixels: []u8,
+/// Rects in insertion order; a texture has synced the first `synced` of them.
+rects: std.ArrayList(Entry) = .empty,
+textures: std.ArrayList(Texture) = .empty,
 
-pub fn init(ctx: *const gpu.Context, heap: *gpu.Heap) !Atlas {
-    const image = try gpu.Image.init(ctx, .{ .format = .r8_unorm, .extent = .{ .width = size, .height = size }, .usage = .{ .sampled = true } });
-    // Host image copy writes only glyph rects; clear the rest once.
-    const zeros = try std.heap.page_allocator.alloc(u8, size * size);
-    defer std.heap.page_allocator.free(zeros);
-    @memset(zeros, 0);
-    try image.upload(ctx, zeros);
-    return .{ .image = image, .index = try heap.image(ctx, .sampled, image.handle, .r8_unorm) };
+/// One device's copy of the atlas.
+pub const Texture = struct {
+    ctx: *const gpu.Context,
+    heap: *gpu.Heap,
+    image: gpu.Image,
+    index: gpu.Heap.Index,
+    synced: usize = 0,
+};
+
+pub fn init(gpa: std.mem.Allocator) !Atlas {
+    const pixels = try gpa.alloc(u8, size * size);
+    @memset(pixels, 0);
+    return .{ .gpa = gpa, .pixels = pixels };
 }
 
-pub fn deinit(self: *Atlas, ctx: *const gpu.Context, gpa: std.mem.Allocator, heap: *gpu.Heap) void {
-    heap.release(gpa, self.index);
-    self.map.deinit(gpa);
-    self.image.deinit(ctx);
+pub fn deinit(self: *Atlas) void {
+    for (self.textures.items) |*t| {
+        t.heap.release(self.gpa, t.index);
+        t.image.deinit(t.ctx);
+    }
+    self.textures.deinit(self.gpa);
+    self.rects.deinit(self.gpa);
+    self.map.deinit(self.gpa);
+    self.gpa.free(self.pixels);
 }
 
-pub fn get(self: *Atlas, ctx: *const gpu.Context, gpa: std.mem.Allocator, font: *const Font, glyph: u32) !Entry {
+/// This device's texture, with every glyph cached so far uploaded.
+pub fn texture(self: *Atlas, ctx: *const gpu.Context, heap: *gpu.Heap) !*Texture {
+    const t = for (self.textures.items) |*t| {
+        if (t.ctx == ctx) break t;
+    } else blk: {
+        const image = try gpu.Image.init(ctx, .{ .format = .r8_unorm, .extent = .{ .width = size, .height = size }, .usage = .{ .sampled = true } });
+        try self.textures.append(self.gpa, .{ .ctx = ctx, .heap = heap, .image = image, .index = try heap.image(ctx, .sampled, image.handle, .r8_unorm) });
+        const t = &self.textures.items[self.textures.items.len - 1];
+        try t.image.upload(ctx, self.pixels); // everything so far in one copy
+        t.synced = self.rects.items.len;
+        break :blk t;
+    };
+    if (t.synced < self.rects.items.len) {
+        var tight: std.ArrayList(u8) = .empty;
+        defer tight.deinit(self.gpa);
+        for (self.rects.items[t.synced..]) |e| {
+            try tight.resize(self.gpa, @as(usize, e.w) * e.h);
+            for (0..e.h) |row| @memcpy(tight.items[row * e.w ..][0..e.w], self.pixels[(@as(usize, e.y) + row) * size + e.x ..][0..e.w]);
+            try t.image.uploadRect(ctx, e.x, e.y, e.w, e.h, tight.items);
+        }
+        t.synced = self.rects.items.len;
+    }
+    return t;
+}
+
+/// The glyph's rect, rasterizing it into the cache on first use (CPU only; devices
+/// pick it up on their next `texture`).
+pub fn get(self: *Atlas, font: *const Font, glyph: u32) !Entry {
+    const gpa = self.gpa;
     const key: Key = .{ .font = font.id, .glyph = glyph };
     if (self.map.get(key)) |e| return e;
 
@@ -66,12 +113,10 @@ pub fn get(self: *Atlas, ctx: *const gpu.Context, gpa: std.mem.Allocator, font: 
         self.shelf_x += e.w + 1;
         self.shelf_h = @max(self.shelf_h, e.h);
 
-        // FreeType rows may be padded (pitch); pack them tightly for the copy.
-        const tight = try gpa.alloc(u8, @as(usize, e.w) * e.h);
-        defer gpa.free(tight);
+        // FreeType rows may be padded (pitch).
         const pitch: usize = @intCast(bm.pitch);
-        for (0..e.h) |row| @memcpy(tight[row * e.w ..][0..e.w], bm.buffer[row * pitch ..][0..e.w]);
-        try self.image.uploadRect(ctx, e.x, e.y, e.w, e.h, tight);
+        for (0..e.h) |row| @memcpy(self.pixels[(@as(usize, e.y) + row) * size + e.x ..][0..e.w], bm.buffer[row * pitch ..][0..e.w]);
+        try self.rects.append(gpa, e);
     }
     try self.map.put(gpa, key, e);
     return e;
