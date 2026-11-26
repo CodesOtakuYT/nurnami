@@ -12,6 +12,9 @@ pub const Recorder = @import("Recorder.zig");
 pub const Memory = @import("Memory.zig");
 pub const SyncFileSemaphore = @import("SyncFileSemaphore.zig");
 pub const Buffer = @import("Buffer.zig");
+pub const Resources = @import("Resources.zig");
+pub const ImageId = Resources.ImageId;
+pub const BufferId = Resources.BufferId;
 pub const Heap = @import("Heap.zig");
 pub const Shader = @import("Shader.zig");
 pub const Ycbcr = @import("Ycbcr.zig");
@@ -84,8 +87,9 @@ test "clear on gpu, read back via host image copy" {
     const ctx = &single.ctx;
     var rec = try Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
-    var img = try Image.init(ctx, .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 16, .height = 16 }, .usage = .{ .transfer_dst = true, .storage = true, .color_attachment = true } });
-    defer img.deinit(ctx);
+    const img_id = try ctx.resources.createImage(ctx, "gpu: img", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 16, .height = 16 }, .usage = .{ .transfer_dst = true, .storage = true, .color_attachment = true } });
+    defer ctx.resources.destroyImage(ctx, img_id);
+    const img = ctx.resources.image(img_id);
 
     const cmd = try rec.begin(ctx);
     cmd.clearColorImage(img.handle, Image.layout, &.{ .float_32 = .{ 1, 0, 128.0 / 255.0, 1 } }, &.{Image.range()});
@@ -105,8 +109,9 @@ test "export a dmabuf image and a sync_file" {
     const mods = try Image.supportedModifiers(ctx, gpa, .b8g8r8a8_unorm, .{ .color_attachment = true, .storage_image = true });
     defer gpa.free(mods);
     try std.testing.expect(mods.len > 0);
-    var img = try Image.init(ctx, .{ .format = .b8g8r8a8_unorm, .extent = .{ .width = 256, .height = 256 }, .usage = .{ .color_attachment = true, .storage = true, .transfer_dst = true }, .tiling = .{ .dmabuf = mods } });
-    defer img.deinit(ctx);
+    const img_id = try ctx.resources.createImage(ctx, "gpu: img", .{ .format = .b8g8r8a8_unorm, .extent = .{ .width = 256, .height = 256 }, .usage = .{ .color_attachment = true, .storage = true, .transfer_dst = true }, .tiling = .{ .dmabuf = mods } });
+    defer ctx.resources.destroyImage(ctx, img_id);
+    const img = ctx.resources.image(img_id);
     try std.testing.expect(img.dmabuf.?.fd >= 0 and img.dmabuf.?.stride >= 256 * 4);
     try std.testing.expectEqual(@as(u32, 1), ctx.memory.stats.get(.dmabuf).count);
     var rec = try Recorder.init(ctx, gpa, ctx.main);
@@ -133,8 +138,9 @@ test "compute shader writes a heap-indexed storage image" {
     defer rec.deinit(ctx);
     var heap = try Heap.init(ctx, gpa);
     defer heap.deinit(ctx, gpa);
-    var img = try Image.init(ctx, .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 16, .height = 16 }, .usage = .{ .storage = true } });
-    defer img.deinit(ctx);
+    const img_id = try ctx.resources.createImage(ctx, "gpu: img", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 16, .height = 16 }, .usage = .{ .storage = true } });
+    defer ctx.resources.destroyImage(ctx, img_id);
+    const img = ctx.resources.image(img_id);
     const idx = try heap.image(ctx, .storage, img.handle, img.format);
     const sh = try Shader.create(ctx, .compute, spirv.@"test_gradient.comp");
     defer Shader.destroy(ctx, sh);
@@ -185,20 +191,41 @@ test "device-only buffers: filled through the upload ring, read back exactly" {
     const ctx = &single.ctx;
     var rec = try Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
-    var dev_buf = try Buffer.initDevice(ctx, 4096);
-    defer dev_buf.deinit(ctx);
+    const dev_id = try ctx.resources.createDeviceBuffer(ctx, "test: device", 4096);
+    defer ctx.resources.destroyBuffer(ctx, dev_id);
+    const dev_buf = ctx.resources.buffer(dev_id);
     try std.testing.expectEqual(@as(usize, 0), dev_buf.mapped.len); // not CPU-visible
-    var back = try Buffer.init(ctx, 4096);
-    defer back.deinit(ctx);
+    const back_id = try ctx.resources.createBuffer(ctx, "test: readback", 4096);
+    defer ctx.resources.destroyBuffer(ctx, back_id);
+    const back = ctx.resources.buffer(back_id);
     var data: [4096]u8 = undefined;
     for (&data, 0..) |*x, i| x.* = @truncate(i * 7);
 
     const cmd = try rec.begin(ctx);
-    try rec.copyToBuffer(ctx, cmd, &dev_buf, 0, &data, .{ .stage = .{ .copy = true }, .access = .{ .transfer_read = true } });
+    try rec.copyToBuffer(ctx, cmd, dev_buf, 0, &data, .{ .stage = .{ .copy = true }, .access = .{ .transfer_read = true } });
     const src_b, const src_o = Arena.bufferOf(dev_buf.range_);
     const dst_b, const dst_o = Arena.bufferOf(back.range_);
     const region: vk.BufferCopy = .{ .src_offset = src_o, .dst_offset = dst_o, .size = data.len };
     cmd.copyBuffer(src_b, dst_b, &.{region});
     try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
     try std.testing.expectEqualSlices(u8, &data, back.mapped);
+}
+
+test "resources: ids go stale on destroy; live counts" {
+    const gpa = std.testing.allocator;
+    var single: Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    const before = ctx.resources.counts();
+    const a = try ctx.resources.createBuffer(ctx, "test: a", 64);
+    const img = try ctx.resources.createImage(ctx, "test: img", .{ .format = .r8_unorm, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .sampled = true } });
+    try std.testing.expectEqual(before.buffers + 1, ctx.resources.counts().buffers);
+    ctx.resources.destroyBuffer(ctx, a);
+    try std.testing.expect(ctx.resources.buffers.tryGet(a) == null);
+    const b = try ctx.resources.createBuffer(ctx, "test: b", 64); // reuses the slot
+    try std.testing.expect(a != b);
+    ctx.resources.destroyBuffer(ctx, b);
+    ctx.resources.destroyImage(ctx, img);
+    try std.testing.expectEqual(before.images, ctx.resources.counts().images);
 }

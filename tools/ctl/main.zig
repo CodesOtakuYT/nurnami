@@ -149,8 +149,9 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_p
         defer d.release(f);
         if (n != want) continue;
         std.debug.print("frame {d}: {d}x{d} pts {d} ns, {t} {s} range, {d}-bit, image {t}\n", .{ n, f.width, f.height, f.pts_ns, f.color.matrix, if (f.color.full_range) "full" else "limited", f.color.bit_depth, f.surface.image.format });
-        var target = try gpu.Image.init(ctx, .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = f.width, .height = f.height }, .usage = .{ .storage = true } });
-        defer target.deinit(ctx);
+        const target_id = try ctx.resources.createImage(ctx, "ctl: target", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = f.width, .height = f.height }, .usage = .{ .storage = true } });
+        defer ctx.resources.destroyImage(ctx, target_id);
+        const target = ctx.resources.image(target_id);
         const dst = try heap.image(ctx, .storage, target.handle, target.format);
         defer heap.release(gpa, dst);
         const cmd = try rec.begin(ctx);

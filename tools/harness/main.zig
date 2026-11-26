@@ -34,17 +34,17 @@ pub const H = struct {
 
     /// Render target for a case: linear RGBA16F, usable as attachment, storage and
     /// transfer dst.
-    pub fn target(h: *H, width: u32, height: u32) !gpu.Image {
+    pub fn target(h: *H, width: u32, height: u32) !gpu.ImageId {
         return h.targetOf(format, width, height);
     }
 
     /// Target for already-encoded output (compared as-is).
-    pub fn encodedTarget(h: *H, width: u32, height: u32) !gpu.Image {
+    pub fn encodedTarget(h: *H, width: u32, height: u32) !gpu.ImageId {
         return h.targetOf(encoded_format, width, height);
     }
 
-    fn targetOf(h: *H, f: vk.Format, width: u32, height: u32) !gpu.Image {
-        return gpu.Image.init(h.ctx, .{
+    fn targetOf(h: *H, f: vk.Format, width: u32, height: u32) !gpu.ImageId {
+        return h.ctx.resources.createImage(h.ctx, "harness: target", .{
             .format = f,
             .extent = .{ .width = width, .height = height },
             .usage = .{ .color_attachment = true, .storage = true, .transfer_dst = true },
@@ -61,7 +61,7 @@ pub const Case = struct {
     /// Per-channel tolerance (0..255) when comparing against the golden.
     tolerance: u8 = 0,
     /// Render into a target from `h.target` and return it; the harness owns it after.
-    run: *const fn (*H) anyerror!gpu.Image,
+    run: *const fn (*H) anyerror!gpu.ImageId,
 };
 
 const Diff = struct { bad: u32, max_delta: u32 };
@@ -128,8 +128,9 @@ pub fn main(init: std.process.Init) !u8 {
 
     const diff_shader = try gpu.Shader.create(ctx, .compute, spirv.@"diff.comp");
     defer gpu.Shader.destroy(ctx, diff_shader);
-    var result = try gpu.Buffer.init(ctx, @sizeOf(Diff));
-    defer result.deinit(ctx);
+    const result_id = try ctx.resources.createBuffer(ctx, "harness: result", @sizeOf(Diff));
+    defer ctx.resources.destroyBuffer(ctx, result_id);
+    const result = ctx.resources.buffer(result_id);
 
     const dir = std.Io.Dir.cwd();
     try dir.createDirPath(io, golden_dir);
@@ -139,14 +140,15 @@ pub fn main(init: std.process.Init) !u8 {
     for (cases) |case| {
         if (std.mem.indexOf(u8, case.name, filter) == null) continue;
         ran += 1;
-        var got = try case.run(&h);
-        defer got.deinit(ctx);
+        const got_id = try case.run(&h);
+        defer ctx.resources.destroyImage(ctx, got_id);
+        const got = ctx.resources.image(got_id);
 
         var path_buf: [256]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.pam", .{ golden_dir, case.name });
 
         if (update and case.reference == null) {
-            const img = try readback(&h, &got);
+            const img = try readback(&h, got);
             defer img.free(gpa);
             const enc = try pix.encodePam(gpa, img);
             defer gpa.free(enc);
@@ -168,16 +170,17 @@ pub fn main(init: std.process.Init) !u8 {
             failed += 1;
             continue;
         }
-        var want = try h.encodedTarget(want_cpu.width, want_cpu.height);
-        defer want.deinit(ctx);
+        const want_id = try h.encodedTarget(want_cpu.width, want_cpu.height);
+        defer ctx.resources.destroyImage(ctx, want_id);
+        const want = ctx.resources.image(want_id);
         try want.upload(ctx, want_cpu.data);
 
-        const d = try gpuDiff(&h, &got, &want, case.tolerance, diff_shader, &result);
+        const d = try gpuDiff(&h, got, want, case.tolerance, diff_shader, result);
         if (d.bad == 0) {
             std.debug.print("ok     {s} (max delta {d})\n", .{ case.name, d.max_delta });
         } else {
             failed += 1;
-            const img = try readback(&h, &got);
+            const img = try readback(&h, got);
             defer img.free(gpa);
             const enc = try pix.encodePam(gpa, img);
             defer gpa.free(enc);

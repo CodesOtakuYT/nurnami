@@ -1,6 +1,6 @@
-//! A GPU buffer: a range of a megabuffer (`ctx.arena`), in `.mapped` memory
-//! (device-local + host-visible, ReBAR): always mapped, always addressable from
-//! shaders by device address. One kind of buffer, no staging, no per-buffer memory.
+//! A GPU buffer: a range of a megabuffer (`ctx.arena`) of one class (mapped
+//! storage, GPU-only, descriptor heap), always addressable by device address; no
+//! per-buffer memory. Created and named through `ctx.resources` (a `BufferId`).
 const Buffer = @This();
 const std = @import("std");
 const vk = @import("vulkan");
@@ -12,19 +12,9 @@ size: u64,
 address: vk.DeviceAddress,
 mapped: []u8,
 
-/// Storage data (by device address), CPU-mapped. 256-byte aligned: covers every
-/// buffer use.
-pub fn init(ctx: *const Context, size: u64) !Buffer {
-    return initIn(ctx, .storage, size, 256);
-}
-
-/// GPU-only storage (not mapped; `mapped` is empty): fill it with
-/// `Recorder.copyToBuffer`.
-pub fn initDevice(ctx: *const Context, size: u64) !Buffer {
-    return initIn(ctx, .device, size, 256);
-}
-
-pub fn initIn(ctx: *const Context, class: Arena.Class, size: u64, alignment: u64) !Buffer {
+/// Through `Resources.createBuffer*` (the registry owns every buffer). `.device`
+/// buffers have an empty `mapped`.
+pub fn init(ctx: *const Context, class: Arena.Class, size: u64, alignment: u64) !Buffer {
     const s = try ctx.arena.alloc(ctx, class, size, alignment);
     return .{ .range_ = s, .size = size, .address = s.address, .mapped = s.mapped };
 }

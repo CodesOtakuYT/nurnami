@@ -22,7 +22,9 @@ pub const format: vk.Format = .r16g16b16a16_sfloat;
 
 surface: *wl.Surface,
 extent: vk.Extent2D,
-images: [slots]gpu.Image,
+/// Owned by id in ctx.resources; `images[i]` points at `image_ids[i]` (stable).
+image_ids: [slots]gpu.ImageId,
+images: [slots]*gpu.Image,
 buffers: [slots]Buffer,
 frames: u64 = 0,
 /// Per image: the last submission that rendered into it (timeline + value; images may
@@ -47,15 +49,16 @@ pub const Frame = struct {
 pub fn init(self: *Swapchain, gpa: std.mem.Allocator, ctx: *const gpu.Context, d: *wl.Display, loop: *sys.Loop, drm: sys.drm.Device, surface: *wl.Surface, extent: vk.Extent2D) !void {
     const mods = try Buffer.modifiers(gpa, ctx, d, format);
     defer gpa.free(mods);
-    self.* = .{ .surface = surface, .extent = extent, .images = undefined, .buffers = undefined };
-    for (&self.images, &self.buffers) |*img, *buf| {
-        img.* = try gpu.Image.init(ctx, .{
+    self.* = .{ .surface = surface, .extent = extent, .image_ids = undefined, .images = undefined, .buffers = undefined };
+    for (&self.image_ids, &self.images, &self.buffers) |*id, *img, *buf| {
+        id.* = try ctx.resources.createImage(ctx, "present: swapchain image", .{
             .format = format,
             .extent = extent,
             .usage = .{ .color_attachment = true, .storage = true, .transfer_dst = true },
             .tiling = .{ .dmabuf = mods },
         });
-        try buf.init(ctx, d, loop, drm, img);
+        img.* = ctx.resources.image(id.*);
+        try buf.init(ctx, d, loop, drm, img.*);
     }
 }
 
@@ -89,9 +92,9 @@ pub fn destroyReleased(self: *Swapchain, ctx: *const gpu.Context) void {
 }
 
 fn free(self: *Swapchain, ctx: *const gpu.Context) void {
-    for (&self.images, &self.buffers) |*img, *buf| {
+    for (self.image_ids, &self.buffers) |id, *buf| {
         buf.deinit(ctx);
-        img.deinit(ctx);
+        ctx.resources.destroyImage(ctx, id);
     }
 }
 
@@ -109,7 +112,7 @@ pub fn next(self: *Swapchain, ctx: *const gpu.Context, cmd: vk.CommandBufferProx
     } else unreachable; // callers check ready()
     const b = &self.buffers[i];
     self.images[i].initBarrier(cmd, gpu.Scope.render_target);
-    return .{ .slot = i, .image = &self.images[i], .wait = try b.writeWait(ctx), .signal = b.signal() };
+    return .{ .slot = i, .image = self.images[i], .wait = try b.writeWait(ctx), .signal = b.signal() };
 }
 
 /// Stage the frame on the surface (buffer, frame callback, feedback) for its owner's

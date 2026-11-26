@@ -11,7 +11,9 @@ const log = std.log.scoped(.media);
 
 pub const Surface = struct {
     ctx: *const gpu.Context,
-    image: gpu.Image,
+    /// Owned by id in ctx.resources; the pointer is stable while it lives.
+    image_id: gpu.ImageId,
+    image: *gpu.Image,
     image_usage: vk.ImageUsageFlags,
     image_flags: vk.ImageCreateFlags,
     sem: gpu.Timeline,
@@ -72,7 +74,7 @@ fn newSurface(pc: *PoolCtx) ![*c]c.AVBufferRef {
         .gpa = pc.gpa,
         .image_usage = usage,
         .image_flags = flags,
-        .image = try gpu.Image.init(ctx, .{
+        .image_id = try ctx.resources.createImage(ctx, "media: frame pool surface", .{
             .format = @enumFromInt(vkfc.format[0]),
             .extent = .{ .width = @intCast(hwfc.width), .height = @intCast(hwfc.height) },
             .usage = usage,
@@ -81,9 +83,11 @@ fn newSurface(pc: *PoolCtx) ![*c]c.AVBufferRef {
             .p_next = vkfc.create_pnext,
             .queue_families = &families,
         }),
+        .image = undefined,
         .sem = undefined,
         .vkf = c.av_vk_frame_alloc() orelse return error.OutOfMemory,
     };
+    s.image = ctx.resources.image(s.image_id);
     s.sem = try gpu.Timeline.init(ctx);
     const f = s.vkf;
     f.img[0] = Device.raw(c.VkImage, s.image.handle);
@@ -105,7 +109,7 @@ fn freeSurface(opaque_: ?*anyopaque, _: [*c]u8) callconv(.c) void {
     s.sem.wait(s.ctx, s.vkf.sem_value[0]) catch {};
     if (s.ycbcr) |y| y.heap.releaseRun(s.gpa, y.index, y.slots);
     s.sem.deinit(s.ctx);
-    s.image.deinit(s.ctx);
+    s.ctx.resources.destroyImage(s.ctx, s.image_id);
     c.av_free(s.vkf);
     s.gpa.destroy(s);
 }

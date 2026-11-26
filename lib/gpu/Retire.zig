@@ -9,15 +9,14 @@ const vk = @import("vulkan");
 const SpinLock = @import("sys").SpinLock;
 const Context = @import("Context.zig");
 const Heap = @import("Heap.zig");
-const Image = @import("Image.zig");
-const Buffer = @import("Buffer.zig");
+const Resources = @import("Resources.zig");
 const Timeline = @import("Timeline.zig");
 
 pub const Item = union(enum) {
     /// Descriptor heap slot(s) (`run` > 1 for multi-slot YCbCr descriptors).
     heap_slot: struct { heap: *Heap, index: Heap.Index, run: u32 = 1 },
-    image: Image,
-    buffer: Buffer,
+    image: Resources.ImageId,
+    buffer: Resources.BufferId,
     shader: vk.ShaderEXT,
 };
 
@@ -75,8 +74,8 @@ pub fn drain(self: *Retire, ctx: *const Context) void {
 fn free(ctx: *const Context, gpa: std.mem.Allocator, item: *Item) void {
     switch (item.*) {
         .heap_slot => |h| h.heap.releaseRun(gpa, h.index, h.run),
-        .image => |*img| img.deinit(ctx),
-        .buffer => |*b| b.deinit(ctx),
+        .image => |id| ctx.resources.destroyImage(ctx, id),
+        .buffer => |id| ctx.resources.destroyBuffer(ctx, id),
         .shader => |sh| ctx.device.destroyShaderEXT(sh, null),
     }
 }

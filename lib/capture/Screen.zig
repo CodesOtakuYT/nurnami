@@ -38,7 +38,7 @@ const max_buffers = 16;
 
 const Slot = struct {
     pw: ?*c.struct_pw_buffer = null,
-    image: ?gpu.Image = null,
+    image: ?gpu.ImageId = null,
     /// Taken by the consumer; back to the producer once `done` reaches `value`.
     held: ?struct { timeline: *const gpu.Timeline, value: u64 } = null,
     /// Producer-write fence semaphore for the frame in this slot.
@@ -205,10 +205,7 @@ fn onRemoveBuffer(data: ?*anyopaque, pwb: [*c]c.struct_pw_buffer) callconv(.c) v
 fn dropSlot(self: *Screen, s: *Slot) void {
     // Still being read by the consumer: freed when its GPU work passes (no wait).
     if (s.image) |img| {
-        if (s.held) |h| self.ctx.retire.after(h.timeline, h.value, .{ .image = img }) else {
-            var x = img;
-            x.deinit(self.ctx);
-        }
+        if (s.held) |h| self.ctx.retire.after(h.timeline, h.value, .{ .image = img }) else self.ctx.resources.destroyImage(self.ctx, img);
     }
     if (s.fence) |*f| f.deinit(self.ctx);
     if (self.latest) |l| if (&self.slots[l] == s) {
@@ -259,7 +256,7 @@ pub fn take(self: *Screen) !?Frame {
         var planes: [4]@typeInfo(@FieldType(gpu.Image.Import, "planes")).pointer.child = undefined;
         const n = buf.*.n_datas;
         for (0..n) |p| planes[p] = .{ .offset = buf.*.datas[p].chunk.*.offset, .stride = @intCast(buf.*.datas[p].chunk.*.stride) };
-        s.image = try gpu.Image.init(self.ctx, .{
+        s.image = try self.ctx.resources.createImage(self.ctx, "capture: screencast buffer", .{
             .format = self.format,
             .extent = self.extent,
             .usage = .{ .sampled = true, .transfer_src = true },
@@ -270,7 +267,7 @@ pub fn take(self: *Screen) !?Frame {
     // Implicit sync → explicit: wait for the producer's writes to this buffer.
     const fence = try sys.dmabuf.exportReadFence(@intCast(buf.*.datas[0].fd));
     try s.fence.?.importSyncFile(self.ctx, fence);
-    return .{ .image = &s.image.?, .wait = s.fence.?.wait(.{ .compute_shader = true, .copy = true }), .at_ns = sys.time.monotonicNs(), .slot = i };
+    return .{ .image = self.ctx.resources.image(s.image.?), .wait = s.fence.?.wait(.{ .compute_shader = true, .copy = true }), .at_ns = sys.time.monotonicNs(), .slot = i };
 }
 
 /// The consumer's GPU reads of `frame` finish at `value` on `timeline`; the buffer

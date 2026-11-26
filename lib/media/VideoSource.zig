@@ -46,7 +46,9 @@ const Free = struct {
 };
 
 pub const Slot = struct {
-    image: gpu.Image,
+    /// Owned by id in ctx.resources; the pointer is stable while it lives.
+    image_id: gpu.ImageId,
+    image: *gpu.Image,
     /// Color space of the frame currently in the slot (written before its Ready is
     /// published; the slot holds source-encoded RGB in it).
     space: gpu.color.Space = .{},
@@ -121,7 +123,7 @@ pub fn destroy(s: *VideoSource) void {
     if (s.extent.width != 0) for (&s.pool) |*p| {
         s.heap.release(s.gpa, p.sampled);
         s.heap.release(s.gpa, p.storage);
-        p.image.deinit(s.ctx);
+        s.ctx.resources.destroyImage(s.ctx, p.image_id);
     };
     s.rec.deinit(s.ctx);
     s.decoder.close();
@@ -262,7 +264,8 @@ fn slotFormat(f: Decoder.Frame) vk.Format {
 fn setup(s: *VideoSource, f: Decoder.Frame) !void {
     const ext: vk.Extent2D = .{ .width = f.width, .height = f.height };
     for (&s.pool) |*p| {
-        p.image = try gpu.Image.init(s.ctx, .{ .format = slotFormat(f), .extent = ext, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+        p.image_id = try s.ctx.resources.createImage(s.ctx, "media: decoded RGBA slot", .{ .format = slotFormat(f), .extent = ext, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+        p.image = s.ctx.resources.image(p.image_id);
         p.sampled = try s.heap.image(s.ctx, .sampled, p.image.handle, p.image.format);
         p.storage = try s.heap.image(s.ctx, .storage, p.image.handle, p.image.format);
     }

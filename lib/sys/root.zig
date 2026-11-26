@@ -22,6 +22,7 @@ pub const thread = @import("thread.zig");
 pub const Signals = @import("Signals.zig");
 pub const cli = @import("cli.zig");
 pub const RangeAllocator = @import("RangeAllocator.zig");
+pub const SlotMap = @import("SlotMap.zig").SlotMap;
 pub const RingAllocator = @import("RingAllocator.zig").RingAllocator;
 
 pub const Loop = struct {
@@ -128,6 +129,8 @@ pub const Op = struct {
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("SlotMap.zig");
+    _ = @import("RingAllocator.zig");
 }
 
 test "timeout completes" {

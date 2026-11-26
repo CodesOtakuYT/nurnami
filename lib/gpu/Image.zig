@@ -81,7 +81,8 @@ pub fn range() vk.ImageSubresourceRange {
     return .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 };
 }
 
-pub fn init(ctx: *const Context, desc: Desc) !Image {
+/// Through `Resources.createImage` (the registry owns every image).
+pub fn create(ctx: *const Context, desc: Desc) !Image {
     var usage = desc.usage;
     var ext_mem: vk.ExternalMemoryImageCreateInfo = .{ .handle_types = .{ .dma_buf_ext = true } };
     var mod_list: vk.ImageDrmFormatModifierListCreateInfoEXT = undefined;

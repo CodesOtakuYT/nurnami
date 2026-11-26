@@ -715,7 +715,7 @@ pub const Layer = struct {
             errdefer rt.gpa.destroy(sc);
             try sc.init(rt.gpa, &d.ctx, &rt.display, &rt.loop, d.drm, l.surface, want);
             l.swapchain = sc;
-            if (l.content == .custom) for (&l.swapchain_views, &sc.images) |*i, *img| {
+            if (l.content == .custom) for (&l.swapchain_views, sc.images) |*i, img| {
                 i.* = try d.heap.image(&d.ctx, .storage, img.handle, img.format);
             };
         }

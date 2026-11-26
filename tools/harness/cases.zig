@@ -19,27 +19,30 @@ pub const all = [_]harness.Case{
     .{ .name = "video_av1", .reference = @import("test_media").av1_frame15, .tolerance = 2, .run = videoCase("av1") },
 };
 
-fn clear(h: *H) !gpu.Image {
-    const img = try h.target(64, 64);
+fn clear(h: *H) !gpu.ImageId {
+    const img_id = try h.target(64, 64);
+    const img = h.ctx.resources.image(img_id);
     const cmd = try h.rec.begin(h.ctx);
     cmd.clearColorImage(img.handle, gpu.Image.layout, &.{ .float_32 = gpu.color.srgbToLinear(.{ 0.2, 0.4, 0.8, 1 }) }, &.{gpu.Image.range()});
     _ = try h.rec.submit(h.ctx, &.{}, &.{});
-    return img;
+    return img_id;
 }
 
 /// Graphics path end to end: vertex pulling via device address, a host-copied
 /// texture sampled from the descriptor heap, dynamic rendering, shader objects.
-fn texturedTriangle(h: *H) !gpu.Image {
+fn texturedTriangle(h: *H) !gpu.ImageId {
     const spirv = @import("spirv");
     const vk = gpu.vk;
     const ext: vk.Extent2D = .{ .width = 128, .height = 128 };
 
     const heap = h.heap;
-    const target = try h.target(ext.width, ext.height);
+    const target_id = try h.target(ext.width, ext.height);
+    const target = h.ctx.resources.image(target_id);
 
     // 4x4 checker, uploaded straight from the CPU (host image copy).
-    var tex = try gpu.Image.init(h.ctx, .{ .format = .r8g8b8a8_srgb, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .sampled = true } });
-    defer tex.deinit(h.ctx);
+    const tex_id = try h.ctx.resources.createImage(h.ctx, "harness: tex", .{ .format = .r8g8b8a8_srgb, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .sampled = true } });
+    defer h.ctx.resources.destroyImage(h.ctx, tex_id);
+    const tex = h.ctx.resources.image(tex_id);
     var checker: [4 * 4 * 4]u8 = undefined;
     for (0..16) |i| {
         const on = ((i % 4) + (i / 4)) % 2 == 0;
@@ -52,8 +55,9 @@ fn texturedTriangle(h: *H) !gpu.Image {
     const smp = heap.nearest;
 
     const Vertex = extern struct { pos: [2]f32, uv: [2]f32, color: [4]f32 };
-    var vb = try gpu.Buffer.init(h.ctx, 3 * @sizeOf(Vertex));
-    defer vb.deinit(h.ctx);
+    const vb_id = try h.ctx.resources.createBuffer(h.ctx, "harness: vb", 3 * @sizeOf(Vertex));
+    defer h.ctx.resources.destroyBuffer(h.ctx, vb_id);
+    const vb = h.ctx.resources.buffer(vb_id);
     @memcpy(vb.slice(Vertex)[0..3], &[_]Vertex{
         .{ .pos = .{ 0, -0.8 }, .uv = .{ 0.5, 0 }, .color = gpu.color.srgbToLinear(.{ 1, 0.2, 0.2, 1 }) },
         .{ .pos = .{ 0.8, 0.8 }, .uv = .{ 1, 1 }, .color = gpu.color.srgbToLinear(.{ 0.2, 1, 0.2, 1 }) },
@@ -75,16 +79,17 @@ fn texturedTriangle(h: *H) !gpu.Image {
     cmd.draw(3, 1, 0, 0);
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
-    return target;
+    return target_id;
 }
 
 /// Text stack end to end: HarfBuzz shaping (kerning, ligatures), FreeType glyphs in
 /// the GPU atlas via host image copy, instanced quads sampled through the heap.
-fn textCase(h: *H) !gpu.Image {
+fn textCase(h: *H) !gpu.ImageId {
     const text = @import("text");
     const fonts = @import("test_fonts");
     const ext: gpu.vk.Extent2D = .{ .width = 320, .height = 96 };
-    const target = try h.target(ext.width, ext.height);
+    const target_id = try h.target(ext.width, ext.height);
+    const target = h.ctx.resources.image(target_id);
 
     var lib = text.Font.Library.init();
     defer lib.deinit();
@@ -111,15 +116,16 @@ fn textCase(h: *H) !gpu.Image {
     try q.draw(cmd, h.rec, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
-    return target;
+    return target_id;
 }
 
 /// Line breaking: a paragraph wrapped to 280 px with a hard newline.
-fn paragraphCase(h: *H) !gpu.Image {
+fn paragraphCase(h: *H) !gpu.ImageId {
     const text = @import("text");
     const fonts = @import("test_fonts");
     const ext: gpu.vk.Extent2D = .{ .width = 320, .height = 160 };
-    const target = try h.target(ext.width, ext.height);
+    const target_id = try h.target(ext.width, ext.height);
+    const target = h.ctx.resources.image(target_id);
 
     var lib = text.Font.Library.init();
     defer lib.deinit();
@@ -142,18 +148,19 @@ fn paragraphCase(h: *H) !gpu.Image {
     try q.draw(cmd, h.rec, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
-    return target;
+    return target_id;
 }
 
 /// Multiple viewports in one target via scene.compose: per-view clears, two views
 /// drawing text through one shared renderer, overlap order, 1.5x scale.
-fn viewsCase(h: *H) !gpu.Image {
+fn viewsCase(h: *H) !gpu.ImageId {
     const scene = @import("scene");
     const text = @import("text");
     const fonts = @import("test_fonts");
     const vk = gpu.vk;
     const ext: vk.Extent2D = .{ .width = 360, .height = 180 }; // 240x120 logical at 1.5x
-    const target = try h.target(ext.width, ext.height);
+    const target_id = try h.target(ext.width, ext.height);
+    const target = h.ctx.resources.image(target_id);
 
     var lib = text.Font.Library.init();
     defer lib.deinit();
@@ -193,16 +200,16 @@ fn viewsCase(h: *H) !gpu.Image {
 
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
-    scene.compose(.{ .ctx = h.ctx, .heap = h.heap, .rec = h.rec, .cmd = cmd, .target = &target, .scale120 = 180, .background = .{ 0, 0, 0, 1 } }, &views);
+    scene.compose(.{ .ctx = h.ctx, .heap = h.heap, .rec = h.rec, .cmd = cmd, .target = target, .scale120 = 180, .background = .{ 0, 0, 0, 1 } }, &views);
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
-    return target;
+    return target_id;
 }
 
 /// Decode frame 15 on the GPU (FFmpeg Vulkan Video on our device, frames from
 /// gpu.Memory) and convert through the hardware YCbCr sampler into the target.
-fn videoCase(comptime clip: []const u8) fn (*H) anyerror!gpu.Image {
+fn videoCase(comptime clip: []const u8) fn (*H) anyerror!gpu.ImageId {
     return struct {
-        fn run(h: *H) !gpu.Image {
+        fn run(h: *H) !gpu.ImageId {
             const media = @import("media");
             var dev = try media.Device.init(h.ctx);
             defer dev.deinit();
@@ -215,7 +222,8 @@ fn videoCase(comptime clip: []const u8) fn (*H) anyerror!gpu.Image {
                 defer d.release(f);
                 if (n != 15) continue;
                 // The converter's output is display-encoded RGB (vs FFmpeg's).
-                const target = try h.encodedTarget(f.width, f.height);
+                const target_id = try h.encodedTarget(f.width, f.height);
+                const target = h.ctx.resources.image(target_id);
                 const dst = try h.heap.image(h.ctx, .storage, target.handle, target.format);
                 defer h.heap.release(h.gpa, dst);
                 const cmd = try h.rec.begin(h.ctx);
@@ -224,7 +232,7 @@ fn videoCase(comptime clip: []const u8) fn (*H) anyerror!gpu.Image {
                 const v = try h.rec.submit(h.ctx, &.{sync.wait}, &.{sync.signal});
                 conv.submitted(f);
                 try h.rec.wait(h.ctx, v);
-                return target;
+                return target_id;
             }
             return error.FrameMissing;
         }
@@ -233,14 +241,16 @@ fn videoCase(comptime clip: []const u8) fn (*H) anyerror!gpu.Image {
 
 /// gpu.Quads, every mode in one batch, in order: solid, rounded, translucent
 /// overlap (blending), an image (sRGB texture, linear sampler), text coverage.
-fn quadsCase(h: *H) !gpu.Image {
+fn quadsCase(h: *H) !gpu.ImageId {
     const text = @import("text");
     const fonts = @import("test_fonts");
     const ext: gpu.vk.Extent2D = .{ .width = 200, .height = 120 };
-    const target = try h.target(ext.width, ext.height);
+    const target_id = try h.target(ext.width, ext.height);
+    const target = h.ctx.resources.image(target_id);
 
-    var tex = try gpu.Image.init(h.ctx, .{ .format = .r8g8b8a8_srgb, .extent = .{ .width = 2, .height = 2 }, .usage = .{ .sampled = true } });
-    defer tex.deinit(h.ctx);
+    const tex_id = try h.ctx.resources.createImage(h.ctx, "harness: tex", .{ .format = .r8g8b8a8_srgb, .extent = .{ .width = 2, .height = 2 }, .usage = .{ .sampled = true } });
+    defer h.ctx.resources.destroyImage(h.ctx, tex_id);
+    const tex = h.ctx.resources.image(tex_id);
     try tex.upload(h.ctx, &[_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 });
     const tex_i = try h.heap.image(h.ctx, .sampled, tex.handle, tex.format);
     defer h.heap.release(h.gpa, tex_i);
@@ -268,5 +278,5 @@ fn quadsCase(h: *H) !gpu.Image {
     try q.draw(cmd, h.rec, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
-    return target;
+    return target_id;
 }

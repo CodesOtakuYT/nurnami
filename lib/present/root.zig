@@ -108,11 +108,13 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
     // the on-screen buffer until the next one replaces it.
     const mods = try Buffer.modifiers(gpa, ctx, &e.d, .b8g8r8a8_unorm);
     defer gpa.free(mods);
-    var imgs: [2]gpu.Image = undefined;
+    var ids: [2]gpu.ImageId = undefined;
+    var imgs: [2]*gpu.Image = undefined;
     var bufs: [2]Buffer = undefined;
-    for (&imgs, &bufs) |*img, *buf| {
-        img.* = try gpu.Image.init(ctx, .{ .format = .b8g8r8a8_unorm, .extent = .{ .width = 256, .height = 144 }, .usage = .{ .transfer_dst = true }, .tiling = .{ .dmabuf = mods } });
-        try buf.init(ctx, &e.d, &e.loop, e.drm, img);
+    for (&ids, &imgs, &bufs) |*id, *img, *buf| {
+        id.* = try ctx.resources.createImage(ctx, "present test: producer image", .{ .format = .b8g8r8a8_unorm, .extent = .{ .width = 256, .height = 144 }, .usage = .{ .transfer_dst = true }, .tiling = .{ .dmabuf = mods } });
+        img.* = ctx.resources.image(id.*);
+        try buf.init(ctx, &e.d, &e.loop, e.drm, img.*);
     }
     var done = try gpu.SyncFileSemaphore.init(ctx);
     defer done.deinit(ctx);
@@ -148,8 +150,8 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
     child.unmap();
     e.d.roundtrip();
     for (&bufs) |*b| while (b.pending) e.pump();
-    for (&imgs, &bufs) |*img, *buf| {
+    for (ids, &bufs) |id, *buf| {
         buf.deinit(ctx);
-        img.deinit(ctx);
+        ctx.resources.destroyImage(ctx, id);
     }
 }

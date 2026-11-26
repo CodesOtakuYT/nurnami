@@ -42,7 +42,8 @@ textures: std.ArrayList(Texture) = .empty,
 pub const Texture = struct {
     ctx: *const gpu.Context,
     heap: *gpu.Heap,
-    image: gpu.Image,
+    image_id: gpu.ImageId,
+    image: *gpu.Image,
     index: gpu.Heap.Index,
     synced: usize = 0,
 };
@@ -56,7 +57,7 @@ pub fn init(gpa: std.mem.Allocator) !Atlas {
 pub fn deinit(self: *Atlas) void {
     for (self.textures.items) |*t| {
         t.heap.release(self.gpa, t.index);
-        t.image.deinit(t.ctx);
+        t.ctx.resources.destroyImage(t.ctx, t.image_id);
     }
     self.textures.deinit(self.gpa);
     self.rects.deinit(self.gpa);
@@ -69,8 +70,10 @@ pub fn texture(self: *Atlas, ctx: *const gpu.Context, heap: *gpu.Heap) !*Texture
     const t = for (self.textures.items) |*t| {
         if (t.ctx == ctx) break t;
     } else blk: {
-        const image = try gpu.Image.init(ctx, .{ .format = .r8_unorm, .extent = .{ .width = size, .height = size }, .usage = .{ .sampled = true } });
-        try self.textures.append(self.gpa, .{ .ctx = ctx, .heap = heap, .image = image, .index = try heap.image(ctx, .sampled, image.handle, .r8_unorm) });
+        const id = try ctx.resources.createImage(ctx, "text: glyph atlas", .{ .format = .r8_unorm, .extent = .{ .width = size, .height = size }, .usage = .{ .sampled = true } });
+        errdefer ctx.resources.destroyImage(ctx, id);
+        const image = ctx.resources.image(id);
+        try self.textures.append(self.gpa, .{ .ctx = ctx, .heap = heap, .image_id = id, .image = image, .index = try heap.image(ctx, .sampled, image.handle, .r8_unorm) });
         const t = &self.textures.items[self.textures.items.len - 1];
         try t.image.upload(ctx, self.pixels); // everything so far in one copy
         t.synced = self.rects.items.len;

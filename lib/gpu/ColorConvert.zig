@@ -149,14 +149,16 @@ test "RGB → Y'CbCr codes: BT.709 limited 8-bit (NV12) and BT.2020 limited 10-b
     };
     for (cases) |cs| {
         // 4×4 source of one color (sRGB-encoded values, kept encoded: gamma22 → gamma22).
-        var src = try root.Image.init(ctx, .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .sampled = true } });
-        defer src.deinit(ctx);
+        const src_id = try ctx.resources.createImage(ctx, "gpu: src", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .sampled = true } });
+        defer ctx.resources.destroyImage(ctx, src_id);
+        const src = ctx.resources.image(src_id);
         var px: [16 * 4]u8 = undefined;
         for (0..16) |i| px[i * 4 ..][0..4].* = .{ cs.rgb[0], cs.rgb[1], cs.rgb[2], 255 };
         try src.upload(ctx, &px);
         const fmt: vk.Format = if (cs.depth == 8) .g8_b8r8_2plane_420_unorm else .g10x6_b10x6r10x6_2plane_420_unorm_3pack16;
-        var dst = try root.Image.init(ctx, .{ .format = fmt, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .storage = true, .transfer_src = true }, .flags = .{ .mutable_format = true, .extended_usage = true }, .tiling = .device });
-        defer dst.deinit(ctx);
+        const dst_id = try ctx.resources.createImage(ctx, "gpu: dst", .{ .format = fmt, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .storage = true, .transfer_src = true }, .flags = .{ .mutable_format = true, .extended_usage = true }, .tiling = .device });
+        defer ctx.resources.destroyImage(ctx, dst_id);
+        const dst = ctx.resources.image(dst_id);
         const pf = planeFormats(cs.depth);
         const s_i = try heap.image(ctx, .sampled, src.handle, src.format);
         defer heap.release(gpa, s_i);
@@ -165,8 +167,9 @@ test "RGB → Y'CbCr codes: BT.709 limited 8-bit (NV12) and BT.2020 limited 10-b
         const uv_i = try heap.plane(ctx, .storage, dst.handle, pf[1], 1);
         defer heap.release(gpa, uv_i);
         const bpp: u64 = if (cs.depth == 8) 1 else 2;
-        var out = try root.Buffer.init(ctx, 16 * bpp + 4 * 2 * bpp);
-        defer out.deinit(ctx);
+        const out_id = try ctx.resources.createBuffer(ctx, "gpu: out", 16 * bpp + 4 * 2 * bpp);
+        defer ctx.resources.destroyBuffer(ctx, out_id);
+        const out = ctx.resources.buffer(out_id);
 
         const cmd = try rec.begin(ctx);
         dst.initBarrier(cmd, root.Scope.compute_write);
