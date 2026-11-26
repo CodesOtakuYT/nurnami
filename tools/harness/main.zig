@@ -1,4 +1,4 @@
-//! nur-harness — headless test harness. Dogfoods the runtime layers (no Wayland):
+//! nurnami-harness — headless test harness. Dogfoods the runtime layers (no Wayland):
 //! each case renders through `gpu`/`scene` into a target image; the golden
 //! (tests/golden/<case>.pam) is uploaded with host image copy and compared on the GPU
 //! by a compute shader. Pixels come back to the CPU only for --update or on failure.
@@ -6,7 +6,7 @@
 //!   zig build harness                 run all cases
 //!   zig build harness -- <filter>     run cases whose name contains <filter>
 //!   zig build harness -- --update     (re)write goldens from current output
-//!   nurctl png tests/golden/<case>.pam out.png   to look at one
+//!   nurnami-ctl png tests/golden/<case>.pam out.png   to look at one
 const std = @import("std");
 const gpu = @import("gpu");
 const pix = @import("pix");
@@ -103,13 +103,16 @@ pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
 
-    var update = false;
-    var filter: []const u8 = "";
-    var args = init.minimal.args.iterate();
-    _ = args.next();
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--update")) update = true else filter = arg;
-    }
+    const Args = struct {
+        pub const about = "nurnami-harness — headless render tests against goldens (tests/golden)";
+        pub const positional = .{"filter"};
+        pub const help = .{ .filter = "run only cases whose name contains this", .update = "(re)write goldens from the current output" };
+        filter: ?[:0]const u8 = null,
+        update: bool = false,
+    };
+    const args = @import("sys").cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return @import("sys").cli.exitCode();
+    const update = args.update;
+    const filter: []const u8 = args.filter orelse "";
 
     var single: gpu.Single = undefined;
     try single.init(gpa, .{});

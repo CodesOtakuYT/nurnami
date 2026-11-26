@@ -20,6 +20,7 @@ pub const EventFd = @import("EventFd.zig");
 pub const BlockingIo = @import("BlockingIo.zig");
 pub const thread = @import("thread.zig");
 pub const Signals = @import("Signals.zig");
+pub const cli = @import("cli.zig");
 
 pub const Loop = struct {
     ring: linux.IoUring,

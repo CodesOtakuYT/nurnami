@@ -1,6 +1,6 @@
-//! nurwall — one decoded stream on many outputs, and many streams at once.
+//! nurnami-wall — one decoded stream on many outputs, and many streams at once.
 //!
-//!   nurwall <file>      (zig build wall -- <file>)
+//!   nurnami-wall <file>      (zig build wall -- <file>)
 //!
 //! Left: <file> whole (a Player: audio is the master clock), and below it the same
 //! stream's R, G, B and luma — four more views of the *same* decode, each its own
@@ -51,11 +51,13 @@ const Labels = struct {
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 2) {
-        std.debug.print("usage: nurwall <file>\n", .{});
-        return 2;
-    }
+    const Args = struct {
+        pub const about = "nurnami-wall — one decoded stream on many outputs, and many streams at once";
+        pub const positional = .{"file"};
+        pub const help = .{ .file = "media file (shown whole + per channel)" };
+        file: [:0]const u8,
+    };
+    const args = rtm.sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return rtm.sys.cli.exitCode();
     const rt = try rtm.Runtime.create(gpa);
     defer rt.destroy();
     const dev = rt.preferredDevice();
@@ -91,10 +93,10 @@ pub fn main(init: std.process.Init) !u8 {
     const channel_cells = [_]flex.Node{ cell(channels, 1), cell(channels, 1), cell(channels, 1), cell(channels, 1) };
     const other_cells = [_]flex.Node{ cell(right, 1), cell(right, 1), cell(right, 1), cell(right, 1) };
 
-    const win = try rtm.Window.create(rt, "nurwall", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.06, 0.06, 0.07, 1 } } });
+    const win = try rtm.Window.create(rt, "nurnami-wall", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.06, 0.06, 0.07, 1 } } });
     defer win.destroy(); // destroys every view, label, stream and the player
     win.root.layout = root;
-    win.wl_window.setTitle("nurwall — one stream, many outputs; many streams");
+    win.wl_window.setTitle("nurnami-wall — one stream, many outputs; many streams");
 
     const Label = struct {
         fn add(l: *Labels, parent: *rtm.Layer, in: flex.Node, s: []const u8) !void {
@@ -108,7 +110,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
 
     // ── one stream, five outputs ───────────────────────────────────────────────
-    const player = try rtm.Player.create(rt, win.root, .{ .path = args[1], .width = 640, .height = 360, .looping = true, .letterbox = main_cell });
+    const player = try rtm.Player.create(rt, win.root, .{ .path = args.file, .width = 640, .height = 360, .looping = true, .letterbox = main_cell });
     try Label.add(&labels, win.root, main_cell, "whole · audio master clock");
     const comps = [_]struct { ch: rtm.media.Mixer.Channel, name: []const u8 }{
         .{ .ch = .red, .name = "same decode · R" },

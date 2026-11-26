@@ -1,25 +1,30 @@
-//! nurremux — copy streams into another container (format from the extension),
+//! nurnami-remux — copy streams into another container (format from the extension),
 //! no decoding. Built with `container` only (no GPU, no Wayland).
 //!
-//!   nurremux <in> <out.mkv|out.mp4|...> [--video-only | --audio-only]
+//!   nurnami-remux <in> <out.mkv|out.mp4|...> [--video-only | --audio-only]
 const std = @import("std");
 const container = @import("container");
 const c = container.c;
 
-pub const std_options = @import("sys").log.options;
+const sys = @import("sys");
+pub const std_options = sys.log.options;
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 3 or args.len > 4) {
-        std.debug.print("usage: nurremux <in> <out> [--video-only | --audio-only]\n", .{});
-        return 2;
-    }
-    const only: ?container.Demux.Kind = if (args.len == 4) (if (std.mem.eql(u8, args[3], "--video-only")) .video else if (std.mem.eql(u8, args[3], "--audio-only")) .audio else return 2) else null;
+    const Args = struct {
+        pub const about = "nurnami-remux — copy streams into another container, no decoding";
+        pub const positional = .{ "in", "out" };
+        pub const help = .{ .in = "input file", .out = "output file (format from the extension)", .only = "keep only video or only audio" };
+        in: [:0]const u8,
+        out: [:0]const u8,
+        only: ?container.Demux.Kind = null,
+    };
+    const args = sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
+    const only = args.only;
 
-    const in = try container.Demux.open(gpa, args[1]);
+    const in = try container.Demux.open(gpa, args.in);
     defer in.close();
-    const mux = try container.Mux.create(gpa, args[2]);
+    const mux = try container.Mux.create(gpa, args.out);
     defer mux.destroy();
     const map = try gpa.alloc(?u32, in.count());
     defer gpa.free(map);
@@ -41,6 +46,6 @@ pub fn main(init: std.process.Init) !u8 {
         n += 1;
     };
     try mux.finish();
-    std.debug.print("{d} packets → {s} ({d:.2} MB)\n", .{ n, args[2], @as(f64, @floatFromInt(mux.file.size)) / 1e6 });
+    std.debug.print("{d} packets → {s} ({d:.2} MB)\n", .{ n, args.out, @as(f64, @floatFromInt(mux.file.size)) / 1e6 });
     return 0;
 }

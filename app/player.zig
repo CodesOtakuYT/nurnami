@@ -1,6 +1,6 @@
-//! nurplay — a video player on the nurnami runtime.
+//! nurnami-play — a video player on the nurnami runtime.
 //!
-//!   nurplay [--debug] <file>      (--debug: start with the debug overlay)
+//!   nurnami-play [--debug] <file>      (--debug: start with the debug overlay)
 //!
 //!   Space / click      pause / resume        ← →   seek 5 s     ↑ ↓   seek 60 s
 //!   F / double-click   fullscreen            + −   volume       Q / Esc   quit
@@ -618,12 +618,15 @@ pub const std_options = sys.log.options;
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const debug = args.len == 3 and std.mem.eql(u8, args[1], "--debug");
-    if (args.len != 2 and !debug) {
-        std.debug.print("usage: nurplay [--debug] <file>\n", .{});
-        return 2;
-    }
+    const Args = struct {
+        pub const about = "nurnami-play — a video player on the nurnami runtime (space pause, arrows seek, F fullscreen, D debug overlay, Q quit)";
+        pub const positional = .{"file"};
+        pub const help = .{ .file = "media file to play", .debug = "start with the debug overlay" };
+        file: [:0]const u8,
+        debug: bool = false,
+    };
+    const args = sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
+    const debug = args.debug;
     const rt = try rtm.Runtime.create(gpa);
     defer rt.destroy();
     const dev = rt.preferredDevice();
@@ -646,11 +649,11 @@ pub fn main(init: std.process.Init) !u8 {
     defer a.win_layout.deinit();
     a.osd_layout = flex.Node.init(.{ .justify = .end });
     defer a.osd_layout.deinit();
-    a.win = try rtm.Window.create(rt, "nurplay", .{ .width = 1280, .height = 720, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
+    a.win = try rtm.Window.create(rt, "nurnami-play", .{ .width = 1280, .height = 720, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer a.win.destroy(); // also destroys the player and the OSD (they live in its tree)
-    a.win.wl_window.setTitle(try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}", .{std.fs.path.basename(args[args.len - 1])}, 0));
+    a.win.wl_window.setTitle(try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}", .{std.fs.path.basename(args.file)}, 0));
     a.win.root.layout = a.win_layout;
-    a.player = try rtm.Player.create(rt, a.win.root, .{ .path = args[args.len - 1], .width = 1280, .height = 720, .looping = false, .letterbox = a.win_layout });
+    a.player = try rtm.Player.create(rt, a.win.root, .{ .path = args.file, .width = 1280, .height = 720, .looping = false, .letterbox = a.win_layout });
     const osd_node = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
     a.win_layout.add(osd_node);
     a.osd = try a.win.root.addChild(.{ .width = 1280, .height = 720, .node = osd_node, .content = .{ .views = .{ .background = .{ 0, 0, 0, 0 } } } });

@@ -1,23 +1,26 @@
-//! nurprobe — what's in a media file. Built with `container` only (no GPU, no
+//! nurnami-probe — what's in a media file. Built with `container` only (no GPU, no
 //! Wayland, no audio output): the build gives it nothing else.
 //!
-//!   nurprobe <file>
+//!   nurnami-probe <file>
 const std = @import("std");
 const container = @import("container");
 const c = container.c;
 
-pub const std_options = @import("sys").log.options;
+const sys = @import("sys");
+pub const std_options = sys.log.options;
 
 pub fn main(init: std.process.Init) !u8 {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len != 2) {
-        std.debug.print("usage: nurprobe <file>\n", .{});
-        return 2;
-    }
-    const d = try container.Demux.open(init.gpa, args[1]);
+    const Args = struct {
+        pub const about = "nurnami-probe — what's in a media file (streams, codecs, color tags, packet census)";
+        pub const positional = .{"file"};
+        pub const help = .{ .file = "media file" };
+        file: [:0]const u8,
+    };
+    const args = sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
+    const d = try container.Demux.open(init.gpa, args.file);
     defer d.close();
     const out = std.debug.print;
-    out("{s}: {s}, {d:.3} s, {d} streams\n", .{ args[1], std.mem.span(d.fmt.iformat.*.long_name), @as(f64, @floatFromInt(d.durationNs())) / 1e9, d.count() });
+    out("{s}: {s}, {d:.3} s, {d} streams\n", .{ args.file, std.mem.span(d.fmt.iformat.*.long_name), @as(f64, @floatFromInt(d.durationNs())) / 1e9, d.count() });
     for (0..d.count()) |i| {
         const s = d.stream(@intCast(i));
         const p = s.params;

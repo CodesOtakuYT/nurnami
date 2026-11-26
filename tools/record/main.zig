@@ -1,6 +1,6 @@
-//! nurrecord — record the screen (or a window) and what's playing, GPU end to end.
+//! nurnami-record — record the screen (or a window) and what's playing, GPU end to end.
 //!
-//!   nurrecord <out.mkv|out.mp4> [--seconds N] [--window] [--codec hevc|h264]
+//!   nurnami-record <out.mkv|out.mp4> [--seconds N] [--window] [--codec hevc|h264]
 //!             [--qp N] [--audio desktop|mic|none]
 //!
 //! Pipeline (frames never touch the CPU):
@@ -29,6 +29,9 @@ const log = std.log.scoped(.record);
 pub const std_options = sys.log.options;
 
 const Options = struct {
+    pub const about = "nurnami-record — record the screen (or a window) and what's playing, GPU end to end (Ctrl+C stops)";
+    pub const positional = .{"out"};
+    pub const help = .{ .out = "output file (.mkv / .mp4)", .seconds = "stop after N seconds", .window = "pick a window instead of a screen", .codec = "video codec", .qp = "constant QP (lower = better)", .audio = "what to record alongside" };
     out: [:0]const u8,
     seconds: ?u32 = null,
     window: bool = false,
@@ -202,10 +205,7 @@ const Recorder = struct {
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
-    const o = parse(try init.minimal.args.toSlice(init.arena.allocator())) orelse {
-        std.debug.print("usage: nurrecord <out.mkv|out.mp4> [--seconds N] [--window] [--codec hevc|h264] [--qp N] [--audio desktop|mic|none]\n", .{});
-        return 2;
-    };
+    const o = sys.cli.parse(Options, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
 
     var loop = sys.Loop.init(64);
     defer loop.deinit();
@@ -270,28 +270,3 @@ pub fn main(init: std.process.Init) !u8 {
     return if (r.state == .done) 0 else 1;
 }
 
-fn parse(args: []const [:0]const u8) ?Options {
-    if (args.len < 2) return null;
-    var o: Options = .{ .out = args[1] };
-    var i: usize = 2;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--window")) {
-            o.window = true;
-            continue;
-        }
-        if (i + 1 >= args.len) return null;
-        const v = args[i + 1];
-        i += 1;
-        if (std.mem.eql(u8, a, "--seconds")) {
-            o.seconds = std.fmt.parseInt(u32, v, 10) catch return null;
-        } else if (std.mem.eql(u8, a, "--codec")) {
-            o.codec = std.meta.stringToEnum(media.Encoder.Codec, v) orelse return null;
-        } else if (std.mem.eql(u8, a, "--qp")) {
-            o.qp = std.fmt.parseInt(u8, v, 10) catch return null;
-        } else if (std.mem.eql(u8, a, "--audio")) {
-            o.audio = std.meta.stringToEnum(@FieldType(Options, "audio"), v) orelse return null;
-        } else return null;
-    }
-    return o;
-}

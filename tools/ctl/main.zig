@@ -1,12 +1,12 @@
-//! nurctl — dev tooling built on the runtime libraries.
+//! nurnami-ctl — dev tooling built on the runtime libraries.
 //!
-//!   nurctl png <in.pam> <out.png>   convert a harness golden/actual to PNG
-//!   nurctl diff <a.pam> <b.pam> <out.png> [tolerance]
+//!   nurnami-ctl png <in.pam> <out.png>   convert a harness golden/actual to PNG
+//!   nurnami-ctl diff <a.pam> <b.pam> <out.png> [tolerance]
 //!                                   heat map of per-pixel max-channel deltas + stats
-//!   nurctl device                   print what the gpu layer sees on this machine
-//!   nurctl colors                   compositor color management + fp16/10-bit dmabuf
+//!   nurnami-ctl device                   print what the gpu layer sees on this machine
+//!   nurnami-ctl colors                   compositor color management + fp16/10-bit dmabuf
 //!                                   formats it accepts (what the color pipeline needs)
-//!   nurctl decode <file> <frame> <out.png>
+//!   nurnami-ctl decode <file> <frame> <out.png>
 //!                                   hardware-decode one frame (Vulkan Video on our
 //!                                   device) and convert it with the YCbCr sampler
 const std = @import("std");
@@ -14,31 +14,61 @@ const pix = @import("pix");
 const gpu = @import("gpu");
 const media = @import("media");
 const wl = @import("wl");
+const sys = @import("sys");
+
+const Command = union(enum) {
+    pub const about = "nurnami-ctl — dev tooling built on the runtime libraries";
+    png: struct {
+        pub const about = "convert a harness golden/actual (.pam) to PNG";
+        pub const positional = .{ "in", "out" };
+        in: [:0]const u8,
+        out: [:0]const u8,
+    },
+    diff: struct {
+        pub const about = "heat map of per-pixel max-channel deltas between two .pam + stats";
+        pub const positional = .{ "a", "b", "out" };
+        pub const help = .{ .tolerance = "per-channel tolerance (0..255)" };
+        a: [:0]const u8,
+        b: [:0]const u8,
+        out: [:0]const u8,
+        tolerance: u8 = 0,
+    },
+    device: struct {
+        pub const about = "print what the gpu layer sees on this machine";
+    },
+    colors: struct {
+        pub const about = "compositor color management + dmabuf formats it accepts";
+    },
+    decode: struct {
+        pub const about = "hardware-decode one frame and convert it with the YCbCr sampler";
+        pub const positional = .{ "file", "frame", "out" };
+        file: [:0]const u8,
+        frame: u32,
+        out: [:0]const u8,
+    },
+};
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 2) return usage();
-    const cmd = args[1];
-    if (std.mem.eql(u8, cmd, "colors")) return colors(gpa);
-    if (std.mem.eql(u8, cmd, "png") and args.len == 4) {
+    const cmd = sys.cli.parseCommand(Command, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
+    switch (cmd) {
+        .png => |a| {
         const dir = std.Io.Dir.cwd();
-        const bytes = try dir.readFileAlloc(io, args[2], gpa, .limited(1 << 28));
+        const bytes = try dir.readFileAlloc(io, a.in, gpa, .limited(1 << 28));
         defer gpa.free(bytes);
         const img = try pix.decodePam(gpa, bytes);
         defer img.free(gpa);
         const png = try pix.encodePng(gpa, img);
         defer gpa.free(png);
-        try dir.writeFile(io, .{ .sub_path = args[3], .data = png });
-        return 0;
-    }
-    if (std.mem.eql(u8, cmd, "diff") and (args.len == 5 or args.len == 6)) {
-        const tol: u8 = if (args.len == 6) try std.fmt.parseInt(u8, args[5], 10) else 0;
+        try dir.writeFile(io, .{ .sub_path = a.out, .data = png });
+        },
+        .diff => |args| {
+        const tol: u8 = args.tolerance;
         const dir = std.Io.Dir.cwd();
-        const ab = try dir.readFileAlloc(io, args[2], gpa, .limited(1 << 28));
+        const ab = try dir.readFileAlloc(io, args.a, gpa, .limited(1 << 28));
         defer gpa.free(ab);
-        const bb = try dir.readFileAlloc(io, args[3], gpa, .limited(1 << 28));
+        const bb = try dir.readFileAlloc(io, args.b, gpa, .limited(1 << 28));
         defer gpa.free(bb);
         const a = try pix.decodePam(gpa, ab);
         defer a.free(gpa);
@@ -64,15 +94,9 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("{d} px over tolerance {d}; bbox ({d},{d})-({d},{d})\n", .{ bad, tol, box[0], box[1], box[2], box[3] });
         const png = try pix.encodePng(gpa, heat);
         defer gpa.free(png);
-        try dir.writeFile(io, .{ .sub_path = args[4], .data = png });
-        return 0;
-    }
-    if (std.mem.eql(u8, cmd, "decode") and args.len == 5) {
-        const want = try std.fmt.parseInt(u32, args[3], 10);
-        try decode(gpa, io, args[2], want, args[4]);
-        return 0;
-    }
-    if (std.mem.eql(u8, cmd, "device")) {
+        try dir.writeFile(io, .{ .sub_path = args.out, .data = png });
+        },
+        .device => {
         var inst = try gpu.Instance.init(gpa, .{ .validation = false });
         defer inst.deinit(gpa);
         for (inst.usable, 0..) |p, i| {
@@ -81,9 +105,11 @@ pub fn main(init: std.process.Init) !u8 {
             std.debug.print("[{d}] ", .{i});
             report(&ctx);
         }
-        return 0;
+        },
+        .colors => return colors(gpa),
+        .decode => |a| try decode(gpa, io, a.file, a.frame, a.out),
     }
-    return usage();
+    return 0;
 }
 
 fn report(ctx: *const gpu.Context) void {
@@ -142,11 +168,6 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_p
         return;
     }
     return error.FrameMissing;
-}
-
-fn usage() u8 {
-    std.debug.print("usage: nurctl png <in.pam> <out.png> | nurctl device | nurctl decode <file> <frame> <out.png>\n", .{});
-    return 2;
 }
 
 fn colors(gpa: std.mem.Allocator) !u8 {

@@ -202,14 +202,14 @@ pub fn build(b: *std.Build) void {
     const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8 };
     const exes = [_]Exe{
         .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"} },
-        .{ .name = "nurplay", .path = "app/player.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{"runtime"} },
-        .{ .name = "nurwall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"} },
-        .{ .name = "nur-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text" } },
-        .{ .name = "nurctl", .path = "tools/nurctl/main.zig", .step = "nurctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats" } },
-        .{ .name = "nurprobe", .path = "tools/probe/main.zig", .step = "probe", .desc = "What's in a media file (container only): zig build probe -- <file>", .deps = &.{ "container", "sys" } },
-        .{ .name = "nurrecord", .path = "tools/record/main.zig", .step = "record", .desc = "Record the screen + audio on the GPU: zig build record -- <out.mkv>", .deps = &.{ "sys", "dbus", "portal", "pipewire", "capture", "audio", "gpu", "media", "container" } },
-        .{ .name = "nurtranscode", .path = "tools/transcode/main.zig", .step = "transcode", .desc = "GPU transcode (Vulkan decode→encode): zig build transcode -- <in> <out>", .deps = &.{ "container", "media", "gpu", "sys" } },
-        .{ .name = "nurremux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
+        .{ .name = "nurnami-play", .path = "app/player.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{"runtime"} },
+        .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"} },
+        .{ .name = "nurnami-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text", "sys" } },
+        .{ .name = "nurnami-ctl", .path = "tools/ctl/main.zig", .step = "ctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats", "sys" } },
+        .{ .name = "nurnami-probe", .path = "tools/probe/main.zig", .step = "probe", .desc = "What's in a media file (container only): zig build probe -- <file>", .deps = &.{ "container", "sys" } },
+        .{ .name = "nurnami-record", .path = "tools/record/main.zig", .step = "record", .desc = "Record the screen + audio on the GPU: zig build record -- <out.mkv>", .deps = &.{ "sys", "dbus", "portal", "pipewire", "capture", "audio", "gpu", "media", "container" } },
+        .{ .name = "nurnami-transcode", .path = "tools/transcode/main.zig", .step = "transcode", .desc = "GPU transcode (Vulkan decode→encode): zig build transcode -- <in> <out>", .deps = &.{ "container", "media", "gpu", "sys" } },
+        .{ .name = "nurnami-remux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
     };
     const pix = b.createModule(.{ .root_source_file = b.path("tools/common/pix.zig"), .target = target, .optimize = optimize });
     for (exes) |e| {

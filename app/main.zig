@@ -186,8 +186,14 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const rt = try rtm.Runtime.create(gpa);
     defer rt.destroy();
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len >= 2) return play(rt, args[1]);
+    const Args = struct {
+        pub const about = "nurnami — runtime demo; with a file: play it and print playback statistics";
+        pub const positional = .{"file"};
+        pub const help = .{ .file = "media file to play (optional)" };
+        file: ?[:0]const u8 = null,
+    };
+    const args = rtm.sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse std.process.exit(rtm.sys.cli.exitCode());
+    if (args.file) |f| return play(rt, f);
     const dev = rt.preferredDevice();
 
     var app: App = undefined;
