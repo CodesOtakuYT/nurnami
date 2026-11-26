@@ -16,6 +16,7 @@
 //! due and commit; a parent commits after its children so `sync` children and stacking
 //! changes land atomically with it. Then flush and wait on io_uring.
 const std = @import("std");
+pub const flex = @import("flex");
 const layer_log = std.log.scoped(.layer);
 pub const sys = @import("sys");
 pub const gpu = @import("gpu");
@@ -382,6 +383,9 @@ pub const LayerOptions = struct {
     height: u32,
     content: Content,
     mode: Mode = .desync,
+    /// Flex item in the parent's `layout` tree: position and size then come from it
+    /// (x/y/width/height are only the initial values).
+    node: ?flex.Node = null,
     /// GPU for this layer's content; null = the parent's.
     device: ?*Device = null,
 };
@@ -406,6 +410,11 @@ pub const Layer = struct {
     mode: Mode = .desync,
     /// What the buffers contain (described to the compositor on every commit).
     space: gpu.color.Space = .srgb,
+    /// Flex root laid out at this layer's logical size every update; positions views
+    /// and child layers bound to its nodes. Owned by whoever set it.
+    layout: ?flex.Node = null,
+    /// This layer's item in its parent's layout tree.
+    node: ?flex.Node = null,
 
     // .views / .custom
     swapchain: ?*present.Swapchain = null,
@@ -437,6 +446,7 @@ pub const Layer = struct {
             .content = o.content,
             .logical = .{ @floatFromInt(o.width), @floatFromInt(o.height) },
             .mode = o.mode,
+            .node = o.node,
         };
         if (surface) |s| {
             l.surface = s;
@@ -658,6 +668,15 @@ pub const Layer = struct {
     ///
     /// The commit is the only one this layer makes; everything else only stages.
     fn update(l: *Layer) !void {
+        // Layout runs top-down (children's sizes come from it), drawing bottom-up.
+        if (l.layout) |root| {
+            if (l.content == .views) scene.layout(l.views.items, root, l.logical[0], l.logical[1]) else root.calculate(l.logical[0], l.logical[1]);
+            for (l.children.items) |ch| if (ch.node) |n| {
+                const r = n.absolute();
+                ch.move(@intFromFloat(@round(r.x)), @intFromFloat(@round(r.y)));
+                ch.resize(@max(1, @round(r.w)), @max(1, @round(r.h)));
+            };
+        }
         for (l.children.items) |ch| try ch.update();
         l.tracker.update(l.surface);
         l.freeRetired();

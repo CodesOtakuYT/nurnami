@@ -24,6 +24,10 @@
             .url = "https://gitlab.freedesktop.org/mesa/drm/-/archive/libdrm-2.4.124/drm-libdrm-2.4.124.tar.gz",
             .hash = "N-V-__8AAEb1NgB9UCYQMh12DMaS3yP6u1M8L7Ajud2y_Icu",
         },
+        .yoga = .{
+            .url = "https://github.com/facebook/yoga/archive/8e31207cf5d5e6bd9ec06b55a5a5b2d492dde2d9.tar.gz",
+            .hash = "N-V-__8AABEr0gCuH02f32T6n2-IRRhF2kpQ0x8bK7ks0O5R",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "shaders" },
 }

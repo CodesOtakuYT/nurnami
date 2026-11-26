@@ -86,6 +86,8 @@ xdg: ?*c.struct_xdg_surface = null,
 subsurface: ?*c.struct_wl_subsurface = null,
 parent: ?*Surface = null,
 mode: Mode = .desync,
+/// Subsurface position last sent (by value: unchanged positions send nothing).
+position: ?[2]i32 = null,
 /// Persistent state: what the surface should have, and what was last sent.
 desired: State = .{},
 sent: State = .{},
@@ -283,6 +285,8 @@ pub fn setMode(self: *Surface, mode: Mode) void {
 
 /// Position relative to the parent, logical units.
 pub fn setPosition(self: *Surface, x: i32, y: i32) void {
+    if (std.meta.eql(self.position, [2]i32{ x, y })) return;
+    self.position = .{ x, y };
     c.wl_subsurface_set_position(self.subsurface.?, x, y);
     self.parent.?.needs_commit = true;
 }

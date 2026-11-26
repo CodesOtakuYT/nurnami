@@ -5,8 +5,10 @@
 //! mixer drawing into this layer's swapchain, and letterboxing. Presenting, mapping,
 //! hiding, sync/desync, feedback and latency are the Layer's job.
 //!
-//! The swapchain is at the source resolution; the compositor scales it to the layer
-//! (`fit_parent` letterboxes inside the parent on every resize). Destroying the layer
+//! The swapchain is at the source resolution; the compositor scales it to the layer.
+//! Placement is the parent's flex layout: with `letterbox`, the view is a flex item
+//! whose aspect ratio follows the stream (fits inside the parent, centered by the
+//! parent's justify/align). Destroying the layer
 //! — directly, or via an ancestor or the window — destroys the view (and the stream
 //! with its last view).
 const Video = @This();
@@ -17,6 +19,7 @@ const gpu = @import("gpu");
 const media = @import("media");
 const VideoStream = @import("VideoStream.zig");
 const vk = gpu.vk;
+const flex = @import("flex");
 const log = std.log.scoped(.video);
 
 /// What the latest vsync plan did (debug UI).
@@ -34,8 +37,9 @@ planned: media.FrameQueue.Mix = .{},
 last_drawn: ?i64 = null,
 /// End of stream shown out on this view.
 finished: bool = false,
-fit_parent: bool,
-fitted_to: [2]f32 = .{ 0, 0 },
+/// Letterboxed flex item (aspect ratio set once the stream's size is known).
+letterbox: ?flex.Node = null,
+aspect_set: bool = false,
 /// Debug: outcome and target of the latest plan.
 last_plan: Plan = .waiting_frames,
 last_target: ?i64 = null,
@@ -49,9 +53,9 @@ pub const Options = struct {
     width: u32,
     height: u32,
     layer_mode: rt_mod.Mode = .desync,
-    /// Letterbox inside the parent at the video's aspect ratio, re-fitting whenever
-    /// the parent's size changes (e.g. window maximize).
-    fit_parent: bool = false,
+    /// Fit inside the parent at the video's aspect ratio: the view becomes an
+    /// absolute flex item of the parent's layout (which must exist and center it).
+    letterbox: bool = false,
 };
 
 /// A free-running stream with one view: the simple "play this file here" case.
@@ -68,10 +72,17 @@ pub fn create(s: *VideoStream, parent: *rt_mod.Layer, o: Options) !*Video {
     errdefer rt.gpa.destroy(v);
     var mixer = try media.Mixer.init(&s.device.ctx);
     errdefer mixer.deinit(&s.device.ctx);
-    v.* = .{ .stream = s, .layer = undefined, .mixer = mixer, .fit_parent = o.fit_parent };
+    v.* = .{ .stream = s, .layer = undefined, .mixer = mixer };
+    if (o.letterbox) {
+        std.debug.assert(parent.layout != null);
+        const n = flex.Node.init(letterboxStyle(null));
+        parent.layout.?.add(n);
+        v.letterbox = n;
+    }
+    errdefer if (v.letterbox) |n| n.deinit();
     try s.attach(v);
     errdefer s.detach(v);
-    v.layer = try parent.addChild(.{ .x = o.x, .y = o.y, .width = o.width, .height = o.height, .mode = o.layer_mode, .content = .{ .custom = .{
+    v.layer = try parent.addChild(.{ .x = o.x, .y = o.y, .width = o.width, .height = o.height, .mode = o.layer_mode, .node = v.letterbox, .content = .{ .custom = .{
         .ctx = v,
         .extent = extentFn,
         .plan = planFn,
@@ -116,28 +127,18 @@ pub fn syncStats(v: *const Video) ?struct { mean_ns: i64, worst_ns: i64, samples
     return .{ .mean_ns = @divTrunc(sum, @as(i64, @intCast(n))), .worst_ns = worst, .samples = n };
 }
 
-/// Per tick (from the stream): keep the letterbox fitted.
+/// Per tick (from the stream): once the stream's size is known, the letterbox
+/// takes its aspect ratio (the parent's layout does the rest).
 pub fn update(v: *Video) void {
-    if (v.fit_parent and v.stream.extent != null) v.fit();
+    const n = v.letterbox orelse return;
+    if (v.aspect_set) return;
+    const e = v.stream.extent orelse return;
+    n.setStyle(letterboxStyle(@as(f32, @floatFromInt(e.width)) / @as(f32, @floatFromInt(e.height))));
+    v.aspect_set = true;
 }
 
-/// Letterbox the layer in its parent (compositor scales the buffer; no GPU work).
-fn fit(v: *Video) void {
-    const box = v.layer.parent.?.logical;
-    if (box[0] == v.fitted_to[0] and box[1] == v.fitted_to[1]) return;
-    v.fitted_to = box;
-    const e = v.stream.extent.?;
-    const aspect = @as(f32, @floatFromInt(e.width)) / @as(f32, @floatFromInt(e.height));
-    var w = box[0];
-    var h = w / aspect;
-    if (h > box[1]) {
-        h = box[1];
-        w = h * aspect;
-    }
-    w = @max(1, @round(w));
-    h = @max(1, @round(h));
-    v.layer.resize(w, h);
-    v.layer.move(@intFromFloat(@round((box[0] - w) / 2)), @intFromFloat(@round((box[1] - h) / 2)));
+fn letterboxStyle(aspect: ?f32) flex.Style {
+    return .{ .absolute = true, .aspect_ratio = aspect, .width = .{ .percent = 100 }, .max_height = .{ .percent = 100 }, .hidden = aspect == null };
 }
 
 fn extentFn(ctx: *anyopaque) ?vk.Extent2D {
@@ -218,6 +219,7 @@ fn destroyFn(ctx: *anyopaque) void {
     v.releaseCulled();
     v.culled.deinit(gpa);
     v.mixer.deinit(&s.device.ctx);
+    if (v.letterbox) |n| n.deinit(); // the layer is gone; so is its item
     gpa.destroy(v);
     s.detach(v);
 }

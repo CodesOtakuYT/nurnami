@@ -14,6 +14,7 @@ const rtm = @import("runtime");
 const gpu = rtm.gpu;
 const text = rtm.text;
 const scene = rtm.scene;
+const flex = rtm.flex;
 const sys = rtm.sys;
 const vk = gpu.vk;
 const fonts = @import("test_fonts");
@@ -216,6 +217,15 @@ const App = struct {
     dragging: bool = false,
     quit: bool = false,
 
+    /// Layout: the window root centers the letterboxed video; the OSD layer fills the
+    /// window; inside it, the bar sits at the bottom (track over text) and the debug
+    /// panel floats top-left. Owned here (freed after the layers).
+    win_layout: flex.Node = undefined,
+    osd_layout: flex.Node = undefined,
+    n_bar: flex.Node = undefined,
+    n_track: flex.Node = undefined,
+    n_fill: flex.Node = undefined,
+
     // OSD view indices (see setupOsd)
     const v_input = 0;
     const v_bar = 1;
@@ -235,33 +245,42 @@ const App = struct {
         const noop = struct {
             fn f(_: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {}
         }.f;
-        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = a.handler(noop, inputAll) });
-        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = a.handler(noop, inputBar), .clear = .{ 0, 0, 0, 0.6 }, .cursor = .pointer });
-        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = a.handler(noop, inputBar), .clear = .{ 0.3, 0.3, 0.3, 0.9 }, .cursor = .pointer });
-        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = a.handler(noop, inputBar), .clear = .{ 0.95, 0.55, 0.1, 1 }, .cursor = .pointer });
-        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = .{ .ctx = a, .prepare = prepareText, .render = renderText } });
-        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = .{ .ctx = a, .prepare = prepareDebug, .render = renderDebug }, .clear = .{ 0.11, 0.115, 0.13, 0.94 } });
-        a.layout();
+        // Flex tree of the OSD (logical units).
+        const root = a.osd_layout;
+        const fill_all = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
+        root.add(fill_all);
+        a.n_bar = flex.Node.init(.{ .height = .{ .points = bar_h }, .padding = flex.Edges.xy(16, 12), .gap = 6 });
+        root.add(a.n_bar);
+        a.n_track = flex.Node.init(.{ .height = .{ .points = 6 } });
+        a.n_bar.add(a.n_track);
+        a.n_fill = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .bottom = 0 }, .width = .{ .percent = 0 } });
+        a.n_track.add(a.n_fill);
+        const n_text = flex.Node.init(.{ .grow = 1 });
+        a.n_bar.add(n_text);
+        const dbg = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 8, .top = 8 }, .width = .{ .points = dbg_w }, .max_width = .{ .percent = 100 }, .height = .{ .points = dbg_h } });
+        root.add(dbg);
+        a.osd.layout = root;
+
+        _ = try a.osd.addView(.{ .node = fill_all, .handler = a.handler(noop, inputAll) });
+        _ = try a.osd.addView(.{ .node = a.n_bar, .handler = a.handler(noop, inputBar), .clear = .{ 0, 0, 0, 0.6 }, .cursor = .pointer });
+        _ = try a.osd.addView(.{ .node = a.n_track, .handler = a.handler(noop, inputBar), .clear = .{ 0.3, 0.3, 0.3, 0.9 }, .cursor = .pointer });
+        _ = try a.osd.addView(.{ .node = a.n_fill, .handler = a.handler(noop, inputBar), .clear = .{ 0.95, 0.55, 0.1, 1 }, .cursor = .pointer });
+        _ = try a.osd.addView(.{ .node = n_text, .handler = .{ .ctx = a, .prepare = prepareText, .render = renderText } });
+        _ = try a.osd.addView(.{ .node = dbg, .handler = .{ .ctx = a, .prepare = prepareDebug, .render = renderDebug }, .clear = .{ 0.11, 0.115, 0.13, 0.94 } });
+        a.update();
     }
 
-    /// Lay the OSD out for the current window size and progress.
-    fn layout(a: *App) void {
-        const w = a.osd.logical[0];
-        const h = a.osd.logical[1];
+    /// Per frame: progress, visibility, cursors. Geometry is the flex layout's (the
+    /// runtime lays the OSD out at its size every update).
+    fn update(a: *App) void {
         const views = a.osd.views.items;
         const shown = sys.time.monotonicNs() < a.osd_until or a.player.paused() or a.dragging;
-        views[v_input].rect = .{ .x = 0, .y = 0, .w = w, .h = h };
         views[v_input].cursor = if (a.dragging) .grabbing else .default;
         for (views[v_bar .. v_fill + 1]) |*v| v.cursor = if (a.dragging) .grabbing else .pointer;
-        views[v_bar].rect = .{ .x = 0, .y = h - bar_h, .w = w, .h = bar_h };
-        const track: scene.Rect = .{ .x = 16, .y = h - bar_h + 12, .w = @max(1, w - 32), .h = 6 };
-        views[v_track].rect = track;
         const dur = a.player.duration();
         const frac: f32 = if (dur > 0) std.math.clamp(@as(f32, @floatFromInt(a.player.position())) / @as(f32, @floatFromInt(dur)), 0, 1) else 0;
-        views[v_fill].rect = .{ .x = track.x, .y = track.y, .w = @max(1, track.w * frac), .h = track.h };
-        views[v_text].rect = .{ .x = 16, .y = h - bar_h + 24, .w = @max(1, w - 32), .h = bar_h - 24 };
+        a.n_fill.setStyle(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .bottom = 0 }, .width = .{ .percent = frac * 100 } });
         for (views[v_bar..v_debug]) |*v| v.visible = shown;
-        views[v_debug].rect = .{ .x = 8, .y = 8, .w = @min(dbg_w, @max(1, w - 16)), .h = dbg_h };
         views[v_debug].visible = a.debug;
     }
 
@@ -276,7 +295,7 @@ const App = struct {
 
     /// Seek to the media time under the pointer's x on the bar's track.
     fn seekToPointer(a: *App, mode: rtm.Player.SeekMode) void {
-        const track = a.osd.views.items[v_track].rect;
+        const track = a.n_track.absolute();
         const frac = std.math.clamp((a.pointer[0] - track.x) / track.w, 0, 1);
         const dur: f32 = @floatFromInt(a.player.duration());
         a.player.seek(@intFromFloat(frac * dur), mode) catch |e| std.log.err("seek: {t}", .{e});
@@ -619,19 +638,26 @@ pub fn main(init: std.process.Init) !u8 {
     a.dbg_renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
     defer a.dbg_renderer.deinit(&dev.ctx);
 
+    // Layout trees outlive the layers bound to them (freed after the window's tree).
+    // The window centers its flex items (the letterboxed video).
+    a.win_layout = flex.Node.init(.{ .justify = .center, .align_items = .center });
+    defer a.win_layout.deinit();
+    a.osd_layout = flex.Node.init(.{ .justify = .end });
+    defer a.osd_layout.deinit();
     a.win = try rtm.Window.create(rt, "nurplay", .{ .width = 1280, .height = 720, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer a.win.destroy(); // also destroys the player and the OSD (they live in its tree)
     a.win.wl_window.setTitle(try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}", .{std.fs.path.basename(args[args.len - 1])}, 0));
-    a.player = try rtm.Player.create(rt, a.win.root, .{ .path = args[args.len - 1], .width = 1280, .height = 720, .looping = false, .fit_parent = true });
-    a.osd = try a.win.root.addChild(.{ .width = 1280, .height = 720, .content = .{ .views = .{ .background = .{ 0, 0, 0, 0 } } } });
+    a.win.root.layout = a.win_layout;
+    a.player = try rtm.Player.create(rt, a.win.root, .{ .path = args[args.len - 1], .width = 1280, .height = 720, .looping = false, .letterbox = true });
+    const osd_node = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
+    a.win_layout.add(osd_node);
+    a.osd = try a.win.root.addChild(.{ .width = 1280, .height = 720, .node = osd_node, .content = .{ .views = .{ .background = .{ 0, 0, 0, 0 } } } });
     a.debug = debug;
     try a.setupOsd();
     a.poke();
 
     while (!a.win.shouldClose() and !a.quit and !rt.quit and !a.player.finished()) {
-        // The OSD covers the window: follow its size, then lay out for this frame.
-        a.osd.resize(a.win.root.logical[0], a.win.root.logical[1]);
-        a.layout();
+        a.update();
         if (a.debug) a.dbg.sample(a.player);
         try rt.tick();
     }

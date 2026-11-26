@@ -126,7 +126,8 @@ pub const Options = struct {
     height: u32,
     looping: bool = true,
     mode: rt_mod.Mode = .desync,
-    fit_parent: bool = false,
+    /// See Video.Options.letterbox.
+    letterbox: bool = false,
     /// The first audio output (the master clock); add more with `addAudioOutput`.
     output: OutputOptions = .{},
 };
@@ -148,7 +149,7 @@ pub fn create(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: Options) !*Player {
         p.video.on_destroy = null; // the errdefers above free the rest
         p.video.destroy();
     }
-    p.view = try p.video.addView(parent, .{ .x = o.x, .y = o.y, .width = o.width, .height = o.height, .layer_mode = o.mode, .fit_parent = o.fit_parent });
+    p.view = try p.video.addView(parent, .{ .x = o.x, .y = o.y, .width = o.width, .height = o.height, .layer_mode = o.mode, .letterbox = o.letterbox });
     rt.players.appendAssumeCapacity(p);
     return p;
 }

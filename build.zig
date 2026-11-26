@@ -11,6 +11,9 @@ const Lib = struct {
     /// Header-only C dependencies: pkg-config names whose include paths the c.h
     /// translation needs (nothing is linked).
     c_headers: []const []const u8 = &.{},
+    /// Libraries built here from pinned sources (see `vendoredLib`); their headers
+    /// join the c.h translation and the static library is linked.
+    vendored: []const []const u8 = &.{},
     /// Link-only system libraries (no header translation).
     link: []const []const u8 = &.{},
     /// wayland-protocols XMLs (relative to the pinned checkout) to generate client code for.
@@ -26,6 +29,7 @@ const libs = [_]Lib{
     // L0 — OS
     .{ .name = "sys", .deps = &.{} },
     .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{ "libpipewire-0.3", "libavutil" } },
+    .{ .name = "flex", .deps = &.{}, .vendored = &.{"yoga"} },
     // L1 — device/platform libraries, independent of each other
     .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{"test_gradient.comp"} },
     .{
@@ -58,9 +62,9 @@ const libs = [_]Lib{
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
-    .{ .name = "scene", .deps = &.{"gpu"} },
+    .{ .name = "scene", .deps = &.{ "flex", "gpu" } },
     // L4 — runtime: orchestrates everything
-    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene" } },
+    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex" } },
 };
 
 pub fn build(b: *std.Build) void {
@@ -139,7 +143,7 @@ pub fn build(b: *std.Build) void {
         for (l.deps) |d| m.addImport(d, mods.get(d) orelse @panic("layer order: " ++ l.name));
         for (l.link) |c| m.linkSystemLibrary(c, .{});
         if (l.shaders.len > 0) m.addImport("spirv", shaderModule(b, "lib/" ++ l.name ++ "/shaders", l.shaders, optimize));
-        if (l.c_libs.len > 0 or l.c_headers.len > 0) {
+        if (l.c_libs.len > 0 or l.c_headers.len > 0 or l.vendored.len > 0) {
             // Each C-backed layer owns lib/<name>/c.h; it is translated once and imported as "c".
             const tc = b.addTranslateC(.{
                 .root_source_file = b.path("lib/" ++ l.name ++ "/c.h"),
@@ -154,6 +158,11 @@ pub fn build(b: *std.Build) void {
                 m.linkSystemLibrary(c, .{});
             }
             for (l.c_headers) |c| tc.linkSystemLibrary(c, .{}); // include paths only
+            for (l.vendored) |v| {
+                const vl = vendoredLib(b, v, target, optimize);
+                tc.addIncludePath(vl.include);
+                m.linkLibrary(vl.lib);
+            }
             tc.addIncludePath(libdrm.path("include/drm")); // pinned drm_fourcc.h
             if (l.wayland_protocols.len > 0) {
                 const gen = waylandProtocols(b, m, l.wayland_protocols);
@@ -197,6 +206,7 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("pix", pix);
         exe.root_module.addImport("test_fonts", test_fonts);
         exe.root_module.addImport("test_media", test_media);
+        check_step.dependOn(&exe.step);
         b.installArtifact(exe);
         const run = b.addRunArtifact(exe);
         run.setCwd(b.path("."));
@@ -257,4 +267,37 @@ pub fn shaderModule(b: *std.Build, dir: []const u8, files: []const []const u8, o
     }
     const root = wf.add("spirv.zig", src.items);
     return b.createModule(.{ .root_source_file = root });
+}
+
+/// A C/C++ library built from a pinned build.zig.zon dependency.
+fn vendoredLib(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) struct { lib: *std.Build.Step.Compile, include: std.Build.LazyPath } {
+    if (std.mem.eql(u8, name, "yoga")) {
+        const dep = b.dependency("yoga", .{});
+        const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libcpp = true });
+        mod.addIncludePath(dep.path(""));
+        mod.addCSourceFiles(.{ .root = dep.path(""), .files = &.{
+            "yoga/algorithm/AbsoluteLayout.cpp",
+            "yoga/algorithm/Baseline.cpp",
+            "yoga/algorithm/Cache.cpp",
+            "yoga/algorithm/CalculateLayout.cpp",
+            "yoga/algorithm/FlexLine.cpp",
+            "yoga/algorithm/PixelGrid.cpp",
+            "yoga/config/Config.cpp",
+            "yoga/debug/AssertFatal.cpp",
+            "yoga/debug/Log.cpp",
+            "yoga/event/event.cpp",
+            "yoga/node/LayoutResults.cpp",
+            "yoga/node/Node.cpp",
+            "yoga/YGConfig.cpp",
+            "yoga/YGEnums.cpp",
+            "yoga/YGNode.cpp",
+            "yoga/YGNodeLayout.cpp",
+            "yoga/YGNodeStyle.cpp",
+            "yoga/YGPixelGrid.cpp",
+            "yoga/YGValue.cpp",
+        }, .flags = &.{ "-std=c++20", "-fno-exceptions", "-fno-rtti" } });
+        const lib = b.addLibrary(.{ .name = "yoga", .linkage = .static, .root_module = mod });
+        return .{ .lib = lib, .include = dep.path("") };
+    }
+    @panic("unknown vendored library");
 }

@@ -12,6 +12,7 @@
 //! sRGB-encoded; targets hold linear light (gpu.color), so they're linearized here.
 const std = @import("std");
 const gpu = @import("gpu");
+pub const flex = @import("flex");
 const vk = gpu.vk;
 
 /// Logical (compositor-unit) rectangle.
@@ -83,7 +84,10 @@ pub const Handler = struct {
 pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize, crosshair };
 
 pub const View = struct {
-    rect: Rect,
+    /// Where the view is. With `node`, written by `layout` from the flex tree.
+    rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// Flex item this view's rect comes from (a node in the target's layout tree).
+    node: ?flex.Node = null,
     handler: Handler,
     cursor: Cursor = .default,
     /// Cleared to this before `render` (null = draw over what's below).
@@ -160,6 +164,15 @@ pub const Painter = struct {
         p.rect(x + w - 1, y, 1, h, color);
     }
 };
+
+/// Lay `root` out in a `w` × `h` target and give every view bound to a node its box.
+pub fn layout(views: []View, root: flex.Node, w: f32, h: f32) void {
+    root.calculate(w, h);
+    for (views) |*v| if (v.node) |n| {
+        const r = n.absolute();
+        v.rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+    };
+}
 
 /// Topmost visible view containing logical point (x, y).
 pub fn hit(views: []const View, x: f32, y: f32) ?usize {

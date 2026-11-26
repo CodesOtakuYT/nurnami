@@ -156,9 +156,13 @@ const App = struct {
 /// `nurnami <file>`: play a media file (audio master, frame-queue video) and print
 /// playback statistics on exit (close the window, or SIGINT).
 fn play(rt: *rtm.Runtime, path: []const u8) !void {
+    // The layout outlives the layers bound to it: created first, freed last.
+    const layout = rtm.flex.Node.init(.{ .justify = .center, .align_items = .center });
+    defer layout.deinit();
     const win = try rtm.Window.create(rt, "nurnami", .{ .width = 1280, .height = 720, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer win.destroy();
-    const p = try rtm.Player.create(rt, win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .fit_parent = true });
+    win.root.layout = layout;
+    const p = try rtm.Player.create(rt, win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = true });
     const t0 = rtm.sys.time.monotonicNs();
     while (!win.shouldClose() and !p.finished() and !rt.quit) try rt.tick();
     const secs = @as(f64, @floatFromInt(rtm.sys.time.monotonicNs() - t0)) / 1e9;
