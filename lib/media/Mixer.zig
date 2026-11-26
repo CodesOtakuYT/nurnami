@@ -19,12 +19,14 @@ pub fn deinit(self: *Mixer, ctx: *const gpu.Context) void {
 /// `frames[id]` = sampled heap index of the queue payload `id`. Heap must be bound.
 /// `space`: how the slots are encoded; dst gets linear light normalized to
 /// `space.luminance()` (what the surface is described as).
-pub fn record(self: *const Mixer, cmd: vk.CommandBufferProxy, mix: FrameQueue.Mix, frames: []const gpu.Heap.Index, dst: gpu.Heap.Index, size: vk.Extent2D, space: gpu.color.Space) void {
+pub const Channel = enum(u32) { color = 0, red = 1, green = 2, blue = 3, luma = 4 };
+
+pub fn record(self: *const Mixer, cmd: vk.CommandBufferProxy, mix: FrameQueue.Mix, frames: []const gpu.Heap.Index, dst: gpu.Heap.Index, size: vk.Extent2D, space: gpu.color.Space, channel: Channel) void {
     std.debug.assert(mix.count > 0); // callers skip empty mixes (nothing to show yet)
     // No barrier: conversions are other submissions; the caller's semaphore wait on
     // the decode timeline (at compute) is the dependency.
     gpu.Shader.bindCompute(cmd, self.shader);
-    const Push = extern struct { size: [2]u32, a: u32, b: u32, dst: u32, wa: f32, wb: f32, tf: u32, lmin: f32, lmax: f32 };
+    const Push = extern struct { size: [2]u32, a: u32, b: u32, dst: u32, wa: f32, wb: f32, tf: u32, lmin: f32, lmax: f32, channel: u32, luma: [3]f32 };
     const lum = space.luminance();
     gpu.Heap.push(cmd, &Push{
         .size = .{ size.width, size.height },
@@ -36,6 +38,8 @@ pub fn record(self: *const Mixer, cmd: vk.CommandBufferProxy, mix: FrameQueue.Mi
         .tf = @intFromEnum(space.transfer),
         .lmin = lum.min,
         .lmax = lum.max,
+        .channel = @intFromEnum(channel),
+        .luma = space.primaries.luma(),
     });
     cmd.dispatch((size.width + 15) / 16, (size.height + 7) / 8, 1);
 }

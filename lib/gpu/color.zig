@@ -26,6 +26,34 @@ pub const Primaries = enum {
     bt2020,
     display_p3,
 
+    /// Relative luminance weights of linear R, G, B (the Y row of RGB→XYZ).
+    pub fn luma(p: Primaries) [3]f32 {
+        const c = p.xy();
+        // XYZ of each primary at Y = 1, scaled so that R+G+B = white (Y = 1).
+        var m: [3][3]f64 = undefined;
+        for (0..3) |i| m[i] = .{ c[i][0] / c[i][1], 1, (1 - c[i][0] - c[i][1]) / c[i][1] };
+        const w = [3]f64{ c[3][0] / c[3][1], 1, (1 - c[3][0] - c[3][1]) / c[3][1] };
+        // Solve S·M = W for the primaries' scales S (Cramer's rule on the 3×3).
+        const det = struct {
+            fn f(a: [3][3]f64) f64 {
+                return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+            }
+        }.f;
+        // rows of M are primaries; S·M = W  ⇔  Mᵀ·S = W
+        var mt: [3][3]f64 = undefined;
+        for (0..3) |i| for (0..3) |j| {
+            mt[i][j] = m[j][i];
+        };
+        const d = det(mt);
+        var out: [3]f32 = undefined;
+        for (0..3) |k| {
+            var a = mt;
+            for (0..3) |i| a[i][k] = w[i];
+            out[k] = @floatCast(det(a) / d); // Y of primary k = S_k · 1
+        }
+        return out;
+    }
+
     /// CIE 1931 xy of red, green, blue, white.
     pub fn xy(p: Primaries) [4][2]f64 {
         const d65 = [2]f64{ 0.3127, 0.3290 };
@@ -112,6 +140,16 @@ pub fn srgbToLinear(c: [4]f32) [4]f32 {
     for (0..3) |i| out[i] = srgbDecode(c[i] / a) * a;
     out[3] = a;
     return out;
+}
+
+test "luma weights: BT.709 and BT.2020" {
+    const a = Primaries.bt709.luma();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2126), a[0], 2e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7152), a[1], 2e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0722), a[2], 2e-4);
+    const b = Primaries.bt2020.luma();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2627), b[0], 2e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6780), b[1], 2e-4);
 }
 
 test "srgb round trip and premultiplied conversion" {

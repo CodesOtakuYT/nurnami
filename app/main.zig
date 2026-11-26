@@ -162,7 +162,7 @@ fn play(rt: *rtm.Runtime, path: []const u8) !void {
     const win = try rtm.Window.create(rt, "nurnami", .{ .width = 1280, .height = 720, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer win.destroy();
     win.root.layout = layout;
-    const p = try rtm.Player.create(rt, win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = true });
+    const p = try rtm.Player.create(rt, win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = layout });
     const t0 = rtm.sys.time.monotonicNs();
     while (!win.shouldClose() and !p.finished() and !rt.quit) try rt.tick();
     const secs = @as(f64, @floatFromInt(rtm.sys.time.monotonicNs() - t0)) / 1e9;

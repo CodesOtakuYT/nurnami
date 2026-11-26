@@ -10,11 +10,14 @@
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(descriptor_heap) uniform texture2D frames[];
 layout(descriptor_heap) uniform writeonly image2D images[];
-layout(push_constant, scalar) uniform Push { uvec2 size; uint a; uint b; uint dst; float wa; float wb; uint tf; float lmin; float lmax; } p;
+// channel: 0 = color, 1/2/3 = R/G/B, 4 = luma (shown as gray, in linear light).
+layout(push_constant, scalar) uniform Push { uvec2 size; uint a; uint b; uint dst; float wa; float wb; uint tf; float lmin; float lmax; uint channel; vec3 luma; } p;
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(id, p.size))) return;
     vec3 c = to_linear(texelFetch(frames[p.a], ivec2(id), 0).rgb, p.tf, p.lmin, p.lmax) * p.wa;
     if (p.wb > 0.0) c += to_linear(texelFetch(frames[p.b], ivec2(id), 0).rgb, p.tf, p.lmin, p.lmax) * p.wb;
+    if (p.channel == 4u) c = vec3(dot(c, p.luma));
+    else if (p.channel != 0u) c = vec3(c[p.channel - 1u]);
     imageStore(images[p.dst], ivec2(id), vec4(c, 1.0));
 }

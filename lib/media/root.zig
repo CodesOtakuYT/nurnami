@@ -244,7 +244,7 @@ test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference
         dst.initBarrier(cmd, gpu.Scope.compute_write);
         heap.bind(cmd);
         var frames = [_]gpu.Heap.Index{src_i};
-        mixer.record(cmd, .{ .count = 1, .ids = .{ 0, 0 }, .weights = .{ 1, 0 } }, &frames, dst_i, .{ .width = 4, .height = 1 }, .{ .primaries = .bt2020, .transfer = cs.tf });
+        mixer.record(cmd, .{ .count = 1, .ids = .{ 0, 0 }, .weights = .{ 1, 0 } }, &frames, dst_i, .{ .width = 4, .height = 1 }, .{ .primaries = .bt2020, .transfer = cs.tf }, .color);
         try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
         var out: [16]f16 = undefined;
         try dst.readback(ctx, std.mem.sliceAsBytes(&out));

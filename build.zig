@@ -187,6 +187,7 @@ pub fn build(b: *std.Build) void {
     const exes = [_]Exe{
         .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime" },
         .{ .name = "nurplay", .path = "app/player.zig", .step = "play", .desc = "Video player: zig build play -- <file>" },
+        .{ .name = "nurwall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>" },
         .{ .name = "nur-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)" },
         .{ .name = "nurctl", .path = "tools/nurctl/main.zig", .step = "nurctl", .desc = "Dev tooling built on the runtime libs" },
     };

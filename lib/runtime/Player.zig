@@ -127,7 +127,7 @@ pub const Options = struct {
     looping: bool = true,
     mode: rt_mod.Mode = .desync,
     /// See Video.Options.letterbox.
-    letterbox: bool = false,
+    letterbox: ?@import("flex").Node = null,
     /// The first audio output (the master clock); add more with `addAudioOutput`.
     output: OutputOptions = .{},
 };

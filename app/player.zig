@@ -648,7 +648,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer a.win.destroy(); // also destroys the player and the OSD (they live in its tree)
     a.win.wl_window.setTitle(try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}", .{std.fs.path.basename(args[args.len - 1])}, 0));
     a.win.root.layout = a.win_layout;
-    a.player = try rtm.Player.create(rt, a.win.root, .{ .path = args[args.len - 1], .width = 1280, .height = 720, .looping = false, .letterbox = true });
+    a.player = try rtm.Player.create(rt, a.win.root, .{ .path = args[args.len - 1], .width = 1280, .height = 720, .looping = false, .letterbox = a.win_layout });
     const osd_node = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
     a.win_layout.add(osd_node);
     a.osd = try a.win.root.addChild(.{ .width = 1280, .height = 720, .node = osd_node, .content = .{ .views = .{ .background = .{ 0, 0, 0, 0 } } } });

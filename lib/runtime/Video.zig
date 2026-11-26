@@ -37,6 +37,7 @@ planned: media.FrameQueue.Mix = .{},
 last_drawn: ?i64 = null,
 /// End of stream shown out on this view.
 finished: bool = false,
+channel: media.Mixer.Channel,
 /// Letterboxed flex item (aspect ratio set once the stream's size is known).
 letterbox: ?flex.Node = null,
 aspect_set: bool = false,
@@ -53,9 +54,11 @@ pub const Options = struct {
     width: u32,
     height: u32,
     layer_mode: rt_mod.Mode = .desync,
-    /// Fit inside the parent at the video's aspect ratio: the view becomes an
-    /// absolute flex item of the parent's layout (which must exist and center it).
-    letterbox: bool = false,
+    /// Fit inside this flex cell (a node of the parent layer's layout tree) at the
+    /// video's aspect ratio, centered by the cell's justify/align.
+    letterbox: ?flex.Node = null,
+    /// What this view shows of the stream.
+    channel: media.Mixer.Channel = .color,
 };
 
 /// A free-running stream with one view: the simple "play this file here" case.
@@ -72,11 +75,11 @@ pub fn create(s: *VideoStream, parent: *rt_mod.Layer, o: Options) !*Video {
     errdefer rt.gpa.destroy(v);
     var mixer = try media.Mixer.init(&s.device.ctx);
     errdefer mixer.deinit(&s.device.ctx);
-    v.* = .{ .stream = s, .layer = undefined, .mixer = mixer };
-    if (o.letterbox) {
-        std.debug.assert(parent.layout != null);
+    v.* = .{ .stream = s, .layer = undefined, .mixer = mixer, .channel = o.channel };
+    if (o.letterbox) |cell| {
+        std.debug.assert(parent.layout != null); // the cell is in the parent's tree
         const n = flex.Node.init(letterboxStyle(null));
-        parent.layout.?.add(n);
+        cell.add(n);
         v.letterbox = n;
     }
     errdefer if (v.letterbox) |n| n.deinit();
@@ -192,7 +195,7 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     const s = v.stream;
     const mix = v.planned;
     const space = s.source.pool[mix.ids[0]].space;
-    v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent, space);
+    v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent, space, v.channel);
     v.layer.setSpace(space); // the surface is described as what the mixer wrote
     // The submission carrying this is the recorder's next timeline value.
     const value = d.device.rec.timeline.value + 1;
