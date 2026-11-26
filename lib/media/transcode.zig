@@ -8,7 +8,12 @@ const Device = @import("Device.zig");
 const Decoder = @import("Decoder.zig");
 const Encoder = @import("Encoder.zig");
 
-pub const Options = struct { codec: Encoder.Codec = .hevc, qp: ?u8 = null };
+pub const Options = struct {
+    codec: Encoder.Codec = .hevc,
+    qp: ?u8 = null,
+    /// Frames between keyframes (null: the encoder's 2 s default).
+    gop: ?u32 = null,
+};
 pub const Stats = struct { frames: u64 = 0, copied: u64 = 0, bytes: u64 = 0 };
 
 pub fn transcode(gpa: std.mem.Allocator, dev: *Device, in_path: []const u8, out_path: []const u8, o: Options) !Stats {
@@ -32,6 +37,7 @@ pub fn transcode(gpa: std.mem.Allocator, dev: *Device, in_path: []const u8, out_
         .time_base = vst.time_base,
         .framerate = fr,
         .qp = o.qp,
+        .gop = o.gop,
         .global_header = mux.fmt.oformat.*.flags & c.AVFMT_GLOBALHEADER != 0,
     });
     defer enc.close();

@@ -118,7 +118,6 @@ const Dbg = struct {
     fn sample(d: *Dbg, p: *rtm.Player) void {
         const v = p.view;
         const vs = p.video;
-        const st = &p.master().stream;
         const now = sys.time.monotonicNs();
         if (d.bucket_start == 0) d.bucket_start = now;
 
@@ -126,7 +125,10 @@ const Dbg = struct {
         if (clock_now != null and v.last_drawn != null)
             d.cur.stats[0].add(@as(f32, @floatFromInt(v.last_drawn.? - clock_now.?)) / 1e6);
         if (p.state == .playing and clock_now == null) d.cur.clock_down = true;
-        d.cur.stats[1].add(@as(f32, @floatFromInt(st.write - st.read)) * 1000 / @as(f32, @floatFromInt(st.format.rate)));
+        if (p.sound) |snd| { // video-only files have no audio queue to graph
+            const st = &snd.master().stream;
+            d.cur.stats[1].add(@as(f32, @floatFromInt(st.write - st.read)) * 1000 / @as(f32, @floatFromInt(st.format.rate)));
+        }
         d.cur.stats[2].add(@floatFromInt(v.queue.len));
         d.cur.plans[@intFromEnum(v.last_plan)] += 1;
         if (clock_now) |c| if (v.queue.len > 0) d.cur.stats[3].add(@as(f32, @floatFromInt(v.queue.entries[v.queue.len - 1].pts - c)) / 1e6);

@@ -157,6 +157,11 @@ pub fn seek(s: *VideoStream, ns: i64, how: media.VideoSource.SeekMode) !void {
     for (s.views.items) |v| try v.flush();
 }
 
+/// Duration of the stream's file in ns (0 if unknown).
+pub fn durationNs(s: *const VideoStream) i64 {
+    return s.source.decoder.durationNs(); // container metadata, fixed after open
+}
+
 /// All views showed their last frame after end of stream.
 pub fn finished(s: *const VideoStream) bool {
     if (!s.eof) return false;

@@ -35,6 +35,8 @@ pub const Options = struct {
     framerate: c.AVRational,
     /// Constant QP (lower = better/larger); null = the encoder's default rate control.
     qp: ?u8 = null,
+    /// Frames between keyframes (seek granularity); null = 2 s at `framerate`.
+    gop: ?u32 = null,
     /// Output container wants codec headers out of band (MP4, MKV).
     global_header: bool = true,
     /// For `encodeImage` (RGB input): the descriptor heap the conversion uses.
@@ -70,6 +72,10 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
     codec.*.height = @intCast(o.height);
     codec.*.time_base = o.time_base;
     codec.*.framerate = o.framerate;
+    codec.*.gop_size = @intCast(o.gop orelse @max(1, @divTrunc(2 * o.framerate.num, @max(1, o.framerate.den))));
+    // Every GOP starts with an IDR (a real, seekable keyframe): idr_interval counts
+    // non-IDR I-frames between IDRs, 0 = every I-frame is an IDR (tested).
+    _ = c.av_opt_set_int(codec.*.priv_data, "idr_interval", 0, 0);
     codec.*.pix_fmt = c.AV_PIX_FMT_VULKAN;
     codec.*.hw_device_ctx = c.av_buffer_ref(device.hw);
     if (o.global_header) codec.*.flags |= c.AV_CODEC_FLAG_GLOBAL_HEADER;

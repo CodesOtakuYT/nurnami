@@ -272,7 +272,7 @@ test "transcode on the GPU: H.264 → HEVC, every frame, decodable" {
     var buf: [128]u8 = undefined;
     const out = try std.fmt.bufPrintSentinel(&buf, "/tmp/nurnami-transcode-test-{d}.mkv", .{std.os.linux.getpid()}, 0);
     defer _ = std.os.linux.unlink(out.ptr);
-    const st = try transcode(gpa, &dev, @import("test_media").av, out, .{ .codec = .hevc, .qp = 24 });
+    const st = try transcode(gpa, &dev, @import("test_media").av, out, .{ .codec = .hevc, .qp = 24, .gop = 15 });
     try std.testing.expectEqual(@as(u64, 60), st.frames);
     try std.testing.expect(st.copied > 0); // the audio came along
     // Decode the result: HEVC now, same frame count.
@@ -285,4 +285,17 @@ test "transcode on the GPU: H.264 → HEVC, every frame, decodable" {
         n += 1;
     }
     try std.testing.expectEqual(@as(u32, 60), n);
+    // A keyframe every 15 frames: 60 frames → 4, each a real (seekable) IDR.
+    const pk: *c.AVPacket = c.av_packet_alloc().?;
+    defer {
+        var x: [*c]c.AVPacket = pk;
+        c.av_packet_free(&x);
+    }
+    const dm = try @import("container").Demux.open(gpa, out);
+    defer dm.close();
+    var keys: u32 = 0;
+    while (try dm.read(pk)) if (pk.stream_index == dm.best(.video).? and pk.flags & c.AV_PKT_FLAG_KEY != 0) {
+        keys += 1;
+    };
+    try std.testing.expectEqual(@as(u32, 4), keys);
 }

@@ -37,6 +37,8 @@ pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output) !*AudioDecode
     errdefer demux.close();
     const fmt = demux.fmt;
     var r: c_int = 0;
+    // No audio track is a normal case for callers (video-only files), not a failure.
+    if (demux.best(.audio) == null) return error.NoAudioStream;
     var dec: [*c]const c.AVCodec = null;
     const stream = c.av_find_best_stream(fmt, c.AVMEDIA_TYPE_AUDIO, -1, -1, &dec, 0);
     if (stream < 0) return averr("av_find_best_stream(audio)", stream);
