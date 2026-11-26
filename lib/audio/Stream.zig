@@ -1,6 +1,6 @@
 //! A PipeWire playback stream of interleaved f32 frames, fed from a ring buffer.
 //!
-//! `process` (on the runtime thread, see Context) moves frames from the ring into
+//! `process` (on the loop's thread, see pipewire.Context) moves frames from the ring into
 //! PipeWire's buffers, padding underruns with silence. Like mpv's ao_pipewire, each
 //! process call measures when the first ring frame it writes will be heard
 //! (pw_time now + delay + queued + buffered) and keeps that as the clock reference.
@@ -19,7 +19,7 @@ const Stream = @This();
 const std = @import("std");
 const log = std.log.scoped(.audio);
 const c = @import("c");
-const Context = @import("Context.zig");
+const pipewire = @import("pipewire");
 
 pub const Format = struct { rate: u32 = 48000, channels: u32 = 2 };
 
@@ -55,7 +55,7 @@ const events: c.struct_pw_stream_events = .{
 /// `ring_frames`: how much decoded audio can be queued ahead.
 /// `target`: PipeWire node name or serial to link to (null = default sink, and follow
 /// it when the default changes).
-pub fn init(self: *Stream, gpa: std.mem.Allocator, ctx: *Context, name: [:0]const u8, format: Format, ring_frames: u32, latency_frames: u32, target: ?[:0]const u8) !void {
+pub fn init(self: *Stream, gpa: std.mem.Allocator, core: pipewire.Core, name: [:0]const u8, format: Format, ring_frames: u32, latency_frames: u32, target: ?[:0]const u8) !void {
     var lat_buf: [32]u8 = undefined;
     const lat = try std.fmt.bufPrintSentinel(&lat_buf, "{d}/{d}", .{ latency_frames, format.rate }, 0);
     const props = c.pw_properties_new(
@@ -70,7 +70,7 @@ pub fn init(self: *Stream, gpa: std.mem.Allocator, ctx: *Context, name: [:0]cons
         @as(?*anyopaque, null),
     );
     if (target) |t| _ = c.pw_properties_set(props, c.PW_KEY_TARGET_OBJECT, t.ptr);
-    const s = c.pw_stream_new(ctx.core, name, props) orelse return error.PipeWire;
+    const s = c.pw_stream_new(core.core, name, props) orelse return error.PipeWire;
     self.* = .{
         .stream = s,
         .format = format,

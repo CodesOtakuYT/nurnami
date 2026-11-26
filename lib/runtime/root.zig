@@ -87,7 +87,9 @@ pub const Runtime = struct {
     streams: std.ArrayList(*VideoStream) = .empty,
     players: std.ArrayList(*Player) = .empty,
     /// PipeWire, on the same io_uring loop; created on first audio use.
-    audio_ctx: ?*audio.Context = null,
+    /// PipeWire on this loop and the session-daemon connection (first audio use).
+    pw: ?*audio.pipewire.Context = null,
+    pw_session: ?audio.pipewire.Core = null,
     /// SIGINT/SIGTERM arrive through a signalfd read on io_uring and set `quit`, so
     /// apps leave their loop and tear down normally. A second one exits immediately
     /// (a hung teardown stays killable).
@@ -146,9 +148,10 @@ pub const Runtime = struct {
         rt.seats.deinit(gpa);
         rt.players.deinit(gpa);
         rt.display.deinit(gpa);
-        if (rt.audio_ctx) |a| {
-            a.deinit();
-            gpa.destroy(a);
+        if (rt.pw_session) |core| core.disconnect();
+        if (rt.pw) |p| {
+            p.deinit();
+            gpa.destroy(p);
         }
         rt.loop.deinit();
         _ = std.os.linux.close(rt.signal_fd);
@@ -173,7 +176,7 @@ pub const Runtime = struct {
             w.root.resize(@floatFromInt(cfg.width), @floatFromInt(cfg.height));
             w.fullscreen = cfg.fullscreen;
         };
-        if (rt.audio_ctx) |a| a.dispatch();
+        if (rt.pw) |p| p.dispatch();
         for (rt.players.items) |p| try p.update();
         for (rt.streams.items) |s| try s.update();
         for (rt.windows.items) |w| try w.root.update();
@@ -186,14 +189,16 @@ pub const Runtime = struct {
         while (!cond(ctx)) try rt.tick();
     }
 
-    pub fn audioContext(rt: *Runtime) !*audio.Context {
-        if (rt.audio_ctx == null) {
-            const a = try rt.gpa.create(audio.Context);
-            errdefer rt.gpa.destroy(a);
-            try a.init(&rt.loop);
-            rt.audio_ctx = a;
+    /// The PipeWire session-daemon connection (created on first use).
+    pub fn pipewireSession(rt: *Runtime) !audio.pipewire.Core {
+        if (rt.pw == null) {
+            const p = try rt.gpa.create(audio.pipewire.Context);
+            errdefer rt.gpa.destroy(p);
+            try p.init(&rt.loop);
+            rt.pw = p;
         }
-        return rt.audio_ctx.?;
+        if (rt.pw_session == null) rt.pw_session = try rt.pw.?.connect();
+        return rt.pw_session.?;
     }
 
     fn blockSignals() !std.os.linux.fd_t {

@@ -204,6 +204,11 @@ pub const Reader = struct {
         _ = try check("read u", c.sd_bus_message_read_basic(self.m, 'u', &v));
         return v;
     }
+    pub fn i32_(self: Reader) !i32 {
+        var v: i32 = 0;
+        _ = try check("read i", c.sd_bus_message_read_basic(self.m, 'i', &v));
+        return v;
+    }
     /// A unix fd (owned by the message: dup it to keep it).
     pub fn fd(self: Reader) !c_int {
         var v: c_int = -1;

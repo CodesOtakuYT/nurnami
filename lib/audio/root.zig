@@ -1,7 +1,7 @@
-//! L1 — audio: PipeWire playback on the runtime's io_uring loop, with a stream clock
+//! L2 — audio: PipeWire playback on the runtime's io_uring loop, with a stream clock
 //! that is the master for A/V sync.
 pub const c = @import("c");
-pub const Context = @import("Context.zig");
+pub const pipewire = @import("pipewire");
 pub const Stream = @import("Stream.zig");
 
 const std = @import("std");
@@ -21,11 +21,13 @@ test "play a tone; the stream clock advances in real time" {
     const gpa = std.testing.allocator;
     var loop = sys.Loop.init(16);
     defer loop.deinit();
-    var ctx: Context = undefined;
+    var ctx: pipewire.Context = undefined;
     try ctx.init(&loop);
     defer ctx.deinit();
+    const core = try ctx.connect();
+    defer core.disconnect();
     var s: Stream = undefined;
-    try s.init(gpa, &ctx, "nurnami test tone", .{}, 48000, 512, null);
+    try s.init(gpa, core, "nurnami test tone", .{}, 48000, 512, null);
     defer s.deinit();
     s.start();
 

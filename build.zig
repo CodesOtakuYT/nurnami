@@ -35,6 +35,7 @@ const libs = [_]Lib{
     .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{"/usr/include/spa-0.2"} },
     .{ .name = "flex", .deps = &.{}, .vendored = &.{"yoga"} },
     .{ .name = "dbus", .deps = &.{"sys"}, .c_libs = &.{"libsystemd"} },
+    .{ .name = "portal", .deps = &.{ "sys", "dbus" } },
     .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample" } },
     // L1 — device/platform libraries, independent of each other
     .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{"test_gradient.comp"} },
@@ -61,7 +62,8 @@ const libs = [_]Lib{
             "unstable/text-input/text-input-unstable-v3.xml",
         },
     },
-    .{ .name = "audio", .deps = &.{ "sys", "formats" }, .c_libs = &.{"pipewire-0.3"} },
+    .{ .name = "pipewire", .deps = &.{"sys"}, .c_libs = &.{"libpipewire-0.3"} },
+    .{ .name = "audio", .deps = &.{ "sys", "formats", "pipewire" }, .c_from = "pipewire" },
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" }, .shaders = &.{ "glyph.vert", "glyph.frag" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "yuv_to_rgba.comp", "mix.comp" } },
