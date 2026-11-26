@@ -40,13 +40,8 @@ gpa: std.mem.Allocator,
 pending: std.ArrayList(Quad) = .empty,
 
 pub fn init(ctx: *const Context, heap: *Heap) !Quads {
-    return .{
-        .ctx = ctx,
-        .heap = heap,
-        .gpa = heap.gpa,
-        .vs = try Shader.create(ctx, .vertex, spirv.@"quad.vert"),
-        .fs = try Shader.create(ctx, .fragment, spirv.@"quad.frag"),
-    };
+    const g = try Shader.createGraphics(ctx, spirv.@"quad.vert", spirv.@"quad.frag");
+    return .{ .ctx = ctx, .heap = heap, .gpa = heap.gpa, .vs = g.vs, .fs = g.fs };
 }
 
 pub fn deinit(self: *Quads) void {

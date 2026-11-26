@@ -126,7 +126,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer converter.deinit();
     var h: H = .{ .gpa = gpa, .ctx = ctx, .rec = &rec, .heap = &heap, .converter = &converter };
 
-    const diff_shader = try gpu.Shader.create(ctx, .compute, spirv.@"diff.comp");
+    const diff_shader = try gpu.Shader.create(ctx, spirv.@"diff.comp");
     defer gpu.Shader.destroy(ctx, diff_shader);
     const result_id = try ctx.resources.createBuffer(ctx, "harness: result", @sizeOf(Diff));
     defer ctx.resources.destroyBuffer(ctx, result_id);

@@ -279,12 +279,22 @@ pub fn shaderModule(b: *std.Build, dir: []const u8, files: []const []const u8, o
         const out = cmd.addOutputFileArg(spv_name);
         cmd.addFileArg(b.path(b.fmt("{s}/{s}", .{ dir, f })));
         _ = wf.addCopyFile(out, spv_name);
+        const ext = std.fs.path.extension(f);
+        const stage = if (std.mem.eql(u8, ext, ".comp")) "compute" else if (std.mem.eql(u8, ext, ".vert")) "vertex" else if (std.mem.eql(u8, ext, ".frag")) "fragment" else @panic(f);
+        // One type per shader: its name, stage and code (gpu.Shader takes these).
         src.print(b.allocator,
             \\const @"{0s}_bytes" align(4) = @embedFile("{0s}.spv").*;
-            \\pub const @"{0s}": []align(4) const u8 = &@"{0s}_bytes";
+            \\pub const @"{0s}" = struct {{
+            \\    pub const name = "{0s}";
+            \\    pub const stage = .{1s};
+            \\    pub const code: []align(4) const u8 = &@"{0s}_bytes";
+            \\}};
             \\
-        , .{f}) catch @panic("oom");
+        , .{ f, stage }) catch @panic("oom");
     }
+    src.appendSlice(b.allocator, "pub const all = .{") catch @panic("oom");
+    for (files) |f| src.print(b.allocator, " @\"{s}\",", .{f}) catch @panic("oom");
+    src.appendSlice(b.allocator, " };\n") catch @panic("oom");
     const root = wf.add("spirv.zig", src.items);
     return b.createModule(.{ .root_source_file = root });
 }

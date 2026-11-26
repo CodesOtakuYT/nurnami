@@ -60,7 +60,7 @@ pub fn toRgbConfig(self: *ColorConvert, heap: *const Heap, desc: Ycbcr.Desc, usa
     errdefer self.gpa.destroy(cfg);
     try cfg.ycbcr.init(self.ctx, desc);
     cfg.slots = try Ycbcr.descriptorCount(self.ctx, desc.format, usage, flags);
-    cfg.shader = try Shader.createWith(self.ctx, .compute, spirv.@"yuv_to_rgba.comp", .{ .ycbcr = &cfg.ycbcr, .heap_stride = @intCast(heap.stride) });
+    cfg.shader = try Shader.createWith(self.ctx, spirv.@"yuv_to_rgba.comp", .{ .ycbcr = &cfg.ycbcr, .heap_stride = @intCast(heap.stride) });
     self.configs[self.count] = cfg;
     self.count += 1;
     return cfg;
@@ -99,7 +99,7 @@ pub fn recordFromRgb(self: *ColorConvert, cmd: vk.CommandBufferProxy, src: Heap.
     const sh = blk: {
         self.lock.lock();
         defer self.lock.unlock();
-        if (self.from_rgb == null) self.from_rgb = try Shader.create(self.ctx, .compute, spirv.@"rgb_to_yuv.comp");
+        if (self.from_rgb == null) self.from_rgb = try Shader.create(self.ctx, spirv.@"rgb_to_yuv.comp");
         break :blk self.from_rgb.?;
     };
     Shader.bindCompute(cmd, sh);

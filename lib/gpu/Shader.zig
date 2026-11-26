@@ -1,5 +1,6 @@
 //! Shader objects (VK_EXT_shader_object) over the descriptor heap: no pipelines,
-//! no pipeline layouts. Graphics state is fully dynamic; `defaultGraphicsState`
+//! no pipeline layouts. Every shader is created here and registered in
+//! `ctx.shaders` (name, stage, statistics). Graphics state is fully dynamic; `defaultGraphicsState`
 //! sets the baseline every draw starts from.
 const std = @import("std");
 const vk = @import("vulkan");
@@ -25,39 +26,64 @@ pub const Options = struct {
     heap_stride: u32 = 0,
 };
 
-pub fn create(ctx: *const Context, stage: Stage, spirv: []align(4) const u8) !vk.ShaderEXT {
-    return createWith(ctx, stage, spirv, .{});
+/// A compute shader. `Code`: a shader type from a generated `spirv` module (name,
+/// stage, code).
+pub fn create(ctx: *const Context, comptime Code: type) !vk.ShaderEXT {
+    return createWith(ctx, Code, .{});
 }
 
-pub fn createWith(ctx: *const Context, stage: Stage, spirv: []align(4) const u8, opts: Options) !vk.ShaderEXT {
-    var mapping: vk.DescriptorSetAndBindingMappingEXT = undefined;
-    var mapping_info: vk.ShaderDescriptorSetAndBindingMappingInfoEXT = .{};
-    if (opts.ycbcr) |y| {
-        std.debug.assert(opts.heap_stride != 0);
-        mapping = .{
-            .descriptor_set = 0,
-            .first_binding = 0,
-            .binding_count = 1,
-            .resource_mask = .{ .combined_sampled_image_ext = true },
-            .source = .heap_with_push_index_ext,
-            .source_data = .{ .push_index = .{
-                .heap_offset = 0,
-                .push_offset = 0,
-                .heap_index_stride = opts.heap_stride,
-                .heap_array_stride = 0,
-                .p_embedded_sampler = &y.sampler,
-                .use_combined_image_sampler_index = .false,
-                .sampler_heap_offset = 0,
-                .sampler_push_offset = 0,
-                .sampler_heap_index_stride = 0,
-                .sampler_heap_array_stride = 0,
-            } },
-        };
-        mapping_info = .{ .mapping_count = 1, .p_mappings = @ptrCast(&mapping) };
-    }
+pub fn createWith(ctx: *const Context, comptime Code: type, opts: Options) !vk.ShaderEXT {
+    comptime std.debug.assert(Code.stage == .compute);
+    const sh = try createOne(ctx, .compute, Code.code, opts);
+    ctx.shaders.register(ctx, sh, .{ .name = Code.name, .stage = .compute, .code = Code.code, .ycbcr = opts.ycbcr, .heap_stride = opts.heap_stride });
+    return sh;
+}
+
+pub const Graphics = struct { vs: vk.ShaderEXT, fs: vk.ShaderEXT };
+
+/// A vertex + fragment pair (linked through `next_stage`; registered together so
+/// their statistics come from one pipeline).
+pub fn createGraphics(ctx: *const Context, comptime V: type, comptime F: type) !Graphics {
+    comptime std.debug.assert(V.stage == .vertex and F.stage == .fragment);
+    const vs = try createOne(ctx, .vertex, V.code, .{});
+    errdefer ctx.device.destroyShaderEXT(vs, null);
+    const fs = try createOne(ctx, .fragment, F.code, .{});
+    ctx.shaders.register(ctx, vs, .{ .name = V.name, .stage = .vertex, .code = V.code, .partner = F.code });
+    ctx.shaders.register(ctx, fs, .{ .name = F.name, .stage = .fragment, .code = F.code, .partner = V.code });
+    return .{ .vs = vs, .fs = fs };
+}
+
+pub fn mapping(opts: Options, out: *vk.DescriptorSetAndBindingMappingEXT) ?vk.ShaderDescriptorSetAndBindingMappingInfoEXT {
+    const y = opts.ycbcr orelse return null;
+    std.debug.assert(opts.heap_stride != 0);
+    out.* = .{
+        .descriptor_set = 0,
+        .first_binding = 0,
+        .binding_count = 1,
+        .resource_mask = .{ .combined_sampled_image_ext = true },
+        .source = .heap_with_push_index_ext,
+        .source_data = .{ .push_index = .{
+            .heap_offset = 0,
+            .push_offset = 0,
+            .heap_index_stride = opts.heap_stride,
+            .heap_array_stride = 0,
+            .p_embedded_sampler = &y.sampler,
+            .use_combined_image_sampler_index = .false,
+            .sampler_heap_offset = 0,
+            .sampler_push_offset = 0,
+            .sampler_heap_index_stride = 0,
+            .sampler_heap_array_stride = 0,
+        } },
+    };
+    return .{ .mapping_count = 1, .p_mappings = @ptrCast(out) };
+}
+
+fn createOne(ctx: *const Context, stage: Stage, spirv: []align(4) const u8, opts: Options) !vk.ShaderEXT {
+    var m: vk.DescriptorSetAndBindingMappingEXT = undefined;
+    const info = mapping(opts, &m);
     var out: [1]vk.ShaderEXT = undefined;
     _ = try ctx.device.createShadersEXT(&.{.{
-        .p_next = if (opts.ycbcr != null) &mapping_info else null,
+        .p_next = if (info) |*i| i else null,
         .flags = .{ .descriptor_heap_ext = true },
         .stage = flags(stage),
         .next_stage = if (stage == .vertex) .{ .fragment = true } else .{},
@@ -69,7 +95,12 @@ pub fn createWith(ctx: *const Context, stage: Stage, spirv: []align(4) const u8,
     return out[0];
 }
 
+pub fn flagsOf(stage: Stage) vk.ShaderStageFlags {
+    return flags(stage);
+}
+
 pub fn destroy(ctx: *const Context, s: vk.ShaderEXT) void {
+    ctx.shaders.unregister(s);
     ctx.device.destroyShaderEXT(s, null);
 }
 

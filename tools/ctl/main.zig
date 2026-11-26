@@ -13,6 +13,7 @@ const std = @import("std");
 const pix = @import("pix");
 const gpu = @import("gpu");
 const media = @import("media");
+const vk = gpu.vk;
 const wl = @import("wl");
 const sys = @import("sys");
 
@@ -38,6 +39,9 @@ const Command = union(enum) {
     },
     colors: struct {
         pub const about = "compositor color management + dmabuf formats it accepts";
+    },
+    shaders: struct {
+        pub const about = "driver statistics (registers, memory, occupancy) of every runtime shader";
     },
     decode: struct {
         pub const about = "hardware-decode one frame and convert it with the YCbCr sampler";
@@ -108,8 +112,53 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .colors => return colors(gpa),
         .decode => |a| try decode(gpa, io, a.file, a.frame, a.out),
+        .shaders => try shaders(gpa),
     }
     return 0;
+}
+
+/// Create every embedded shader of `M` (pairs .vert with its .frag) on `ctx`; the
+/// registry captures their statistics. Returns the handles to destroy.
+fn createAll(comptime M: type, ctx: *const gpu.Context, heap: *const gpu.Heap, ycbcr: *const gpu.Ycbcr, out: *std.ArrayList(vk.ShaderEXT), gpa: std.mem.Allocator) !void {
+    inline for (M.all) |S| switch (@as(gpu.Shader.Stage, S.stage)) {
+        .compute => try out.append(gpa, if (comptime std.mem.eql(u8, S.name, "yuv_to_rgba.comp"))
+            try gpu.Shader.createWith(ctx, S, .{ .ycbcr = ycbcr, .heap_stride = @intCast(heap.stride) })
+        else
+            try gpu.Shader.create(ctx, S)),
+        .vertex => {
+            const stem = S.name[0 .. S.name.len - ".vert".len];
+            const g = try gpu.Shader.createGraphics(ctx, S, @field(M, stem ++ ".frag"));
+            try out.appendSlice(gpa, &.{ g.vs, g.fs });
+        },
+        .fragment => {},
+    };
+}
+
+fn shaders(gpa: std.mem.Allocator) !void {
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var ycbcr: gpu.Ycbcr = undefined;
+    try ycbcr.init(ctx, .{ .format = .g8_b8r8_2plane_420_unorm, .model = .bt709, .full_range = false, .x_chroma = .midpoint, .y_chroma = .midpoint });
+    defer ycbcr.deinit(ctx);
+    var handles: std.ArrayList(vk.ShaderEXT) = .empty;
+    defer handles.deinit(gpa);
+    defer for (handles.items) |h| gpu.Shader.destroy(ctx, h);
+    try createAll(gpu.spirv, ctx, &heap, &ycbcr, &handles, gpa);
+    try createAll(media.spirv, ctx, &heap, &ycbcr, &handles, gpa);
+
+    const all = try ctx.shaders.snapshot(gpa);
+    defer gpa.free(all);
+    std.debug.print("{s}\n", .{ctx.name()});
+    for (all) |e| {
+        std.debug.print("\n{s}  ({t}, subgroup {d}", .{ e.info.name, e.info.stage, e.subgroup_size });
+        if (e.warpsByRegisters()) |w| std.debug.print(", {d}/48 warps by registers = {d:.0}% occupancy", .{ w, @as(f32, @floatFromInt(w)) * 100 / 48 });
+        std.debug.print(")\n", .{});
+        for (e.stats[0..e.n_stats]) |*s| std.debug.print("  {s:<32} {d}\n", .{ s.label(), s.value });
+    }
 }
 
 fn report(ctx: *const gpu.Context) void {

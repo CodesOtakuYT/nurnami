@@ -6,6 +6,7 @@ const vk = @import("vulkan");
 pub const extensions = [_][*:0]const u8{
     vk.device_extensions.khr_unified_image_layouts.name,
     vk.device_extensions.ext_memory_budget.name,
+    vk.device_extensions.khr_pipeline_executable_properties.name,
     vk.device_extensions.khr_internally_synchronized_queues.name,
     vk.device_extensions.ext_descriptor_heap.name,
     vk.device_extensions.khr_shader_untyped_pointers.name,
@@ -84,6 +85,7 @@ pub const Features = struct {
     descriptor_heap: vk.PhysicalDeviceDescriptorHeapFeaturesEXT = .{ .descriptor_heap = .true },
     untyped_pointers: vk.PhysicalDeviceShaderUntypedPointersFeaturesKHR = .{ .shader_untyped_pointers = .true },
     shader_object: vk.PhysicalDeviceShaderObjectFeaturesEXT = .{ .shader_object = .true },
+    executable_properties: vk.PhysicalDevicePipelineExecutablePropertiesFeaturesKHR = .{ .pipeline_executable_info = .true },
     coopmat: vk.PhysicalDeviceCooperativeMatrixFeaturesKHR = .{ .cooperative_matrix = .true },
     coopmat2: vk.PhysicalDeviceCooperativeMatrix2FeaturesNV = .{
         .cooperative_matrix_workgroup_scope = .true,

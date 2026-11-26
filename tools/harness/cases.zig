@@ -64,10 +64,11 @@ fn texturedTriangle(h: *H) !gpu.ImageId {
         .{ .pos = .{ -0.8, 0.8 }, .uv = .{ 0, 1 }, .color = gpu.color.srgbToLinear(.{ 0.2, 0.2, 1, 1 }) },
     });
 
-    const vs = try gpu.Shader.create(h.ctx, .vertex, spirv.@"textured.vert");
-    defer gpu.Shader.destroy(h.ctx, vs);
-    const fs = try gpu.Shader.create(h.ctx, .fragment, spirv.@"textured.frag");
-    defer gpu.Shader.destroy(h.ctx, fs);
+    const sh = try gpu.Shader.createGraphics(h.ctx, spirv.@"textured.vert", spirv.@"textured.frag");
+    defer gpu.Shader.destroy(h.ctx, sh.vs);
+    defer gpu.Shader.destroy(h.ctx, sh.fs);
+    const vs = sh.vs;
+    const fs = sh.fs;
 
     const cmd = try h.rec.begin(h.ctx);
     heap.bind(cmd);

@@ -15,6 +15,8 @@ pub const transcode = @import("transcode.zig").transcode;
 pub const TranscodeOptions = @import("transcode.zig").Options;
 
 const std = @import("std");
+/// This library's embedded shaders (tools enumerate them).
+pub const spirv = @import("spirv");
 const gpu = @import("gpu");
 
 test {

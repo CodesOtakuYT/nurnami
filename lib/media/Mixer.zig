@@ -9,7 +9,7 @@ const vk = gpu.vk;
 shader: vk.ShaderEXT,
 
 pub fn init(ctx: *const gpu.Context) !Mixer {
-    return .{ .shader = try gpu.Shader.create(ctx, .compute, spirv.@"mix.comp") };
+    return .{ .shader = try gpu.Shader.create(ctx, spirv.@"mix.comp") };
 }
 
 pub fn deinit(self: *Mixer, ctx: *const gpu.Context) void {

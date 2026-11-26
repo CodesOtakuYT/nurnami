@@ -57,6 +57,9 @@ const Dbg = struct {
         heap: gpu.Heap.Stats,
         ring: gpu.Recorder.RingStats,
         decode_ring: gpu.Recorder.RingStats,
+        /// Live shaders with driver statistics (copied: the registry may change).
+        shaders: [16]gpu.Shaders.Entry = undefined,
+        n_shaders: usize = 0,
     };
     const Bucket = struct { stats: [4]Stat = @splat(.{}), plans: [n_plans]u16 = @splat(0), clock_down: bool = false };
 
@@ -160,6 +163,12 @@ const Dbg = struct {
             d.rate_at = now;
             const dev = vs.device;
             d.gpu = .{ .ctx = dev.ctx.stats(), .heap = dev.heap.stats(), .ring = dev.rec.ringStats(), .decode_ring = vs.source.rec.ringStats() };
+            if (dev.ctx.shaders.snapshot(p.rt.gpa)) |all| {
+                defer p.rt.gpa.free(all);
+                const n = @min(all.len, d.gpu.?.shaders.len);
+                @memcpy(d.gpu.?.shaders[0..n], all[0..n]);
+                d.gpu.?.n_shaders = n;
+            } else |_| {}
         }
 
         // health
@@ -247,7 +256,7 @@ const App = struct {
     const v_text = 4;
     const v_debug = 5;
     const dbg_w: f32 = 560;
-    const dbg_h: f32 = 790;
+    const dbg_h: f32 = 920;
     const media_slots = 8;
 
     fn handler(a: *App, render: *const fn (*anyopaque, vk.CommandBufferProxy, scene.ViewTarget) void, input: ?*const fn (*anyopaque, scene.Event) void) scene.Handler {
@@ -648,6 +657,28 @@ const App = struct {
             d.label(8, y, white, "resources", .{});
             d.label(bar_x, y, white, "{d} images {d:.0}M   {d} buffers {d:.1}M   {d} retiring", .{ c.resources.images, MiB(c.resources.image_bytes), c.resources.buffers, MiB(c.resources.buffer_bytes), c.retire_pending });
             y += 26;
+            // shaders: driver statistics (registers → occupancy on this GPU class)
+            d.label(8, y, dim, "shaders", .{});
+            d.label(150, y, dim, "regs", .{});
+            d.label(200, y, dim, "occupancy", .{});
+            d.label(350, y, dim, "shared", .{});
+            d.label(420, y, dim, "stack", .{});
+            d.label(480, y, dim, "code", .{});
+            y += 18;
+            for (gs.shaders[0..gs.n_shaders]) |*e| {
+                d.label(8, y, white, "{s}", .{e.info.name});
+                if (e.get("Register Count")) |r| d.label(150, y, white, "{d:.0}", .{r});
+                if (e.warpsByRegisters()) |w| {
+                    const f = @as(f32, @floatFromInt(w)) / 48;
+                    Bar.draw(g, 200, y + 2, 80, f, if (f >= 0.5) green else if (f >= 0.25) amber else red, off);
+                    d.label(286, y, white, "{d}/48", .{w});
+                }
+                if (e.get("Shared Memory Size")) |sm| d.label(350, y, if (sm > 0) white else dim, "{d:.0}", .{sm});
+                if (e.get("Stack Size")) |st| d.label(420, y, if (st > 0) amber else dim, "{d:.0}", .{st});
+                if (e.get("Binary Size")) |bs| d.label(480, y, dim, "{d:.1}K", .{bs / 1024});
+                y += 18;
+            }
+            y += 8;
         }
 
         // ── events ───────────────────────────────────────────────

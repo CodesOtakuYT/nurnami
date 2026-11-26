@@ -83,6 +83,6 @@ fn free(ctx: *const Context, gpa: std.mem.Allocator, item: *Item) void {
         .heap_slot => |h| h.heap.releaseRun(gpa, h.index, h.run),
         .image => |id| ctx.resources.destroyImage(ctx, id),
         .buffer => |id| ctx.resources.destroyBuffer(ctx, id),
-        .shader => |sh| ctx.device.destroyShaderEXT(sh, null),
+        .shader => |sh| @import("Shader.zig").destroy(ctx, sh),
     }
 }

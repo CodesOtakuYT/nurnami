@@ -13,6 +13,9 @@ pub const Memory = @import("Memory.zig");
 pub const SyncFileSemaphore = @import("SyncFileSemaphore.zig");
 pub const Buffer = @import("Buffer.zig");
 pub const Resources = @import("Resources.zig");
+pub const Shaders = @import("Shaders.zig");
+/// This library's embedded shaders (tools enumerate them).
+pub const spirv = @import("spirv");
 pub const ImageId = Resources.ImageId;
 pub const BufferId = Resources.BufferId;
 pub const Heap = @import("Heap.zig");
@@ -129,7 +132,6 @@ test "export a dmabuf image and a sync_file" {
 
 test "compute shader writes a heap-indexed storage image" {
     const gpa = std.testing.allocator;
-    const spirv = @import("spirv");
     var single: Single = undefined;
     try single.init(gpa, .{});
     defer single.deinit(gpa);
@@ -142,7 +144,7 @@ test "compute shader writes a heap-indexed storage image" {
     defer ctx.resources.destroyImage(ctx, img_id);
     const img = ctx.resources.image(img_id);
     const idx = try heap.image(ctx, .storage, img.handle, img.format);
-    const sh = try Shader.create(ctx, .compute, spirv.@"test_gradient.comp");
+    const sh = try Shader.create(ctx, spirv.@"test_gradient.comp");
     defer Shader.destroy(ctx, sh);
 
     const cmd = try rec.begin(ctx);
@@ -228,4 +230,26 @@ test "resources: ids go stale on destroy; live counts" {
     ctx.resources.destroyBuffer(ctx, b);
     ctx.resources.destroyImage(ctx, img);
     try std.testing.expectEqual(before.images, ctx.resources.counts().images);
+}
+
+test "shader statistics: every registered shader has driver numbers" {
+    const gpa = std.testing.allocator;
+    var single: Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var q = try Quads.init(ctx, &heap); // a graphics pair
+    defer q.deinit();
+    const cs = try Shader.create(ctx, spirv.@"rgb_to_yuv.comp");
+    defer Shader.destroy(ctx, cs);
+    const all = try ctx.shaders.snapshot(gpa);
+    defer gpa.free(all);
+    try std.testing.expectEqual(@as(usize, 3), all.len);
+    for (all) |e| {
+        try std.testing.expect(e.n_stats > 0);
+        std.log.info("{s}: subgroup {d}", .{ e.info.name, e.subgroup_size });
+        for (e.stats[0..e.n_stats]) |*s| std.log.info("  {s} = {d}", .{ s.label(), s.value });
+    }
 }
