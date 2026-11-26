@@ -61,9 +61,4 @@ pub fn raw(comptime T: type, h: anytype) T {
 
 fn noLock(_: [*c]c.AVHWDeviceContext, _: u32, _: u32) callconv(.c) void {}
 
-pub fn averr(what: []const u8, code: c_int) error{FFmpeg} {
-    var buf: [128]u8 = undefined;
-    _ = c.av_strerror(code, &buf, buf.len);
-    log.err("{s}: {s}", .{ what, std.mem.sliceTo(&buf, 0) });
-    return error.FFmpeg;
-}
+pub const averr = @import("container").averr;

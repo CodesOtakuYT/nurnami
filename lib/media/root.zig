@@ -1,7 +1,6 @@
 //! L2 — media: hardware video decode on our Vulkan device (FFmpeg Vulkan Video),
 //! io_uring file input, frames allocated through gpu.Memory, GPU YUV→RGBA.
 pub const c = @import("c");
-pub const File = @import("File.zig");
 pub const Device = @import("Device.zig");
 pub const Decoder = @import("Decoder.zig");
 pub const Converter = @import("Converter.zig");

@@ -1,10 +1,10 @@
 //! Audio decode (FFmpeg, CPU — audio decode is cheap and has no GPU path) +
-//! libswresample to interleaved f32 at the output's rate/channels. Input is read
-//! through io_uring like video (`File`).
+//! libswresample to interleaved f32 at the output's rate/channels. Input is
+//! packets from `container.Demux` like video.
 const AudioDecoder = @This();
 const std = @import("std");
 const c = @import("c");
-const File = @import("File.zig");
+const Demux = @import("container").Demux;
 const averr = @import("Device.zig").averr;
 
 pub const Output = struct { rate: u32 = 48000, channels: u32 = 2 };
@@ -18,8 +18,8 @@ pub const Chunk = struct {
 };
 
 gpa: std.mem.Allocator,
-file: *File,
-fmt: *c.AVFormatContext,
+/// Packets come from here (CPU, container lib); we decode one stream of them.
+demux: *Demux,
 stream: c_int,
 codec: *c.AVCodecContext,
 swr: *c.SwrContext,
@@ -33,17 +33,10 @@ eof_sent: bool = false,
 pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output) !*AudioDecoder {
     const self = try gpa.create(AudioDecoder);
     errdefer gpa.destroy(self);
-    const file = try gpa.create(File);
-    errdefer gpa.destroy(file);
-    try file.open(path);
-    errdefer file.close();
-
-    var fmt: [*c]c.AVFormatContext = c.avformat_alloc_context();
-    fmt.*.pb = file.avio;
-    var r = c.avformat_open_input(&fmt, null, null, null);
-    if (r < 0) return averr("avformat_open_input", r);
-    r = c.avformat_find_stream_info(fmt, null);
-    if (r < 0) return averr("avformat_find_stream_info", r);
+    const demux = try Demux.open(gpa, path);
+    errdefer demux.close();
+    const fmt = demux.fmt;
+    var r: c_int = 0;
     var dec: [*c]const c.AVCodec = null;
     const stream = c.av_find_best_stream(fmt, c.AVMEDIA_TYPE_AUDIO, -1, -1, &dec, 0);
     if (stream < 0) return averr("av_find_best_stream(audio)", stream);
@@ -65,8 +58,7 @@ pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output) !*AudioDecode
 
     self.* = .{
         .gpa = gpa,
-        .file = file,
-        .fmt = fmt,
+        .demux = demux,
         .stream = stream,
         .codec = codec,
         .swr = swr.?,
@@ -88,25 +80,19 @@ pub fn close(self: *AudioDecoder) void {
     c.av_packet_free(&p);
     var codec: [*c]c.AVCodecContext = self.codec;
     c.avcodec_free_context(&codec);
-    var fmt: [*c]c.AVFormatContext = self.fmt;
-    c.avformat_close_input(&fmt);
-    self.file.close();
-    self.gpa.destroy(self.file);
+    self.demux.close();
     self.gpa.destroy(self);
 }
 
 /// Container duration in ns (0 if unknown).
 pub fn durationNs(self: *const AudioDecoder) i64 {
-    return if (self.fmt.duration > 0) self.fmt.duration * 1000 else 0;
+    return self.demux.durationNs();
 }
 
 /// Seek so the next frames start at the keyframe at or before `ns` (stream time,
 /// ns from stream start); callers drop frames before `ns` for an exact position.
 pub fn seek(self: *AudioDecoder, ns: i64) !void {
-    const st = self.fmt.*.streams[@intCast(self.stream)];
-    const ts = c.av_rescale_q(ns, .{ .num = 1, .den = 1_000_000_000 }, st.*.time_base);
-    const r = c.av_seek_frame(self.fmt, self.stream, ts, c.AVSEEK_FLAG_BACKWARD);
-    if (r < 0) return averr("av_seek_frame", r);
+    try self.demux.seek(@intCast(self.stream), ns);
     c.avcodec_flush_buffers(self.codec);
     self.eof_sent = false;
     self.resetResampler();
@@ -119,8 +105,7 @@ fn resetResampler(self: *AudioDecoder) void {
 }
 
 pub fn rewind(self: *AudioDecoder) !void {
-    const r = c.av_seek_frame(self.fmt, self.stream, 0, c.AVSEEK_FLAG_BACKWARD);
-    if (r < 0) return averr("av_seek_frame", r);
+    try self.demux.seek(@intCast(self.stream), 0);
     c.avcodec_flush_buffers(self.codec);
     self.eof_sent = false;
     self.resetResampler();
@@ -152,15 +137,13 @@ pub fn next(self: *AudioDecoder) !?Chunk {
 
 fn feed(self: *AudioDecoder) !void {
     while (true) {
-        const r = c.av_read_frame(self.fmt, self.packet);
-        if (r == c.AVERROR_EOF) {
+        if (!try self.demux.read(self.packet)) {
             if (!self.eof_sent) {
                 _ = c.avcodec_send_packet(self.codec, null);
                 self.eof_sent = true;
             }
             return;
         }
-        if (r < 0) return averr("av_read_frame", r);
         defer c.av_packet_unref(self.packet);
         if (self.packet.*.stream_index != self.stream) continue;
         const s = c.avcodec_send_packet(self.codec, self.packet);

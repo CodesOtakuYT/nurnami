@@ -11,6 +11,9 @@ const Lib = struct {
     /// Header-only C dependencies: pkg-config names whose include paths the c.h
     /// translation needs (nothing is linked).
     c_headers: []const []const u8 = &.{},
+    /// Use this lib's translated C binding as "c" (shared C types across libraries:
+    /// one FFmpeg AVPacket type, not one per library).
+    c_from: ?[]const u8 = null,
     /// Libraries built here from pinned sources (see `vendoredLib`); their headers
     /// join the c.h translation and the static library is linked.
     vendored: []const []const u8 = &.{},
@@ -30,6 +33,7 @@ const libs = [_]Lib{
     .{ .name = "sys", .deps = &.{} },
     .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{ "libpipewire-0.3", "libavutil" } },
     .{ .name = "flex", .deps = &.{}, .vendored = &.{"yoga"} },
+    .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample" } },
     // L1 — device/platform libraries, independent of each other
     .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{"test_gradient.comp"} },
     .{
@@ -58,7 +62,7 @@ const libs = [_]Lib{
     .{ .name = "audio", .deps = &.{ "sys", "formats" }, .c_libs = &.{"pipewire-0.3"} },
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" }, .shaders = &.{ "glyph.vert", "glyph.frag" } },
-    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats" }, .c_libs = &.{ "libavcodec", "libavformat", "libavutil", "libswresample" }, .shaders = &.{ "yuv_to_rgba.comp", "mix.comp" } },
+    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "yuv_to_rgba.comp", "mix.comp" } },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
@@ -133,6 +137,7 @@ pub fn build(b: *std.Build) void {
     // suites that only run on request.
     const check_step = b.step("check", "Compile all tests and executables, run nothing");
 
+    var c_mods = std.StringHashMap(*std.Build.Module).init(b.allocator);
     inline for (libs) |l| {
         const m = b.addModule(l.name, .{
             .root_source_file = b.path("lib/" ++ l.name ++ "/root.zig"),
@@ -168,8 +173,11 @@ pub fn build(b: *std.Build) void {
                 const gen = waylandProtocols(b, m, l.wayland_protocols);
                 tc.addIncludePath(gen);
             }
-            m.addImport("c", tc.createModule());
+            const cm = tc.createModule();
+            c_mods.put(l.name, cm) catch @panic("oom");
+            m.addImport("c", cm);
         }
+        if (l.c_from) |from| m.addImport("c", c_mods.get(from) orelse @panic("c_from: lib must come earlier"));
         mods.put(l.name, m) catch @panic("oom");
 
         m.addImport("test_fonts", test_fonts);
@@ -183,13 +191,18 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(&t.step);
     }
 
-    const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8 };
+    // Every executable lists the libraries it may use and gets nothing else: a
+    // tool that only declares `container` can't reach the GPU or Wayland — the
+    // build proves the libraries are decoupled.
+    const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8 };
     const exes = [_]Exe{
-        .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime" },
-        .{ .name = "nurplay", .path = "app/player.zig", .step = "play", .desc = "Video player: zig build play -- <file>" },
-        .{ .name = "nurwall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>" },
-        .{ .name = "nur-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)" },
-        .{ .name = "nurctl", .path = "tools/nurctl/main.zig", .step = "nurctl", .desc = "Dev tooling built on the runtime libs" },
+        .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"} },
+        .{ .name = "nurplay", .path = "app/player.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{"runtime"} },
+        .{ .name = "nurwall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"} },
+        .{ .name = "nur-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text" } },
+        .{ .name = "nurctl", .path = "tools/nurctl/main.zig", .step = "nurctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats" } },
+        .{ .name = "nurprobe", .path = "tools/probe/main.zig", .step = "probe", .desc = "What's in a media file (container only): zig build probe -- <file>", .deps = &.{ "container", "sys" } },
+        .{ .name = "nurremux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
     };
     const pix = b.createModule(.{ .root_source_file = b.path("tools/common/pix.zig"), .target = target, .optimize = optimize });
     for (exes) |e| {
@@ -202,8 +215,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
             }),
         });
-        var it = mods.iterator();
-        while (it.next()) |kv| exe.root_module.addImport(kv.key_ptr.*, kv.value_ptr.*);
+        for (e.deps) |d| exe.root_module.addImport(d, mods.get(d) orelse @panic("unknown lib"));
         exe.root_module.addImport("pix", pix);
         exe.root_module.addImport("test_fonts", test_fonts);
         exe.root_module.addImport("test_media", test_media);

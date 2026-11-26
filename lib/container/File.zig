@@ -1,5 +1,5 @@
-//! A file read through io_uring, exposed to libavformat as an AVIOContext.
-//! FFmpeg's I/O callbacks are synchronous: each read goes through the calling
+//! A file read or written through io_uring, exposed to libavformat as an
+//! AVIOContext. FFmpeg's I/O callbacks are synchronous: each read/write goes through the calling
 //! thread's shared blocking ring (sys.BlockingIo), so the thread blocks in
 //! io_uring_enter, never in read(2), and opening the file on one thread and decoding
 //! on another needs nothing special.
@@ -12,16 +12,23 @@ const linux = std.os.linux;
 pub const buffer_size = 1 << 18;
 
 fd: linux.fd_t,
+/// Readers: the file size. Writers: the highest offset written.
 size: u64,
 offset: u64 = 0,
 avio: *c.AVIOContext,
 
-/// In place: the AVIOContext opaque points to `self`.
-pub fn open(self: *File, path: []const u8) !void {
+pub const Mode = enum { read, write };
+
+/// In place: the AVIOContext opaque points to `self`. `write` creates/truncates.
+pub fn open(self: *File, path: []const u8, mode: Mode) !void {
     var zbuf: [std.fs.max_path_bytes]u8 = undefined;
     const z = try std.fmt.bufPrintSentinel(&zbuf, "{s}", .{path}, 0);
-    const r = linux.openat(linux.AT.FDCWD, z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(r) != .SUCCESS) return error.FileNotFound;
+    const flags: linux.O = switch (mode) {
+        .read => .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        .write => .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+    };
+    const r = linux.openat(linux.AT.FDCWD, z, flags, 0o644);
+    if (linux.errno(r) != .SUCCESS) return if (mode == .read) error.FileNotFound else error.CannotCreate;
     const fd: linux.fd_t = @intCast(r);
     var st: linux.Statx = undefined;
     if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS) return error.Stat;
@@ -31,7 +38,10 @@ pub fn open(self: *File, path: []const u8) !void {
         .size = st.size,
         .avio = undefined,
     };
-    self.avio = c.avio_alloc_context(buf, buffer_size, 0, self, readPacket, null, seek) orelse return error.OutOfMemory;
+    self.avio = switch (mode) {
+        .read => c.avio_alloc_context(buf, buffer_size, 0, self, readPacket, null, seek),
+        .write => c.avio_alloc_context(buf, buffer_size, 1, self, null, writePacket, seek),
+    } orelse return error.OutOfMemory;
 }
 
 pub fn close(self: *File) void {
@@ -39,6 +49,15 @@ pub fn close(self: *File) void {
     var ctx: [*c]c.AVIOContext = self.avio;
     c.avio_context_free(&ctx);
     _ = linux.close(self.fd);
+}
+
+fn writePacket(opaque_: ?*anyopaque, buf: [*c]const u8, len: c_int) callconv(.c) c_int {
+    const self: *File = @ptrCast(@alignCast(opaque_));
+    const res = sys.BlockingIo.pwrite(self.fd, buf[0..@intCast(len)], self.offset);
+    if (res < 0) return c.AVERROR(-res);
+    self.offset += @intCast(res);
+    self.size = @max(self.size, self.offset);
+    return res;
 }
 
 fn readPacket(opaque_: ?*anyopaque, buf: [*c]u8, len: c_int) callconv(.c) c_int {

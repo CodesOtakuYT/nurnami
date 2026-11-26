@@ -1,6 +1,6 @@
 //! Hardware video decode (Vulkan Video via FFmpeg) on our device.
 //!
-//! * Input: a file read through io_uring (`File`).
+//! * Input: packets from `container.Demux` (io_uring file I/O, CPU).
 //! * Output frames: we supply the hwframes pool, so every output image is a
 //!   `gpu.Image` whose memory comes from `ctx.memory` (FFmpeg's DPB stays internal).
 //!   Images are concurrent across the decode/main/compute families (no ownership
@@ -13,7 +13,7 @@ const std = @import("std");
 const log = std.log.scoped(.media);
 const gpu = @import("gpu");
 const c = @import("c");
-const File = @import("File.zig");
+const Demux = @import("container").Demux;
 const Device = @import("Device.zig");
 const averr = Device.averr;
 const vk = gpu.vk;
@@ -68,8 +68,8 @@ pub const Frame = struct {
 gpa: std.mem.Allocator,
 ctx: *const gpu.Context,
 device: *Device,
-file: *File,
-fmt: *c.AVFormatContext,
+/// Packets come from here (CPU, container lib); we decode one stream of them.
+demux: *Demux,
 stream: c_int,
 codec: *c.AVCodecContext,
 packet: *c.AVPacket,
@@ -83,18 +83,10 @@ pools: std.ArrayList(*c.AVBufferPool) = .empty,
 pub fn open(gpa: std.mem.Allocator, device: *Device, path: []const u8) !*Decoder {
     const self = try gpa.create(Decoder);
     errdefer gpa.destroy(self);
-    const file = try gpa.create(File);
-    errdefer gpa.destroy(file);
-    try file.open(path);
-    errdefer file.close();
-
-    var fmt: [*c]c.AVFormatContext = c.avformat_alloc_context();
-    fmt.*.pb = file.avio;
-    var r = c.avformat_open_input(&fmt, null, null, null);
-    if (r < 0) return averr("avformat_open_input", r);
-    errdefer c.avformat_close_input(&fmt);
-    r = c.avformat_find_stream_info(fmt, null);
-    if (r < 0) return averr("avformat_find_stream_info", r);
+    const demux = try Demux.open(gpa, path);
+    errdefer demux.close();
+    const fmt = demux.fmt;
+    var r: c_int = 0;
 
     const stream = c.av_find_best_stream(fmt, c.AVMEDIA_TYPE_VIDEO, -1, -1, null, 0);
     if (stream < 0) return averr("av_find_best_stream", stream);
@@ -116,8 +108,7 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, path: []const u8) !*Decoder
         .gpa = gpa,
         .ctx = device.ctx,
         .device = device,
-        .file = file,
-        .fmt = fmt,
+        .demux = demux,
         .stream = stream,
         .codec = codec,
         .packet = c.av_packet_alloc(),
@@ -152,25 +143,19 @@ pub fn close(self: *Decoder) void {
     self.pools.deinit(self.gpa);
     var pkt: [*c]c.AVPacket = self.packet;
     c.av_packet_free(&pkt);
-    var fmt: [*c]c.AVFormatContext = self.fmt;
-    c.avformat_close_input(&fmt);
-    self.file.close();
-    self.gpa.destroy(self.file);
+    self.demux.close();
     self.gpa.destroy(self);
 }
 
 /// Container duration in ns (0 if unknown).
 pub fn durationNs(self: *const Decoder) i64 {
-    return if (self.fmt.duration > 0) self.fmt.duration * 1000 else 0;
+    return self.demux.durationNs();
 }
 
 /// Seek so the next frames start at the keyframe at or before `ns` (stream time,
 /// ns from stream start); callers drop frames before `ns` for an exact position.
 pub fn seek(self: *Decoder, ns: i64) !void {
-    const st = self.fmt.*.streams[@intCast(self.stream)];
-    const ts = c.av_rescale_q(ns, .{ .num = 1, .den = 1_000_000_000 }, st.*.time_base);
-    const r = c.av_seek_frame(self.fmt, self.stream, ts, c.AVSEEK_FLAG_BACKWARD);
-    if (r < 0) return averr("av_seek_frame", r);
+    try self.demux.seek(@intCast(self.stream), ns);
     c.avcodec_flush_buffers(self.codec);
     self.eof_sent = false;
 }
@@ -183,8 +168,7 @@ pub fn skipNonRef(self: *Decoder, on: bool) void {
 
 /// Back to the start of the stream (for looping).
 pub fn rewind(self: *Decoder) !void {
-    const r = c.av_seek_frame(self.fmt, self.stream, 0, c.AVSEEK_FLAG_BACKWARD);
-    if (r < 0) return averr("av_seek_frame", r);
+    try self.demux.seek(@intCast(self.stream), 0);
     c.avcodec_flush_buffers(self.codec);
     self.eof_sent = false;
 }
@@ -212,15 +196,13 @@ pub fn next(self: *Decoder) !?Frame {
 
 fn feed(self: *Decoder) !void {
     while (true) {
-        const r = c.av_read_frame(self.fmt, self.packet);
-        if (r == c.AVERROR_EOF) {
+        if (!try self.demux.read(self.packet)) {
             if (!self.eof_sent) {
                 _ = c.avcodec_send_packet(self.codec, null);
                 self.eof_sent = true;
             }
             return;
         }
-        if (r < 0) return averr("av_read_frame", r);
         defer c.av_packet_unref(self.packet);
         if (self.packet.*.stream_index != self.stream) continue;
         const s = c.avcodec_send_packet(self.codec, self.packet);

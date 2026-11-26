@@ -27,6 +27,15 @@ pub fn pread(fd: linux.fd_t, buf: []u8, offset: u64) i32 {
     return cqe.res;
 }
 
+/// pwrite through this thread's ring: bytes written, or -errno.
+pub fn pwrite(fd: linux.fd_t, buf: []const u8, offset: u64) i32 {
+    const r = get();
+    _ = r.write(0, fd, buf, offset) catch |e| std.debug.panic("io_uring sq: {t}", .{e});
+    _ = r.submit_and_wait(1) catch |e| std.debug.panic("io_uring submit: {t}", .{e});
+    const cqe = r.copy_cqe() catch |e| std.debug.panic("io_uring cq: {t}", .{e});
+    return cqe.res;
+}
+
 /// Free this thread's ring (threads that used it call this before exiting).
 pub fn deinitThread() void {
     if (ring) |*r| r.deinit();
