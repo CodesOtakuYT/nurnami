@@ -25,7 +25,7 @@ test "play a tone; the stream clock advances in real time" {
     try ctx.init(&loop);
     defer ctx.deinit();
     var s: Stream = undefined;
-    try s.init(gpa, &ctx, "nurnami test tone", .{}, 48000, 512);
+    try s.init(gpa, &ctx, "nurnami test tone", .{}, 48000, 512, null);
     defer s.deinit();
     s.start();
 

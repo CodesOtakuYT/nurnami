@@ -53,7 +53,9 @@ const events: c.struct_pw_stream_events = .{
 
 /// In place: the stream listener points into `self`.
 /// `ring_frames`: how much decoded audio can be queued ahead.
-pub fn init(self: *Stream, gpa: std.mem.Allocator, ctx: *Context, name: [:0]const u8, format: Format, ring_frames: u32, latency_frames: u32) !void {
+/// `target`: PipeWire node name or serial to link to (null = default sink, and follow
+/// it when the default changes).
+pub fn init(self: *Stream, gpa: std.mem.Allocator, ctx: *Context, name: [:0]const u8, format: Format, ring_frames: u32, latency_frames: u32, target: ?[:0]const u8) !void {
     var lat_buf: [32]u8 = undefined;
     const lat = try std.fmt.bufPrintSentinel(&lat_buf, "{d}/{d}", .{ latency_frames, format.rate }, 0);
     const props = c.pw_properties_new(
@@ -67,6 +69,7 @@ pub fn init(self: *Stream, gpa: std.mem.Allocator, ctx: *Context, name: [:0]cons
         lat.ptr,
         @as(?*anyopaque, null),
     );
+    if (target) |t| _ = c.pw_properties_set(props, c.PW_KEY_TARGET_OBJECT, t.ptr);
     const s = c.pw_stream_new(ctx.core, name, props) orelse return error.PipeWire;
     self.* = .{
         .stream = s,

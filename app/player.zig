@@ -117,7 +117,7 @@ const Dbg = struct {
     fn sample(d: *Dbg, p: *rtm.Player) void {
         const v = p.view;
         const vs = p.video;
-        const st = &p.stream;
+        const st = &p.master().stream;
         const now = sys.time.monotonicNs();
         if (d.bucket_start == 0) d.bucket_start = now;
 

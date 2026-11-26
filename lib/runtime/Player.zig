@@ -1,7 +1,10 @@
-//! Audio + video playback with A/V sync. Audio is the master clock: decoded audio is
-//! queued into a PipeWire stream; each queued chunk records an anchor (stream frame,
-//! media time), so the stream clock (which frame is audible *now*) maps to media time.
-//! The video stream follows that clock in `playing`; any number of views show it.
+//! Audio + video playback with A/V sync.
+//!
+//! Audio is decoded once and fanned out to any number of outputs (PipeWire streams,
+//! each optionally targeting a specific sink). Each output keeps its own read
+//! position into the current decoded chunk and its own anchors (stream frame ↔ media
+//! time), so its clock maps to media time. The first output is the master clock;
+//! the video stream follows it in `playing`, and any number of views show the video.
 const Player = @This();
 const std = @import("std");
 const rt_mod = @import("root.zig");
@@ -16,15 +19,13 @@ rt: *rt_mod.Runtime,
 video: *VideoStream,
 view: *Video,
 adec: *media.AudioDecoder,
-stream: audio.Stream,
-/// Leftover of a chunk that didn't fit the ring.
-leftover: []const f32 = &.{},
-leftover_pts: i64 = 0,
-/// Anchors: stream frame index ↔ media time of that frame, recorded only where media
-/// time is discontinuous with the previous anchor (start, loop, timestamp gaps);
-/// contiguous audio extends the previous one.
-anchors: [64]struct { frame: u64, media_ns: i64 } = undefined,
-anchor_count: u64 = 0,
+/// Audio outputs; `outs.items[0]` is the master clock. Heap-allocated: PipeWire
+/// listeners hold their address.
+outs: std.ArrayList(*AudioOut) = .empty,
+/// The decoded chunk being distributed (valid until the next decode) and its media
+/// time; every output takes all of it before the next chunk is decoded.
+chunk: []const f32 = &.{},
+chunk_pts: i64 = 0,
 pts_offset: i64 = 0,
 looping: bool,
 /// Audio before this media time is dropped (trims the keyframe-aligned audio packet
@@ -35,6 +36,68 @@ audio_done: bool = false,
 /// lands (scrubbing shows every landing instead of none).
 pending: ?struct { t: i64, how: media.VideoSource.SeekMode } = null,
 state: State = .{ .landing = .{ .target = 0, .then = .playing } },
+
+/// One audio output: a PipeWire stream fed from the shared decode.
+pub const AudioOut = struct {
+    stream: audio.Stream,
+    /// Frames of the current chunk already pushed into this stream.
+    taken: usize = 0,
+    /// Anchors: stream frame index ↔ media time of that frame, recorded only where
+    /// media time is discontinuous with the previous anchor (start, loop, gaps).
+    anchors: [64]struct { frame: u64, media_ns: i64 } = undefined,
+    anchor_count: u64 = 0,
+
+    /// Media time audible on this output at monotonic `t`.
+    pub fn mediaAt(o: *const AudioOut, t: i64) ?i64 {
+        if (o.anchor_count == 0) return null;
+        const cl = o.stream.clockAt(t) orelse return null;
+        var i = o.anchor_count;
+        const oldest = if (o.anchor_count > o.anchors.len) o.anchor_count - o.anchors.len else 0;
+        while (i > oldest) {
+            i -= 1;
+            const a = o.anchors[i % o.anchors.len];
+            const af: i64 = @intCast(a.frame);
+            if (af <= cl.heard) return a.media_ns + @divTrunc((cl.heard - af) * std.time.ns_per_s, cl.rate);
+        }
+        return null;
+    }
+
+    fn reset(o: *AudioOut) void {
+        o.stream.clear();
+        o.taken = 0;
+        o.anchor_count = 0;
+    }
+
+    /// Push the rest of `chunk` (media time `pts` at its start); false if it didn't fit.
+    fn feed(o: *AudioOut, chunk: []const f32, pts: i64) bool {
+        const rate = o.stream.format.rate;
+        const ch = o.stream.format.channels;
+        while (o.taken * ch < chunk.len) {
+            const at = o.stream.write;
+            const media_ns = pts + @as(i64, @intCast(@divTrunc(o.taken * std.time.ns_per_s, rate)));
+            const n = o.stream.push(chunk[o.taken * ch ..]);
+            if (n == 0) return false;
+            const contiguous = if (o.anchor_count == 0) false else blk: {
+                const last = o.anchors[(o.anchor_count - 1) % o.anchors.len];
+                const expected = last.media_ns + @as(i64, @intCast(@divTrunc((at - last.frame) * std.time.ns_per_s, rate)));
+                break :blk @abs(expected - media_ns) < std.time.ns_per_ms;
+            };
+            if (!contiguous) {
+                o.anchors[o.anchor_count % o.anchors.len] = .{ .frame = at, .media_ns = media_ns };
+                o.anchor_count += 1;
+            }
+            o.taken += n;
+        }
+        return true;
+    }
+};
+
+pub const OutputOptions = struct {
+    /// PipeWire node name/serial to play on (null = the default sink, follows it).
+    target: ?[:0]const u8 = null,
+    /// PipeWire node latency (frames at 48 kHz).
+    latency_frames: u32 = 1024,
+};
 
 /// The playback state machine. Every transition is in `update` or a command below.
 ///
@@ -64,8 +127,8 @@ pub const Options = struct {
     looping: bool = true,
     mode: rt_mod.Mode = .desync,
     fit_parent: bool = false,
-    /// PipeWire node latency (frames at 48 kHz).
-    latency_frames: u32 = 1024,
+    /// The first audio output (the master clock); add more with `addAudioOutput`.
+    output: OutputOptions = .{},
 };
 
 /// The Player lives as long as its video has views: destroying the Player, or the
@@ -76,10 +139,9 @@ pub fn create(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: Options) !*Player {
     errdefer rt.gpa.destroy(p);
     const adec = try media.AudioDecoder.open(rt.gpa, o.path, .{});
     errdefer adec.close();
-    p.* = .{ .rt = rt, .video = undefined, .view = undefined, .adec = adec, .stream = undefined, .looping = o.looping };
-    // 0.5 s of queued audio ahead of the device.
-    try p.stream.init(rt.gpa, try rt.audioContext(), "nurnami", .{}, 24000, o.latency_frames);
-    errdefer p.stream.deinit();
+    p.* = .{ .rt = rt, .video = undefined, .view = undefined, .adec = adec, .looping = o.looping };
+    _ = try p.addAudioOutput(o.output);
+    errdefer p.freeOutputs();
     p.video = try VideoStream.create(rt, parent.device, .{ .path = o.path, .looping = o.looping, .free_running = false });
     p.video.on_destroy = .{ .ctx = p, .f = videoGone };
     errdefer {
@@ -102,26 +164,47 @@ fn videoGone(ctx: *anyopaque) void {
         _ = rt.players.swapRemove(i);
         break;
     };
-    p.stream.deinit();
+    p.freeOutputs();
     p.adec.close();
     rt.gpa.destroy(p);
 }
 
-/// Media time audible at monotonic `t` (playing only; the Video holds otherwise).
+fn freeOutputs(p: *Player) void {
+    for (p.outs.items) |o| {
+        o.stream.deinit();
+        p.rt.gpa.destroy(o);
+    }
+    p.outs.deinit(p.rt.gpa);
+}
+
+/// Another audio output of the same playback (e.g. a second sink). It joins at the
+/// next chunk; until its first audio plays it is silent.
+pub fn addAudioOutput(p: *Player, o: OutputOptions) !*AudioOut {
+    const rt = p.rt;
+    try p.outs.ensureUnusedCapacity(rt.gpa, 1);
+    const out = try rt.gpa.create(AudioOut);
+    errdefer rt.gpa.destroy(out);
+    out.* = .{ .stream = undefined };
+    // 0.5 s of queued audio ahead of the device.
+    try out.stream.init(rt.gpa, try rt.audioContext(), "nurnami", .{}, 24000, o.latency_frames, o.target);
+    errdefer out.stream.deinit();
+    out.taken = p.chunk.len / out.stream.format.channels; // joins at the next chunk
+    if (p.state == .playing) out.stream.start();
+    p.outs.appendAssumeCapacity(out);
+    return out;
+}
+
+/// The master output (its clock drives the video).
+pub fn master(p: *const Player) *AudioOut {
+    return p.outs.items[0];
+}
+
+/// Media time audible at monotonic `t` on the master output (playing only; the
+/// video holds otherwise).
 fn mediaAt(ctx: *anyopaque, t: i64) ?i64 {
     const p: *Player = @ptrCast(@alignCast(ctx));
-    if (p.state != .playing or p.anchor_count == 0) return null;
-    const cl = p.stream.clockAt(t) orelse return null;
-    // Latest anchor at or before the audible frame.
-    var i = p.anchor_count;
-    const oldest = if (p.anchor_count > p.anchors.len) p.anchor_count - p.anchors.len else 0;
-    while (i > oldest) {
-        i -= 1;
-        const a = p.anchors[i % p.anchors.len];
-        const af: i64 = @intCast(a.frame);
-        if (af <= cl.heard) return a.media_ns + @divTrunc((cl.heard - af) * std.time.ns_per_s, cl.rate);
-    }
-    return null;
+    if (p.state != .playing) return null;
+    return p.master().mediaAt(t);
 }
 
 /// Another view of this player's video (another window, output, or place).
@@ -163,59 +246,50 @@ fn to(p: *Player, s: State) void {
 
 fn play(p: *Player) void {
     p.to(.playing);
-    p.stream.start();
+    for (p.outs.items) |o| o.stream.start();
     p.video.follow(p.clock());
 }
 
 /// Drop all queued audio and decode from media time `at` on.
 fn restartAudio(p: *Player, at: i64) !void {
     try p.adec.seek(@max(0, at - p.pts_offset));
-    p.stream.clear();
-    p.leftover = &.{};
-    p.anchor_count = 0;
+    for (p.outs.items) |o| o.reset();
+    p.chunk = &.{};
     p.audio_done = false;
     p.audio_from = at;
 }
 
-/// Move decoded audio into the stream ring, anchoring discontinuities.
+/// Decode and distribute: a chunk goes to every output; the next is decoded once all
+/// have taken it (so the slowest output's ring paces decoding).
 fn fill(p: *Player) !void {
-    const rate = p.stream.format.rate;
-    const ch = p.stream.format.channels;
-    while (!p.audio_done and p.stream.space() > 0) {
-        if (p.leftover.len == 0) {
-            const chunk = try p.adec.next() orelse {
-                if (!p.looping) {
-                    p.audio_done = true;
-                    break;
-                }
-                p.pts_offset += p.adec.durationNs();
-                try p.adec.rewind();
-                continue;
-            };
-            p.leftover = chunk.samples;
-            p.leftover_pts = chunk.pts_ns + p.pts_offset;
-        }
-        if (p.leftover_pts < p.audio_from) {
-            // Before the landing point: skip those samples.
-            const skip: usize = @intCast(@min(p.leftover.len / ch, @divTrunc((p.audio_from - p.leftover_pts) * rate, std.time.ns_per_s) + 1));
-            p.leftover = p.leftover[skip * ch ..];
-            p.leftover_pts += @intCast(@divTrunc(skip * std.time.ns_per_s, rate));
-            continue;
-        }
-        const at = p.stream.write;
-        const taken = p.stream.push(p.leftover);
-        if (taken == 0) break;
-        const contiguous = if (p.anchor_count == 0) false else blk: {
-            const last = p.anchors[(p.anchor_count - 1) % p.anchors.len];
-            const expected = last.media_ns + @as(i64, @intCast(@divTrunc((at - last.frame) * std.time.ns_per_s, rate)));
-            break :blk @abs(expected - p.leftover_pts) < std.time.ns_per_ms;
+    const rate: i64 = p.master().stream.format.rate;
+    const ch = p.master().stream.format.channels;
+    while (!p.audio_done) {
+        var all = true;
+        for (p.outs.items) |o| if (!o.feed(p.chunk, p.chunk_pts)) {
+            all = false;
         };
-        if (!contiguous) {
-            p.anchors[p.anchor_count % p.anchors.len] = .{ .frame = at, .media_ns = p.leftover_pts };
-            p.anchor_count += 1;
+        if (!all) return;
+        const c = try p.adec.next() orelse {
+            if (!p.looping) {
+                p.audio_done = true;
+                return;
+            }
+            p.pts_offset += p.adec.durationNs();
+            try p.adec.rewind();
+            continue;
+        };
+        var samples = c.samples;
+        var pts = c.pts_ns + p.pts_offset;
+        if (pts < p.audio_from) {
+            // Before the landing point: drop those samples.
+            const skip: usize = @intCast(@min(samples.len / ch, @divTrunc((p.audio_from - pts) * rate, std.time.ns_per_s) + 1));
+            samples = samples[skip * ch ..];
+            pts += @intCast(@divTrunc(@as(i64, @intCast(skip)) * std.time.ns_per_s, rate));
         }
-        p.leftover = p.leftover[taken * ch ..];
-        p.leftover_pts += @intCast(@divTrunc(taken * std.time.ns_per_s, rate));
+        p.chunk = samples;
+        p.chunk_pts = pts;
+        for (p.outs.items) |o| o.taken = 0;
     }
 }
 
@@ -249,7 +323,7 @@ pub fn setPaused(p: *Player, on: bool) void {
     switch (p.state) {
         .playing => if (on) {
             const at = p.position();
-            p.stream.pause();
+            for (p.outs.items) |o| o.stream.pause();
             p.video.hold();
             p.to(.{ .paused = at });
         },
@@ -285,13 +359,15 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
     }
     p.pending = null;
     const then: @FieldType(@FieldType(State, "landing"), "then") = if (p.paused()) .paused else .playing;
-    p.stream.pause();
-    p.stream.clear();
+    for (p.outs.items) |o| {
+        o.stream.pause();
+        o.reset();
+    }
     try p.video.seek(t, how);
     p.to(.{ .landing = .{ .target = t, .then = then } });
 }
 
-/// Linear volume, 0..2.
+/// Linear volume, 0..2, on every output.
 pub fn setVolume(p: *Player, v: f32) void {
-    p.stream.gain = std.math.clamp(v, 0, 2);
+    for (p.outs.items) |o| o.stream.gain = std.math.clamp(v, 0, 2);
 }

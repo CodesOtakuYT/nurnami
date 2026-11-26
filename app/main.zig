@@ -172,7 +172,7 @@ fn play(rt: *rtm.Runtime, path: []const u8) !void {
         secs,                                                             v.shown,                                                         @as(f64, @floatFromInt(v.shown)) / secs,
         v.blended,                                                        p.video.received,                                                @as(f64, @floatFromInt(p.video.received)) / secs,
         if (st) |x| x.samples else 0,                                     if (st) |x| @as(f64, @floatFromInt(x.mean_ns)) / 1e6 else 0,
-        if (st) |x| @as(f64, @floatFromInt(x.worst_ns)) / 1e6 else 0,      @as(f64, @floatFromInt(v.layer.latency())) / 1e6,                p.stream.underrun_frames,
+        if (st) |x| @as(f64, @floatFromInt(x.worst_ns)) / 1e6 else 0,      @as(f64, @floatFromInt(v.layer.latency())) / 1e6,                p.master().stream.underrun_frames,
     });
 }
 
