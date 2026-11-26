@@ -25,6 +25,12 @@ sound: ?*Sound,
 /// `media` was at monotonic `at`.
 system: ?struct { at: i64, media: i64 } = null,
 looping: bool,
+path: []const u8,
+/// The file's audio and subtitle streams (labels for menus).
+tracks: media.tracks.List,
+/// Playback speed (both clock sources); see setSpeed.
+speed: f32 = 1,
+volume: f32 = 1,
 /// A seek requested while the previous one is still landing: issued the moment it
 /// lands (scrubbing shows every landing instead of none).
 pending: ?struct { t: i64, how: media.VideoSource.SeekMode } = null,
@@ -63,6 +69,8 @@ pub const Options = struct {
     letterbox: ?@import("flex").Node = null,
     /// The first audio output (the master clock), if the file has audio.
     output: OutputOptions = .{},
+    /// Audio stream to play (container index; null = the best one).
+    audio_track: ?u32 = null,
 };
 
 /// The Player lives as long as its video has views: destroying the Player, or the
@@ -71,9 +79,13 @@ pub fn create(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: Options) !*Player {
     try rt.players.ensureUnusedCapacity(rt.gpa, 1);
     const p = try rt.gpa.create(Player);
     errdefer rt.gpa.destroy(p);
-    const sound = try Sound.open(rt, o.path, o.looping, o.output);
+    const sound = try Sound.open(rt, o.path, o.looping, o.output, o.audio_track);
     errdefer if (sound) |s| s.close();
-    p.* = .{ .rt = rt, .video = undefined, .view = undefined, .sound = sound, .looping = o.looping };
+    var tracks = try media.tracks.list(rt.gpa, o.path);
+    errdefer tracks.deinit();
+    const path = try rt.gpa.dupe(u8, o.path);
+    errdefer rt.gpa.free(path);
+    p.* = .{ .rt = rt, .video = undefined, .view = undefined, .sound = sound, .looping = o.looping, .path = path, .tracks = tracks };
     p.video = try VideoStream.create(rt, parent.device, .{ .path = o.path, .looping = o.looping, .free_running = false });
     p.video.on_destroy = .{ .ctx = p, .f = videoGone };
     errdefer {
@@ -97,6 +109,8 @@ fn videoGone(ctx: *anyopaque) void {
         break;
     };
     if (p.sound) |s| s.close();
+    p.tracks.deinit();
+    rt.gpa.free(p.path);
     rt.gpa.destroy(p);
 }
 
@@ -118,7 +132,7 @@ fn mediaAt(ctx: *anyopaque, t: i64) ?i64 {
     if (p.state != .playing) return null;
     if (p.sound) |s| return s.mediaAt(t);
     const b = p.system.?;
-    return b.media + (t - b.at);
+    return b.media + @as(i64, @intFromFloat(@as(f64, @floatFromInt(t - b.at)) * p.speed));
 }
 
 fn clock(p: *Player) VideoStream.Clock {
@@ -231,7 +245,63 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
     p.to(.{ .landing = .{ .target = t, .then = then } });
 }
 
-/// Linear volume, 0..2, on every output (no-op without audio).
+/// Linear volume, 0..2, on every output (kept across audio track switches).
 pub fn setVolume(p: *Player, v: f32) void {
-    if (p.sound) |s| s.setVolume(v);
+    p.volume = std.math.clamp(v, 0, 2);
+    if (p.sound) |s| s.setVolume(p.volume);
+}
+
+/// Playback speed, `media.Tempo.min_speed`..`max_speed` (audio pitch is kept). The
+/// clock continues from the current position at the new rate.
+pub fn setSpeed(p: *Player, speed: f32) !void {
+    const r = std.math.clamp(speed, media.Tempo.min_speed, media.Tempo.max_speed);
+    if (r == p.speed) return;
+    switch (p.state) {
+        .playing => {
+            const at = p.position();
+            p.speed = r;
+            if (p.sound) |s| {
+                s.stop();
+                try s.setSpeed(r, at);
+                s.start();
+            } else p.system = .{ .at = sys.time.monotonicNs(), .media = at };
+        },
+        .paused => |at| {
+            p.speed = r;
+            if (p.sound) |s| try s.setSpeed(r, at);
+        },
+        // The landing restarts the audio with the speed set here.
+        .landing, .ended => {
+            p.speed = r;
+            if (p.sound) |s| s.speed = r;
+        },
+    }
+    log.debug("speed {d}", .{r});
+}
+
+/// The audio stream playing (container index), or null without audio.
+pub fn audioTrack(p: *const Player) ?u32 {
+    return if (p.sound) |s| s.track() else null;
+}
+
+/// Switch to another audio stream of the file, continuing at the current position.
+pub fn setAudioTrack(p: *Player, index: u32) !void {
+    if (p.audioTrack() == index) return;
+    const old = p.sound;
+    const at = p.position();
+    const s = (try Sound.open(p.rt, p.path, p.looping, .{}, index)) orelse return error.NoAudio;
+    errdefer s.close();
+    s.speed = p.speed;
+    s.setVolume(p.volume);
+    switch (p.state) {
+        .playing => {
+            try s.restart(at);
+            s.start();
+        },
+        .paused => try s.restart(at),
+        .landing, .ended => {}, // the landing (re)starts it
+    }
+    if (old) |o| o.close();
+    p.sound = s;
+    log.debug("audio track {d}", .{index});
 }

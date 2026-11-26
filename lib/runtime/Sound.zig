@@ -22,6 +22,12 @@ looping: bool,
 /// Audio before this media time is dropped (trims the packet a seek lands in).
 from: i64 = 0,
 done: bool = false,
+/// Playback speed; ≠ 1 routes decoded audio through `tempo` (pitch kept). Media
+/// time per output frame is `speed / rate`; anchors carry it.
+speed: f32 = 1,
+chunk_speed: f32 = 1,
+tempo: ?*media.Tempo = null,
+tempo_flushed: bool = false,
 
 pub const OutputOptions = struct {
     /// PipeWire node name/serial to play on (null = the default sink, follows it).
@@ -37,7 +43,7 @@ pub const Out = struct {
     taken: usize = 0,
     /// Anchors: stream frame index ↔ media time of that frame, recorded only where
     /// media time is discontinuous with the previous anchor (start, loop, gaps).
-    anchors: [64]struct { frame: u64, media_ns: i64 } = undefined,
+    anchors: [64]struct { frame: u64, media_ns: i64, speed: f32 } = undefined,
     anchor_count: u64 = 0,
 
     /// Media time audible on this output at monotonic `t`.
@@ -50,7 +56,7 @@ pub const Out = struct {
             i -= 1;
             const a = o.anchors[i % o.anchors.len];
             const af: i64 = @intCast(a.frame);
-            if (af <= cl.heard) return a.media_ns + @divTrunc((cl.heard - af) * std.time.ns_per_s, cl.rate);
+            if (af <= cl.heard) return a.media_ns + @as(i64, @intFromFloat(@as(f64, @floatFromInt(@divTrunc((cl.heard - af) * std.time.ns_per_s, cl.rate))) * a.speed));
         }
         return null;
     }
@@ -61,22 +67,23 @@ pub const Out = struct {
         o.anchor_count = 0;
     }
 
-    /// Push the rest of `chunk` (media time `pts` at its start); false if it didn't fit.
-    fn feed(o: *Out, chunk: []const f32, pts: i64) bool {
+    /// Push the rest of `chunk` (media time `pts` at its start, `speed` media-seconds
+    /// per output second); false if it didn't fit.
+    fn feed(o: *Out, chunk: []const f32, pts: i64, speed: f32) bool {
         const rate = o.stream.format.rate;
         const ch = o.stream.format.channels;
         while (o.taken * ch < chunk.len) {
             const at = o.stream.write;
-            const media_ns = pts + @as(i64, @intCast(@divTrunc(o.taken * std.time.ns_per_s, rate)));
+            const media_ns = pts + @as(i64, @intFromFloat(@as(f64, @floatFromInt(@divTrunc(o.taken * std.time.ns_per_s, rate))) * speed));
             const n = o.stream.push(chunk[o.taken * ch ..]);
             if (n == 0) return false;
             const contiguous = if (o.anchor_count == 0) false else blk: {
                 const last = o.anchors[(o.anchor_count - 1) % o.anchors.len];
-                const expected = last.media_ns + @as(i64, @intCast(@divTrunc((at - last.frame) * std.time.ns_per_s, rate)));
-                break :blk @abs(expected - media_ns) < std.time.ns_per_ms;
+                const expected = last.media_ns + @as(i64, @intFromFloat(@as(f64, @floatFromInt(@divTrunc((at - last.frame) * std.time.ns_per_s, rate))) * last.speed));
+                break :blk last.speed == speed and @abs(expected - media_ns) < std.time.ns_per_ms;
             };
             if (!contiguous) {
-                o.anchors[o.anchor_count % o.anchors.len] = .{ .frame = at, .media_ns = media_ns };
+                o.anchors[o.anchor_count % o.anchors.len] = .{ .frame = at, .media_ns = media_ns, .speed = speed };
                 o.anchor_count += 1;
             }
             o.taken += n;
@@ -86,8 +93,9 @@ pub const Out = struct {
 };
 
 /// The file's audio with one output, or null when the file has no audio track.
-pub fn open(rt: *rt_mod.Runtime, path: []const u8, looping: bool, first: OutputOptions) !?*Sound {
-    const adec = media.AudioDecoder.open(rt.gpa, path, .{}) catch |e| switch (e) {
+/// `track`: container stream index (null = the best audio stream).
+pub fn open(rt: *rt_mod.Runtime, path: []const u8, looping: bool, first: OutputOptions, stream: ?u32) !?*Sound {
+    const adec = media.AudioDecoder.open(rt.gpa, path, .{}, stream) catch |e| switch (e) {
         error.NoAudioStream => return null,
         else => return e,
     };
@@ -105,6 +113,7 @@ pub fn close(s: *Sound) void {
         s.rt.gpa.destroy(o);
     }
     s.outs.deinit(s.rt.gpa);
+    if (s.tempo) |t| t.deinit();
     s.adec.close();
     s.rt.gpa.destroy(s);
 }
@@ -150,31 +159,48 @@ pub fn stop(s: *Sound) void {
     }
 }
 
-/// Decode from media time `at` on (after a seek landed there).
+/// Decode from media time `at` on (after a seek landed there, or a speed change).
 pub fn restart(s: *Sound, at: i64) !void {
     try s.adec.seek(@max(0, at - s.pts_offset));
     for (s.outs.items) |o| o.reset();
     s.chunk = &.{};
     s.done = false;
     s.from = at;
+    // A fresh stretcher: the old one holds audio from before `at`.
+    if (s.tempo) |t| t.deinit();
+    s.tempo = null;
+    s.tempo_flushed = false;
+    if (s.speed != 1) s.tempo = try media.Tempo.init(s.rt.gpa, s.master().stream.format.rate, s.master().stream.format.channels, s.speed);
 }
 
-/// Decode and distribute: a chunk goes to every output; the next is decoded once all
-/// have taken it (so the slowest output's ring paces decoding).
-pub fn fill(s: *Sound) !void {
+/// Change speed; takes effect from `at` (the caller stopped the outputs and starts
+/// them again after: queued audio at the old speed is dropped).
+pub fn setSpeed(s: *Sound, speed: f32, at: i64) !void {
+    s.speed = speed;
+    try s.restart(at);
+}
+
+/// The next chunk to distribute (media-time stamped, speed applied), or null at the
+/// end of a non-looping stream.
+fn nextChunk(s: *Sound) !?media.AudioDecoder.Chunk {
+    const t = s.tempo orelse return s.decodeTrimmed();
+    while (true) {
+        if (try t.pull()) |ch| return ch;
+        if (s.tempo_flushed) return null;
+        if (try s.decodeTrimmed()) |ch| try t.push(ch.samples, ch.pts_ns) else {
+            try t.flush();
+            s.tempo_flushed = true;
+        }
+    }
+}
+
+/// Decoded audio in media time (loop offset applied, pre-`from` trimmed).
+fn decodeTrimmed(s: *Sound) !?media.AudioDecoder.Chunk {
     const rate: i64 = s.master().stream.format.rate;
     const ch = s.master().stream.format.channels;
-    while (!s.done) {
-        var all = true;
-        for (s.outs.items) |o| if (!o.feed(s.chunk, s.chunk_pts)) {
-            all = false;
-        };
-        if (!all) return;
+    while (true) {
         const c = try s.adec.next() orelse {
-            if (!s.looping) {
-                s.done = true;
-                return;
-            }
+            if (!s.looping) return null;
             s.pts_offset += s.adec.durationNs();
             try s.adec.rewind();
             continue;
@@ -186,10 +212,34 @@ pub fn fill(s: *Sound) !void {
             samples = samples[skip * ch ..];
             pts += @intCast(@divTrunc(@as(i64, @intCast(skip)) * std.time.ns_per_s, rate));
         }
-        s.chunk = samples;
-        s.chunk_pts = pts;
+        if (samples.len == 0) continue;
+        return .{ .samples = samples, .frames = @intCast(samples.len / ch), .pts_ns = pts };
+    }
+}
+
+/// Decode and distribute: a chunk goes to every output; the next is decoded once all
+/// have taken it (so the slowest output's ring paces decoding).
+pub fn fill(s: *Sound) !void {
+    while (!s.done) {
+        var all = true;
+        for (s.outs.items) |o| if (!o.feed(s.chunk, s.chunk_pts, s.chunk_speed)) {
+            all = false;
+        };
+        if (!all) return;
+        const c = try s.nextChunk() orelse {
+            s.done = true;
+            return;
+        };
+        s.chunk = c.samples;
+        s.chunk_pts = c.pts_ns;
+        s.chunk_speed = if (s.tempo != null) s.speed else 1;
         for (s.outs.items) |o| o.taken = 0;
     }
+}
+
+/// The track being played (container stream index).
+pub fn track(s: *const Sound) u32 {
+    return @intCast(s.adec.stream);
 }
 
 pub fn setVolume(s: *Sound, v: f32) void {

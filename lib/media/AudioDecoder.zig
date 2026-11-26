@@ -30,7 +30,9 @@ time_base: c.AVRational,
 buf: std.ArrayList(f32) = .empty,
 eof_sent: bool = false,
 
-pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output) !*AudioDecoder {
+/// `track`: the container stream index to decode (null = the container's best
+/// audio stream).
+pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output, track: ?u32) !*AudioDecoder {
     const self = try gpa.create(AudioDecoder);
     errdefer gpa.destroy(self);
     const demux = try Demux.open(gpa, path);
@@ -38,11 +40,11 @@ pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output) !*AudioDecode
     const fmt = demux.fmt;
     var r: c_int = 0;
     // No audio track is a normal case for callers (video-only files), not a failure.
-    if (demux.best(.audio) == null) return error.NoAudioStream;
-    var dec: [*c]const c.AVCodec = null;
-    const stream = c.av_find_best_stream(fmt, c.AVMEDIA_TYPE_AUDIO, -1, -1, &dec, 0);
-    if (stream < 0) return averr("av_find_best_stream(audio)", stream);
+    const stream: c_int = @intCast(track orelse demux.best(.audio) orelse return error.NoAudioStream);
+    if (demux.stream(@intCast(stream)).kind != .audio) return error.NotAudio;
+    demux.only(@intCast(stream));
     const st = fmt.*.streams[@intCast(stream)];
+    const dec = c.avcodec_find_decoder(st.*.codecpar.*.codec_id) orelse return error.NoDecoder;
     const codec = c.avcodec_alloc_context3(dec);
     r = c.avcodec_parameters_to_context(codec, st.*.codecpar);
     if (r < 0) return averr("avcodec_parameters_to_context", r);
@@ -156,7 +158,7 @@ fn feed(self: *AudioDecoder) !void {
 
 test "decode the AAC track to 48 kHz stereo f32" {
     const gpa = std.testing.allocator;
-    const d = try open(gpa, @import("test_media").av, .{});
+    const d = try open(gpa, @import("test_media").av, .{}, null);
     defer d.close();
     var frames: u64 = 0;
     var peak: f32 = 0;
@@ -167,4 +169,30 @@ test "decode the AAC track to 48 kHz stereo f32" {
     // 2 s at 48 kHz (AAC priming/padding allows a little slack).
     try std.testing.expect(frames >= 95000 and frames <= 99000);
     try std.testing.expect(peak > 0.05); // the tone is there
+}
+
+test "decode a chosen audio track (880 Hz second track)" {
+    const gpa = std.testing.allocator;
+    const tracks = @import("tracks.zig");
+    var l = try tracks.list(gpa, @import("test_media").multi);
+    defer l.deinit();
+    var buf: [4]tracks.Track = undefined;
+    const second = l.of(.audio, &buf)[1].index;
+    const d = try open(gpa, @import("test_media").multi, .{}, second);
+    defer d.close();
+    // Count zero crossings over 1 s of the left channel: ~2×880.
+    var crossings: u32 = 0;
+    var prev: f32 = 0;
+    var frames: u64 = 0;
+    while (try d.next()) |ch| {
+        var i: usize = 0;
+        while (i < ch.samples.len and frames < 48000) : (i += 2) {
+            const v = ch.samples[i];
+            if ((prev < 0) != (v < 0)) crossings += 1;
+            prev = v;
+            frames += 1;
+        }
+        if (frames >= 48000) break;
+    }
+    try std.testing.expect(crossings > 1700 and crossings < 1820);
 }

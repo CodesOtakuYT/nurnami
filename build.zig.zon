@@ -28,6 +28,10 @@
             .url = "https://github.com/facebook/yoga/archive/8e31207cf5d5e6bd9ec06b55a5a5b2d492dde2d9.tar.gz",
             .hash = "N-V-__8AABEr0gCuH02f32T6n2-IRRhF2kpQ0x8bK7ks0O5R",
         },
+        .lucide = .{
+            .url = "https://registry.npmjs.org/lucide-static/-/lucide-static-1.81.0.tgz",
+            .hash = "N-V-__8AAO2wegPdb3V13Ihp7C0oJ-mWbkw_bY72cVKZbsB8",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "shaders" },
 }

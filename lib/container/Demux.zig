@@ -17,6 +17,11 @@ pub const Stream = struct {
     params: *const c.AVCodecParameters,
     /// ns, 0 if unknown.
     duration_ns: i64,
+    /// Container metadata ("language" ISO 639, "title"); empty when absent.
+    language: []const u8,
+    title: []const u8,
+    /// Marked default by the container.
+    default: bool,
 };
 
 gpa: std.mem.Allocator,
@@ -68,7 +73,20 @@ pub fn stream(self: *const Demux, i: u32) Stream {
         .time_base = st.*.time_base,
         .params = p,
         .duration_ns = if (st.*.duration > 0) c.av_rescale_q(st.*.duration, st.*.time_base, ns_base) else 0,
+        .language = meta(st.*.metadata, "language"),
+        .title = meta(st.*.metadata, "title"),
+        .default = st.*.disposition & c.AV_DISPOSITION_DEFAULT != 0,
     };
+}
+
+fn meta(dict: ?*c.AVDictionary, key: [*:0]const u8) []const u8 {
+    const e = c.av_dict_get(dict, key, null, 0) orelse return "";
+    return std.mem.span(e.*.value);
+}
+
+/// Read only `keep` (the demuxer skips every other stream's payload).
+pub fn only(self: *Demux, keep: u32) void {
+    for (0..self.fmt.nb_streams) |i| self.fmt.streams[i].*.discard = if (i == keep) c.AVDISCARD_DEFAULT else c.AVDISCARD_ALL;
 }
 
 /// The stream FFmpeg considers primary for `kind`, if any.
