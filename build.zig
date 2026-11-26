@@ -207,6 +207,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "nur-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text" } },
         .{ .name = "nurctl", .path = "tools/nurctl/main.zig", .step = "nurctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats" } },
         .{ .name = "nurprobe", .path = "tools/probe/main.zig", .step = "probe", .desc = "What's in a media file (container only): zig build probe -- <file>", .deps = &.{ "container", "sys" } },
+        .{ .name = "nurrecord", .path = "tools/record/main.zig", .step = "record", .desc = "Record the screen + audio on the GPU: zig build record -- <out.mkv>", .deps = &.{ "sys", "dbus", "portal", "pipewire", "capture", "audio", "gpu", "media", "container" } },
         .{ .name = "nurtranscode", .path = "tools/transcode/main.zig", .step = "transcode", .desc = "GPU transcode (Vulkan decode→encode): zig build transcode -- <in> <out>", .deps = &.{ "container", "media", "gpu", "sys" } },
         .{ .name = "nurremux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
     };

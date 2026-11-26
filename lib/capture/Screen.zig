@@ -64,7 +64,7 @@ dropped: u64 = 0,
 
 /// In place (listeners point at `self`). `node`: the portal stream's node id.
 pub fn init(self: *Screen, gpa: std.mem.Allocator, ctx: *const gpu.Context, core: pipewire.Core, node: u32) !void {
-    const usage: vk.FormatFeatureFlags2 = .{ .sampled_image_bit = true, .transfer_src_bit = true };
+    const usage: vk.FormatFeatureFlags2 = .{ .sampled_image = true, .transfer_src = true };
     self.* = .{
         .gpa = gpa,
         .ctx = ctx,

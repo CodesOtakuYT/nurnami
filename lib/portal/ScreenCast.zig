@@ -134,11 +134,11 @@ fn response(self: *ScreenCast, r: dbus.Reader) !void {
         const key = try r.string();
         if (std.mem.eql(u8, key, "session_handle")) {
             _ = try r.enter('v', "s");
-            self.session = try self.gpa.dupeZ(u8, try r.string());
+            self.session = try self.gpa.dupeSentinel(u8, try r.string(), 0);
             try r.exit();
         } else if (std.mem.eql(u8, key, "restore_token")) {
             _ = try r.enter('v', "s");
-            self.restore_token = try self.gpa.dupeZ(u8, try r.string());
+            self.restore_token = try self.gpa.dupeSentinel(u8, try r.string(), 0);
             try r.exit();
         } else if (std.mem.eql(u8, key, "streams")) {
             try self.readStreams(r);
