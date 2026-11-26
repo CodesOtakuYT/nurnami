@@ -656,7 +656,7 @@ pub fn main(init: std.process.Init) !u8 {
     try a.setupOsd();
     a.poke();
 
-    while (!a.win.shouldClose() and !a.quit and !rt.quit and !a.player.finished()) {
+    while (!a.win.shouldClose() and !a.quit and !rt.stopRequested() and !a.player.finished()) {
         a.update();
         if (a.debug) a.dbg.sample(a.player);
         try rt.tick();

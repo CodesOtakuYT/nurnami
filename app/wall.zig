@@ -133,7 +133,7 @@ pub fn main(init: std.process.Init) !u8 {
         try Label.add(&labels, win.root, oc, o.name);
     }
 
-    while (!win.shouldClose() and !rt.quit) try rt.tick();
+    while (!win.shouldClose() and !rt.stopRequested()) try rt.tick();
     dev.ctx.device.deviceWaitIdle() catch {}; // text resources outlive the frames using them
     return 0;
 }

@@ -164,7 +164,7 @@ fn play(rt: *rtm.Runtime, path: []const u8) !void {
     win.root.layout = layout;
     const p = try rtm.Player.create(rt, win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = layout });
     const t0 = rtm.sys.time.monotonicNs();
-    while (!win.shouldClose() and !p.finished() and !rt.quit) try rt.tick();
+    while (!win.shouldClose() and !p.finished() and !rt.stopRequested()) try rt.tick();
     const secs = @as(f64, @floatFromInt(rtm.sys.time.monotonicNs() - t0)) / 1e9;
     const v = p.view;
     const st = v.syncStats();
@@ -207,5 +207,5 @@ pub fn main(init: std.process.Init) !void {
     app.panel = try root.addChild(.{ .x = app.panel_pos[0], .y = app.panel_pos[1], .width = 300, .height = 90, .content = .{ .views = .{ .background = .{ 0.04, 0.05, 0.08, 0.92 } } } });
     _ = try app.panel.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 90 }, .handler = .{ .ctx = &app, .render = App.panelRender, .input = App.panelInput } });
 
-    while (!app.win.shouldClose() and !app.quit and !rt.quit) try rt.tick();
+    while (!app.win.shouldClose() and !app.quit and !rt.stopRequested()) try rt.tick();
 }

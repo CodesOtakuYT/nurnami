@@ -19,6 +19,7 @@ pub const Spsc = @import("Spsc.zig").Spsc;
 pub const EventFd = @import("EventFd.zig");
 pub const BlockingIo = @import("BlockingIo.zig");
 pub const thread = @import("thread.zig");
+pub const Signals = @import("Signals.zig");
 
 pub const Loop = struct {
     ring: linux.IoUring,

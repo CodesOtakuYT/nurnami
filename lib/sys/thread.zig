@@ -16,9 +16,7 @@ pub const Thread = std.Thread;
 pub fn spawn(comptime name: []const u8, comptime f: anytype, args: anytype) !Thread {
     // Spawn with the signals blocked so the thread inherits the mask from birth (no
     // window where it could take one), then restore ours.
-    var block = linux.sigemptyset();
-    linux.sigaddset(&block, .INT);
-    linux.sigaddset(&block, .TERM);
+    var block = @import("Signals.zig").set();
     var old: linux.sigset_t = undefined;
     _ = linux.sigprocmask(linux.SIG.BLOCK, &block, &old);
     defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);

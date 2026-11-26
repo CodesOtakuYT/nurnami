@@ -90,28 +90,23 @@ pub const Runtime = struct {
     /// PipeWire on this loop and the session-daemon connection (first audio use).
     pw: ?*audio.pipewire.Context = null,
     pw_session: ?audio.pipewire.Core = null,
-    /// SIGINT/SIGTERM arrive through a signalfd read on io_uring and set `quit`, so
-    /// apps leave their loop and tear down normally. A second one exits immediately
-    /// (a hung teardown stays killable).
-    quit: bool = false,
-    signal_fd: std.os.linux.fd_t = -1,
-    signal_op: sys.Op = .{ .callback = onSignal },
-    signal_info: std.os.linux.signalfd_siginfo = undefined,
+    /// SIGINT/SIGTERM (sys.Signals): apps leave their loop on `stopRequested`.
+    signals: sys.Signals = undefined,
     /// Per-seat input focus (one entry per live wl seat).
     seats: std.ArrayList(Seat) = .empty,
     /// NURNAMI_TRACE=1: log why custom layers (videos) did or didn't draw, on change.
 
     /// Heap-allocated: wl listeners hold pointers into it.
     pub fn create(gpa: std.mem.Allocator) !*Runtime {
-        // Block SIGINT/SIGTERM before any thread exists (Vulkan driver, FFmpeg,
-        // PipeWire, decode threads all inherit the mask), so they can only arrive
-        // through our signalfd.
-        const signal_fd = try blockSignals();
-        errdefer _ = std.os.linux.close(signal_fd);
         const rt = try gpa.create(Runtime);
         errdefer gpa.destroy(rt);
-        rt.* = .{ .gpa = gpa, .instance = try gpu.Instance.init(gpa, .{}), .devices = &.{}, .loop = sys.Loop.init(256), .display = undefined, .signal_fd = signal_fd };
+        rt.* = .{ .gpa = gpa, .instance = undefined, .devices = &.{}, .loop = sys.Loop.init(256), .display = undefined };
         errdefer rt.loop.deinit();
+        // Before any thread exists (Vulkan driver, FFmpeg, PipeWire threads inherit
+        // the mask): stop requests then only arrive through the loop.
+        try rt.signals.install(&rt.loop);
+        errdefer rt.signals.uninstall();
+        rt.instance = try gpu.Instance.init(gpa, .{});
         errdefer rt.instance.deinit(gpa);
         rt.devices = try gpa.alloc(*Device, rt.instance.usable.len);
         var made: usize = 0;
@@ -132,7 +127,6 @@ pub const Runtime = struct {
         }
         try rt.display.init(gpa);
         rt.display.attach(&rt.loop);
-        rt.armSignal();
         return rt;
     }
 
@@ -154,7 +148,7 @@ pub const Runtime = struct {
             gpa.destroy(p);
         }
         rt.loop.deinit();
-        _ = std.os.linux.close(rt.signal_fd);
+        rt.signals.uninstall();
         for (rt.devices) |d| {
             d.deinit();
             gpa.destroy(d);
@@ -185,6 +179,11 @@ pub const Runtime = struct {
     }
 
     /// Pump the loop until `cond(ctx)` holds (tests, startup waits).
+    /// SIGINT/SIGTERM arrived: leave the loop and tear down (a second one exits).
+    pub fn stopRequested(rt: *const Runtime) bool {
+        return rt.signals.stopRequested();
+    }
+
     pub fn pumpUntil(rt: *Runtime, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) !void {
         while (!cond(ctx)) try rt.tick();
     }
@@ -201,28 +200,8 @@ pub const Runtime = struct {
         return rt.pw_session.?;
     }
 
-    fn blockSignals() !std.os.linux.fd_t {
-        const linux = std.os.linux;
-        var set = linux.sigemptyset();
-        linux.sigaddset(&set, .INT);
-        linux.sigaddset(&set, .TERM);
-        _ = linux.sigprocmask(linux.SIG.BLOCK, &set, null);
-        const r = linux.signalfd(-1, &set, linux.SFD.CLOEXEC);
-        if (linux.errno(r) != .SUCCESS) return error.SignalFd;
-        return @intCast(r);
-    }
 
-    fn armSignal(rt: *Runtime) void {
-        rt.loop.read(&rt.signal_op, rt.signal_fd, std.mem.asBytes(&rt.signal_info), 0);
-    }
 
-    fn onSignal(op: *sys.Op, res: i32) void {
-        const rt: *Runtime = @fieldParentPtr("signal_op", op);
-        if (res <= 0) return;
-        if (rt.quit) std.process.exit(130); // second signal: don't wait for teardown
-        rt.quit = true;
-        rt.armSignal();
-    }
 
     /// The GPU the compositor composites on (its dmabuf feedback main device): buffers
     /// from it scan out / composite without a cross-GPU copy. Windows default to it.
