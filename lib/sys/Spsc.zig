@@ -32,7 +32,7 @@ test "spsc across threads" {
     const Q = Spsc(u64, 16);
     var q: Q = .{};
     const n = 100_000;
-    const producer = try std.Thread.spawn(.{}, struct {
+    const producer = try @import("thread.zig").spawn("producer", struct {
         fn run(qq: *Q) void {
             var i: u64 = 0;
             while (i < n) {

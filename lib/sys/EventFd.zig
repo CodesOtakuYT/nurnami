@@ -88,7 +88,7 @@ test "watch sees pokes from another thread; unwatch drains" {
     var e = try EventFd.init();
     defer e.deinit();
     e.watch(&loop);
-    const t = try std.Thread.spawn(.{}, poke, .{&e});
+    const t = try @import("thread.zig").spawn("poker", poke, .{&e});
     while (!e.signaled) loop.run(1);
     t.join();
     try std.testing.expect(e.armed); // re-armed
