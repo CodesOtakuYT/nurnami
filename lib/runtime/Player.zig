@@ -187,7 +187,7 @@ pub fn addAudioOutput(p: *Player, o: OutputOptions) !*AudioOut {
     errdefer rt.gpa.destroy(out);
     out.* = .{ .stream = undefined };
     // 0.5 s of queued audio ahead of the device.
-    try out.stream.init(rt.gpa, try rt.pipewireSession(), "nurnami", .{}, 24000, o.latency_frames, o.target);
+    try out.stream.init(rt.gpa, try rt.pipewireSession(), .{ .name = "nurnami", .ring_frames = 24000, .latency_frames = o.latency_frames, .target = o.target });
     errdefer out.stream.deinit();
     out.taken = p.chunk.len / out.stream.format.channels; // joins at the next chunk
     if (p.state == .playing) out.stream.start();

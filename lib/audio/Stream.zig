@@ -1,4 +1,8 @@
-//! A PipeWire playback stream of interleaved f32 frames, fed from a ring buffer.
+//! A PipeWire stream of interleaved f32 frames through a ring buffer, either way:
+//!
+//!   playback — the app pushes, `process` hands frames to PipeWire (below);
+//!   capture  — `process` takes PipeWire's frames (a source, or a sink's monitor =
+//!              what's being played), the app pulls them with their capture time.
 //!
 //! `process` (on the loop's thread, see pipewire.Context) moves frames from the ring into
 //! PipeWire's buffers, padding underruns with silence. Like mpv's ao_pipewire, each
@@ -23,7 +27,29 @@ const pipewire = @import("pipewire");
 
 pub const Format = struct { rate: u32 = 48000, channels: u32 = 2 };
 
+pub const Direction = enum { playback, capture };
+
+pub const Options = struct {
+    direction: Direction = .playback,
+    name: [:0]const u8,
+    format: Format = .{},
+    /// Ring size: how much audio can be queued ahead (playback) or held until the
+    /// app pulls it (capture).
+    ring_frames: u32,
+    /// PipeWire node latency (frames at `format.rate`).
+    latency_frames: u32 = 1024,
+    /// Node name/serial to link to (null = the default sink / source, following it).
+    target: ?[:0]const u8 = null,
+    /// Capture what the (target or default) sink plays instead of a source.
+    monitor: bool = false,
+};
+
 stream: *c.struct_pw_stream,
+direction: Direction,
+/// Capture: ring frame `frame` was captured at monotonic `ns` (latest buffer).
+captured: ?struct { frame: u64, ns: i64 } = null,
+/// Capture: frames dropped because the app didn't pull in time.
+overflow_frames: u64 = 0,
 hook: c.struct_spa_hook = std.mem.zeroes(c.struct_spa_hook),
 format: Format,
 ring: []f32,
@@ -51,30 +77,36 @@ const events: c.struct_pw_stream_events = .{
     .param_changed = onParam,
 };
 
-/// In place: the stream listener points into `self`.
-/// `ring_frames`: how much decoded audio can be queued ahead.
-/// `target`: PipeWire node name or serial to link to (null = default sink, and follow
-/// it when the default changes).
-pub fn init(self: *Stream, gpa: std.mem.Allocator, core: pipewire.Core, name: [:0]const u8, format: Format, ring_frames: u32, latency_frames: u32, target: ?[:0]const u8) !void {
+/// In place: the stream listener points into `self`. Connects inactive: `start`.
+pub fn init(self: *Stream, gpa: std.mem.Allocator, core: pipewire.Core, o: Options) !void {
+    const format = o.format;
     var lat_buf: [32]u8 = undefined;
-    const lat = try std.fmt.bufPrintSentinel(&lat_buf, "{d}/{d}", .{ latency_frames, format.rate }, 0);
+    const lat = try std.fmt.bufPrintSentinel(&lat_buf, "{d}/{d}", .{ o.latency_frames, format.rate }, 0);
     const props = c.pw_properties_new(
         c.PW_KEY_MEDIA_TYPE,
         "Audio",
         c.PW_KEY_MEDIA_CATEGORY,
-        "Playback",
+        @as([*:0]const u8, switch (o.direction) {
+            .playback => "Playback",
+            .capture => "Capture",
+        }),
         c.PW_KEY_MEDIA_ROLE,
-        "Movie",
+        @as([*:0]const u8, switch (o.direction) {
+            .playback => "Movie",
+            .capture => "Production",
+        }),
         c.PW_KEY_NODE_LATENCY,
         lat.ptr,
         @as(?*anyopaque, null),
     );
-    if (target) |t| _ = c.pw_properties_set(props, c.PW_KEY_TARGET_OBJECT, t.ptr);
-    const s = c.pw_stream_new(core.core, name, props) orelse return error.PipeWire;
+    if (o.target) |t| _ = c.pw_properties_set(props, c.PW_KEY_TARGET_OBJECT, t.ptr);
+    if (o.monitor) _ = c.pw_properties_set(props, c.PW_KEY_STREAM_CAPTURE_SINK, "true");
+    const s = c.pw_stream_new(core.core, o.name, props) orelse return error.PipeWire;
     self.* = .{
         .stream = s,
+        .direction = o.direction,
         .format = format,
-        .ring = try gpa.alloc(f32, @as(usize, ring_frames) * format.channels),
+        .ring = try gpa.alloc(f32, @as(usize, o.ring_frames) * format.channels),
         .gpa = gpa,
     };
     c.pw_stream_add_listener(s, &self.hook, &events, self);
@@ -90,7 +122,11 @@ pub fn init(self: *Stream, gpa: std.mem.Allocator, core: pipewire.Core, name: [:
         .{ .key = c.SPA_FORMAT_AUDIO_channels, .value = .int(@intCast(format.channels)) },
     } });
     var params = [_][*c]const c.struct_spa_pod{pod};
-    const r = c.pw_stream_connect(s, c.SPA_DIRECTION_OUTPUT, c.PW_ID_ANY, c.PW_STREAM_FLAG_AUTOCONNECT | c.PW_STREAM_FLAG_MAP_BUFFERS | c.PW_STREAM_FLAG_INACTIVE, &params, 1);
+    const dir: c.enum_spa_direction = switch (o.direction) {
+        .playback => c.SPA_DIRECTION_OUTPUT,
+        .capture => c.SPA_DIRECTION_INPUT,
+    };
+    const r = c.pw_stream_connect(s, dir, c.PW_ID_ANY, c.PW_STREAM_FLAG_AUTOCONNECT | c.PW_STREAM_FLAG_MAP_BUFFERS | c.PW_STREAM_FLAG_INACTIVE, &params, 1);
     if (r < 0) return error.PipeWireConnect;
 }
 
@@ -181,6 +217,60 @@ fn onState(data: ?*anyopaque, _: c.enum_pw_stream_state, state: c.enum_pw_stream
 
 fn onProcess(data: ?*anyopaque) callconv(.c) void {
     const self: *Stream = @ptrCast(@alignCast(data));
+    switch (self.direction) {
+        .playback => self.processPlayback(),
+        .capture => self.processCapture(),
+    }
+}
+
+/// Capture: PipeWire's frames into the ring, stamped with when they were captured
+/// (cycle time minus the device delay). A full ring drops the oldest frames.
+fn processCapture(self: *Stream) void {
+    const pwb = c.pw_stream_dequeue_buffer(self.stream) orelse return;
+    defer _ = c.pw_stream_queue_buffer(self.stream, pwb);
+    const d = &pwb.*.buffer.*.datas[0];
+    const ch = self.format.channels;
+    const stride = 4 * ch;
+    const frames: u64 = d.chunk.*.size / stride;
+    if (frames == 0 or d.data == null) return;
+    const in: [*]const f32 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(d.data.?)) + d.chunk.*.offset));
+
+    var t: c.struct_pw_time = undefined;
+    _ = c.pw_stream_get_time_n(self.stream, &t, @sizeOf(c.struct_pw_time));
+    const rate_num: i64 = if (t.rate.num == 0) 1 else t.rate.num;
+    const rate_den: i64 = if (t.rate.denom == 0) self.format.rate else t.rate.denom;
+    self.captured = .{ .frame = self.write, .ns = t.now - @divTrunc(t.delay * std.time.ns_per_s * rate_num, rate_den) };
+
+    const cap = self.capacity();
+    if (self.write + frames - self.read > cap) {
+        const drop = self.write + frames - self.read - cap;
+        self.read += drop;
+        self.overflow_frames += drop;
+    }
+    for (0..frames) |i| {
+        const slot = (self.write + i) % cap;
+        @memcpy(self.ring[slot * ch ..][0..ch], in[i * ch ..][0..ch]);
+    }
+    self.write += frames;
+}
+
+/// Capture: take up to `out.len / channels` frames; returns them and the monotonic
+/// time the first one was captured.
+pub fn pull(self: *Stream, out: []f32) struct { samples: []f32, at_ns: i64 } {
+    const ch = self.format.channels;
+    const n = @min(out.len / ch, self.write - self.read);
+    const cap = self.capacity();
+    for (0..n) |i| {
+        const slot = (self.read + i) % cap;
+        @memcpy(out[i * ch ..][0..ch], self.ring[slot * ch ..][0..ch]);
+    }
+    const ref = self.captured orelse return .{ .samples = out[0..0], .at_ns = 0 };
+    const at = ref.ns + @divTrunc((@as(i64, @intCast(self.read)) - @as(i64, @intCast(ref.frame))) * std.time.ns_per_s, self.format.rate);
+    self.read += n;
+    return .{ .samples = out[0 .. n * ch], .at_ns = at };
+}
+
+fn processPlayback(self: *Stream) void {
     const pwb = c.pw_stream_dequeue_buffer(self.stream) orelse return;
     const spa = pwb.*.buffer;
     const d = &spa.*.datas[0];

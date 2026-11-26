@@ -5,6 +5,7 @@ pub const Device = @import("Device.zig");
 pub const Decoder = @import("Decoder.zig");
 pub const Converter = @import("Converter.zig");
 pub const AudioDecoder = @import("AudioDecoder.zig");
+pub const AudioEncoder = @import("AudioEncoder.zig");
 pub const FrameQueue = @import("FrameQueue.zig");
 pub const Mixer = @import("Mixer.zig");
 pub const VideoSource = @import("VideoSource.zig");

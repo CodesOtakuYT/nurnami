@@ -7,3 +7,4 @@
 #include <libswresample/swresample.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
+#include <libavutil/audio_fifo.h>

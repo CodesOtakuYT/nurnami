@@ -17,6 +17,7 @@ const c = @import("c");
 const Device = @import("Device.zig");
 const Decoder = @import("Decoder.zig");
 const Frames = @import("Frames.zig");
+const Output = @import("Output.zig");
 const averr = @import("container").averr;
 const vk = gpu.vk;
 const spirv = @import("spirv");
@@ -45,6 +46,7 @@ pub const Options = struct {
 gpa: std.mem.Allocator,
 ctx: *const gpu.Context,
 codec: *c.AVCodecContext,
+out: Output,
 frames_ref: [*c]c.AVBufferRef,
 pools: std.ArrayList(*c.AVBufferPool) = .empty,
 /// Copies run on the main queue (transfer) with their own recorder.
@@ -87,6 +89,7 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
         .gpa = gpa,
         .ctx = device.ctx,
         .codec = codec,
+        .out = .{ .codec = codec },
         .frames_ref = c.av_hwframe_ctx_alloc(device.hw) orelse return error.OutOfMemory,
         .rec = try gpu.Recorder.init(device.ctx, device.ctx.main),
         .params = c.avcodec_parameters_alloc() orelse return error.OutOfMemory,
@@ -123,6 +126,7 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
 }
 
 pub fn close(self: *Encoder) void {
+    self.out.deinit();
     self.rec.deinit(self.ctx); // waits for our copies
     if (self.rgb_shader) |sh| gpu.Shader.destroy(self.ctx, sh);
     var codec: [*c]c.AVCodecContext = self.codec;
@@ -146,12 +150,11 @@ pub fn encode(self: *Encoder, src: Decoder.Frame) !void {
         var f: [*c]c.AVFrame = dst;
         c.av_frame_free(&f);
     }
-    var r = c.av_hwframe_get_buffer(self.frames_ref, dst, 0);
+    const r = c.av_hwframe_get_buffer(self.frames_ref, dst, 0);
     if (r < 0) return averr("av_hwframe_get_buffer", r);
     try self.copy(src, dst);
     dst.pts = src.av.pts;
-    r = c.avcodec_send_frame(self.codec, dst);
-    if (r < 0) return averr("avcodec_send_frame", r);
+    try self.out.send(dst);
     self.frames_in += 1;
 }
 
@@ -166,7 +169,7 @@ pub fn encodeImage(self: *Encoder, src: *const gpu.Image, wait: ?vk.SemaphoreSub
         var f: [*c]c.AVFrame = dst;
         c.av_frame_free(&f);
     }
-    var r = c.av_hwframe_get_buffer(self.frames_ref, dst, 0);
+    const r = c.av_hwframe_get_buffer(self.frames_ref, dst, 0);
     if (r < 0) return averr("av_hwframe_get_buffer", r);
     const d = Frames.surfaceOf(dst);
     const fc: *c.AVHWFramesContext = @ptrCast(@alignCast(dst.hw_frames_ctx.*.data));
@@ -207,8 +210,7 @@ pub fn encodeImage(self: *Encoder, src: *const gpu.Image, wait: ?vk.SemaphoreSub
     vkfc.unlock_frame.?(fc, d.vkf);
 
     dst.pts = pts;
-    r = c.avcodec_send_frame(self.codec, dst);
-    if (r < 0) return averr("avcodec_send_frame", r);
+    try self.out.send(dst);
     self.frames_in += 1;
     return value;
 }
@@ -220,17 +222,13 @@ pub fn timeline(self: *const Encoder) *const gpu.Timeline {
 
 /// No more frames: the encoder drains what it holds.
 pub fn flush(self: *Encoder) !void {
-    const r = c.avcodec_send_frame(self.codec, null);
-    if (r < 0) return averr("avcodec_send_frame (flush)", r);
+    try self.out.send(null);
 }
 
 /// Next encoded packet into `pkt`; false when the encoder needs more input (or is
 /// drained after `flush`).
 pub fn receive(self: *Encoder, pkt: *c.AVPacket) !bool {
-    const r = c.avcodec_receive_packet(self.codec, pkt);
-    if (r == 0) return true;
-    if (r == c.AVERROR(c.EAGAIN) or r == c.AVERROR_EOF) return false;
-    return averr("avcodec_receive_packet", r);
+    return self.out.receive(pkt);
 }
 
 fn copy(self: *Encoder, src: Decoder.Frame, dst_av: *c.AVFrame) !void {
