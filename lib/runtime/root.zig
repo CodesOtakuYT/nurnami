@@ -291,7 +291,23 @@ pub const Runtime = struct {
             .pointer_axis => |a| if (s.pointer) |l| l.routerFor(s.input).axis(l.views.items, a.axis, a.value),
             .key => |k| if (s.keyboard) |l| l.routerFor(s.input).key(l.views.items, .{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .pressed = k.pressed, .repeat = k.repeat } }),
             .pointer_relative => {},
+            // Files dropped on a window: queued on it for the app (Window.takeDrops).
+            .drop => |d| {
+                const w = if (rt.layerFor(d.surface)) |l| rt.windowOf(l) else null;
+                if (w) |win| {
+                    win.drops.appendSlice(rt.gpa, d.paths) catch @panic("oom");
+                    rt.gpa.free(d.paths);
+                } else wl.Input.freePaths(rt.gpa, d.paths);
+            },
         };
+    }
+
+    /// The window whose tree contains `l`.
+    fn windowOf(rt: *Runtime, l: *Layer) ?*Window {
+        var root = l;
+        while (root.parent) |p| root = p;
+        for (rt.windows.items) |w| if (w.root == root) return w;
+        return null;
     }
 
     fn cursorShape(cu: scene.Cursor) u32 {
@@ -807,6 +823,8 @@ pub const Window = struct {
     root: *Layer,
     /// From the latest applied configure.
     fullscreen: bool = false,
+    /// Files dropped on the window, oldest first, until the app takes them.
+    drops: std.ArrayList([:0]u8) = .empty,
 
     pub fn create(rt: *Runtime, title: [:0]const u8, o: LayerOptions) !*Window {
         try rt.windows.ensureUnusedCapacity(rt.gpa, 1);
@@ -821,6 +839,12 @@ pub const Window = struct {
         return w;
     }
 
+    /// Take the dropped files (owned by the caller: free each path and the slice with
+    /// the runtime's allocator); empty when none.
+    pub fn takeDrops(w: *Window) ![][:0]u8 {
+        return w.drops.toOwnedSlice(w.rt.gpa);
+    }
+
     /// Destroys the window's whole layer tree, including videos/players in it.
     pub fn destroy(w: *Window) void {
         const rt = w.rt;
@@ -830,6 +854,8 @@ pub const Window = struct {
         };
         w.root.device.ctx.device.deviceWaitIdle() catch {};
         w.root.teardown();
+        for (w.drops.items) |p| rt.gpa.free(p);
+        w.drops.deinit(rt.gpa);
         w.wl_window.deinit();
         rt.gpa.destroy(w);
     }

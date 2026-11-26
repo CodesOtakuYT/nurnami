@@ -5,6 +5,7 @@ pub const Display = @import("Display.zig");
 pub const Surface = @import("Surface.zig");
 pub const Window = @import("Window.zig");
 pub const Input = @import("Input.zig");
+pub const DataDevice = @import("DataDevice.zig");
 pub const Color = @import("Color.zig");
 pub const Dmabuf = @import("Dmabuf.zig");
 pub const Output = @import("Output.zig");

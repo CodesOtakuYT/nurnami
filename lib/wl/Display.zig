@@ -27,6 +27,7 @@ pub const Globals = struct {
     zwp_relative_pointer_manager_v1: *c.struct_zwp_relative_pointer_manager_v1,
     zwp_pointer_constraints_v1: *c.struct_zwp_pointer_constraints_v1,
     zwp_text_input_manager_v3: *c.struct_zwp_text_input_manager_v3,
+    wl_data_device_manager: *c.struct_wl_data_device_manager,
 };
 
 /// Bound version per global. Capped at what our pinned XML knows and what we use.
@@ -41,6 +42,7 @@ const versions = .{
     .wp_fifo_manager_v1 = 1,
     .wp_fractional_scale_manager_v1 = 1,
     .wp_cursor_shape_manager_v1 = 1,
+    .wl_data_device_manager = 3,
     .wp_tearing_control_manager_v1 = 1,
     .wp_color_manager_v1 = 1,
     .wp_single_pixel_buffer_manager_v1 = 1,
@@ -120,6 +122,7 @@ pub fn roundtrip(self: *Display) void {
 /// Hook the display fd into the io_uring loop. Call `flush` right before each `loop.run`.
 pub fn attach(self: *Display, loop: *sys.Loop) void {
     self.loop = loop;
+    for (self.seats.items) |s| s.startDataDevice(self.globals.wl_data_device_manager, self.display, loop) catch @panic("oom");
 }
 
 /// Dispatch queued events, take the read intent, flush requests, ensure the fd poll is armed.
@@ -166,6 +169,8 @@ fn onGlobal(data: ?*anyopaque, reg: ?*c.struct_wl_registry, name: u32, iface: [*
         if (version < 9) std.debug.panic("wl: wl_seat v{d} < required v9", .{version});
         const i = Input.create(self.gpa, reg.?, name) catch @panic("oom");
         self.seats.append(self.gpa, i) catch @panic("oom");
+        // Hotplugged after startup: its drag-and-drop device starts now.
+        if (self.loop) |loop| i.startDataDevice(self.globals.wl_data_device_manager, self.display, loop) catch @panic("oom");
         return;
     }
     inline for (global_names, 0..) |field, i| {

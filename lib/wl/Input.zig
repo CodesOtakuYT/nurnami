@@ -10,6 +10,7 @@ const Input = @This();
 const std = @import("std");
 const c = @import("c");
 const listener = @import("listener.zig");
+const DataDevice = @import("DataDevice.zig");
 const sys = @import("sys");
 
 pub const Event = union(enum) {
@@ -19,6 +20,9 @@ pub const Event = union(enum) {
     pointer_axis: struct { axis: u32, value: f32 },
     pointer_relative: struct { dx: f32, dy: f32 },
     focus: struct { surface: *c.struct_wl_surface, keyboard: bool, entered: bool },
+    /// Files dropped on `surface` (owned: the consumer frees each path and the slice
+    /// with the seat's allocator).
+    drop: struct { surface: *c.struct_wl_surface, paths: [][:0]u8 },
 };
 
 gpa: std.mem.Allocator,
@@ -44,6 +48,8 @@ cursor_device: ?*c.struct_wp_cursor_shape_device_v1 = null,
 cursor_shape: u32 = 0,
 /// The held key that repeats, and when it next fires (monotonic ns).
 held: ?struct { code: u32, next_ns: i64 } = null,
+/// Drag-and-drop target (started once the event loop exists).
+data: ?*DataDevice = null,
 
 pub fn create(gpa: std.mem.Allocator, reg: *c.struct_wl_registry, global: u32) !*Input {
     const self = try gpa.create(Input);
@@ -58,6 +64,8 @@ pub fn create(gpa: std.mem.Allocator, reg: *c.struct_wl_registry, global: u32) !
 }
 
 pub fn destroy(self: *Input, gpa: std.mem.Allocator) void {
+    if (self.data) |d| d.destroy();
+    for (self.events.items) |e| if (e == .drop) freePaths(gpa, e.drop.paths);
     self.events.deinit(gpa);
     if (self.cursor_device) |d| c.wp_cursor_shape_device_v1_destroy(d);
     if (self.keyboard) |k| c.wl_keyboard_release(k);
@@ -67,6 +75,21 @@ pub fn destroy(self: *Input, gpa: std.mem.Allocator) void {
     if (self.keymap) |k| c.xkb_keymap_unref(k);
     c.xkb_context_unref(self.xkb);
     gpa.destroy(self);
+}
+
+pub fn startDataDevice(self: *Input, mgr: *c.struct_wl_data_device_manager, display: *c.struct_wl_display, loop: *sys.Loop) !void {
+    if (self.data != null) return;
+    self.data = try DataDevice.create(self.gpa, mgr, self.seat, display, loop, .{ .ctx = self, .drop = onDrop });
+}
+
+fn onDrop(ctx: *anyopaque, surface: *c.struct_wl_surface, paths: [][:0]u8) void {
+    const self: *Input = @ptrCast(@alignCast(ctx));
+    self.push(.{ .drop = .{ .surface = surface, .paths = paths } });
+}
+
+pub fn freePaths(gpa: std.mem.Allocator, paths: [][:0]u8) void {
+    for (paths) |p| gpa.free(p);
+    gpa.free(paths);
 }
 
 /// Show cursor `shape` (WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_*) on the surface the pointer
