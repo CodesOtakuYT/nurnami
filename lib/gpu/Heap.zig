@@ -15,7 +15,21 @@ const SpinLock = @import("sys").SpinLock;
 pub const capacity = 65536;
 pub const sampler_capacity = 64;
 
-pub const Index = enum(u32) { _ };
+/// A descriptor in the heap: the slot shaders index (`slot()`, what goes in push
+/// data) plus a generation, so releasing or reusing a stale index panics instead of
+/// silently pointing at whatever took the slot next.
+pub const Index = enum(u64) {
+    _,
+    pub fn slot(i: Index) u32 {
+        return @truncate(@intFromEnum(i));
+    }
+    fn generation(i: Index) u32 {
+        return @intCast(@intFromEnum(i) >> 32);
+    }
+    fn make(s: u32, g: u32) Index {
+        return @enumFromInt((@as(u64, g) << 32) | s);
+    }
+};
 
 pub const Kind = enum {
     sampled,
@@ -42,6 +56,8 @@ sampler_reserved: u64,
 /// `handles[slot]` is the allocation starting at that slot (release by index).
 slots: sys.RangeAllocator,
 handles: []sys.RangeAllocator.Allocation,
+/// Per slot: bumped on take and release (odd = live).
+generations: []u32,
 gpa: std.mem.Allocator,
 next_sampler: u32 = 0,
 /// Standard samplers, written once at init. Shaders take their index in push data.
@@ -69,6 +85,11 @@ pub fn init(ctx: *const Context, gpa: std.mem.Allocator) !Heap {
         .samplers = ctx.resources.get(.buffer, smp_id),
         .slots = try sys.RangeAllocator.init(gpa, capacity, capacity),
         .handles = try gpa.alloc(sys.RangeAllocator.Allocation, capacity),
+        .generations = blk: {
+            const g = try gpa.alloc(u32, capacity);
+            @memset(g, 0);
+            break :blk g;
+        },
         .gpa = gpa,
         .stride = stride,
         .sampler_stride = sampler_stride,
@@ -104,6 +125,7 @@ pub fn deinit(self: *Heap, ctx: *const Context, gpa: std.mem.Allocator) void {
     _ = gpa;
     self.slots.deinit(self.gpa);
     self.gpa.free(self.handles);
+    self.gpa.free(self.generations);
     ctx.resources.destroy(ctx, .buffer, self.resources_id);
     ctx.resources.destroy(ctx, .buffer, self.samplers_id);
 }
@@ -123,20 +145,22 @@ pub fn plane(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format
     });
 }
 
-fn take(self: *Heap, n: u32) u32 {
+fn take(self: *Heap, n: u32) Index {
     self.lock.lock();
     defer self.lock.unlock();
     const a = self.slots.alloc(n, 1) orelse std.debug.panic("gpu.Heap: {d} descriptor slots in use", .{capacity});
     self.handles[a.offset] = a;
-    return @intCast(a.offset);
+    self.generations[a.offset] +%= 1;
+    return Index.make(@intCast(a.offset), self.generations[a.offset]);
 }
 
 /// A YCbCr image descriptor (view of the whole multi-planar image with the
 /// conversion attached), spanning `Ycbcr.descriptorCount` slots. Sample it only
-/// through a shader created with `.ycbcr` (see Ycbcr.zig). Release with `releaseRun`.
+/// through a shader created with `.ycbcr` (see Ycbcr.zig). `release` frees the run.
 pub fn ycbcr(self: *Heap, ctx: *const Context, img: vk.Image, conv: *const Ycbcr, slots: u32) !Index {
     std.debug.assert(slots >= 1 and slots <= 3);
-    const i = self.take(slots);
+    const idx = self.take(slots);
+    const i = idx.slot();
     // The multi-planar format itself supports only sampling; restrict the view's
     // usage so it doesn't inherit e.g. STORAGE from the (per-plane-usable) image.
     const usage: vk.ImageViewUsageCreateInfo = .{ .p_next = &conv.info, .usage = .{ .sampled = true } };
@@ -153,19 +177,12 @@ pub fn ycbcr(self: *Heap, ctx: *const Context, img: vk.Image, conv: *const Ycbcr
         &.{.{ .type = .sampled_image, .data = .{ .p_image = &info } }},
         &.{.{ .address = self.resources.mapped[i * self.stride ..].ptr, .size = self.stride * slots }},
     );
-    return @enumFromInt(i);
-}
-
-pub fn releaseRun(self: *Heap, gpa: std.mem.Allocator, i: Index, slots: u32) void {
-    _ = gpa;
-    self.lock.lock();
-    defer self.lock.unlock();
-    _ = slots;
-    self.slots.release(self.handles[@intFromEnum(i)]);
+    return idx;
 }
 
 fn view(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format: vk.Format, aspect: vk.ImageAspectFlags) !Index {
-    const i = self.take(1);
+    const idx = self.take(1);
+    const i = idx.slot();
     const info_view: vk.ImageViewCreateInfo = .{
         .image = img,
         .view_type = .@"2d",
@@ -178,11 +195,17 @@ fn view(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format: vk.
         &.{.{ .type = kind.descriptorType(), .data = .{ .p_image = &info } }},
         &.{.{ .address = self.resources.mapped[i * self.stride ..].ptr, .size = self.stride }},
     );
-    return @enumFromInt(i);
+    return idx;
 }
 
-pub fn release(self: *Heap, gpa: std.mem.Allocator, i: Index) void {
-    self.releaseRun(gpa, i, 1);
+/// Free a descriptor (its whole run, for YCbCr). Panics on a stale index.
+pub fn release(self: *Heap, i: Index) void {
+    self.lock.lock();
+    defer self.lock.unlock();
+    const s = i.slot();
+    if (self.generations[s] != i.generation()) std.debug.panic("gpu.Heap: stale descriptor index (slot {d} v{d}, now v{d})", .{ s, i.generation(), self.generations[s] });
+    self.generations[s] +%= 1;
+    self.slots.release(self.handles[s]);
 }
 
 fn sampler(self: *Heap, ctx: *const Context, info: vk.SamplerCreateInfo) !u32 {

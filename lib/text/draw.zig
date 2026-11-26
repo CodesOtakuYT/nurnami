@@ -24,7 +24,7 @@ pub fn run(quads: *gpu.Quads, atlas: *Atlas, font: *const Font, r: Font.Run, x: 
             .rect = .{ @round(x + g.x) + @as(f32, @floatFromInt(e.left)), @round(y + g.y) - @as(f32, @floatFromInt(e.top)), w, h },
             .uv = .{ u / s, v / s, (u + w) / s, (v + h) / s },
             .color = linear,
-            .texture = @intFromEnum(tex.index),
+            .texture = tex.index.slot(),
             .sampler = quads.heap.nearest, // glyphs are rasterized at size: pixel-exact
             .mode = .coverage,
         });

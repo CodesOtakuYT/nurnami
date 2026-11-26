@@ -152,7 +152,7 @@ test "compute shader writes a heap-indexed storage image" {
     heap.bind(cmd);
     Shader.bindCompute(cmd, sh);
     const P = extern struct { target: u32, _pad: u32 = 0, size: [2]u32 };
-    Heap.push(cmd, &P{ .target = @intFromEnum(idx), .size = .{ 16, 16 } });
+    Heap.push(cmd, &P{ .target = idx.slot(), .size = .{ 16, 16 } });
     cmd.dispatch(2, 2, 1);
     try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
 
@@ -253,4 +253,23 @@ test "shader statistics: every registered shader has driver numbers" {
         std.log.info("{s}: subgroup {d}", .{ e.info.name, e.subgroup_size });
         for (e.stats[0..e.n_stats]) |*s| std.log.info("  {s} = {d}", .{ s.label(), s.value });
     }
+}
+
+test "heap descriptors: a reused slot gets a new generation" {
+    const gpa = std.testing.allocator;
+    var single: Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    const img_id = try ctx.resources.createImage(ctx, "test: heap img", .{ .format = .r8_unorm, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .sampled = true } });
+    defer ctx.resources.destroy(ctx, .image, img_id);
+    const img = ctx.resources.get(.image, img_id);
+    const a = try heap.image(ctx, .sampled, img.handle, img.format);
+    heap.release(a);
+    const b = try heap.image(ctx, .sampled, img.handle, img.format);
+    defer heap.release(b);
+    try std.testing.expectEqual(a.slot(), b.slot()); // same slot reused
+    try std.testing.expect(a != b); // a is stale: releasing it would panic
 }

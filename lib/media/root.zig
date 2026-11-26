@@ -203,12 +203,12 @@ test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference
     for (codes, 0..) |v, i| texels[i * 4 ..][0..4].* = .{ @intFromFloat(@round(v * 65535)), @intFromFloat(@round(v * 65535)), @intFromFloat(@round(v * 65535)), 65535 };
     try src.upload(ctx, std.mem.sliceAsBytes(&texels));
     const src_i = try heap.image(ctx, .sampled, src.handle, src.format);
-    defer heap.release(gpa, src_i);
+    defer heap.release(src_i);
     const dst_id = try ctx.resources.createImage(ctx, "media: dst", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = 4, .height = 1 }, .usage = .{ .storage = true } });
     defer ctx.resources.destroy(ctx, .image, dst_id);
     const dst = ctx.resources.get(.image, dst_id);
     const dst_i = try heap.image(ctx, .storage, dst.handle, dst.format);
-    defer heap.release(gpa, dst_i);
+    defer heap.release(dst_i);
 
     const Ref = struct {
         fn pq(e: f64) f64 {

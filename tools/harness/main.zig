@@ -68,15 +68,15 @@ const Diff = struct { bad: u32, max_delta: u32 };
 
 fn gpuDiff(h: *H, got: *const gpu.Image, want: *const gpu.Image, tolerance: u8, shader: gpu.Shader.Ref, result: *gpu.Buffer) !Diff {
     const a = try h.heap.image(h.ctx, .storage, got.handle, got.format);
-    defer h.heap.release(h.gpa, a);
+    defer h.heap.release(a);
     const b = try h.heap.image(h.ctx, .storage, want.handle, want.format);
-    defer h.heap.release(h.gpa, b);
+    defer h.heap.release(b);
     @memset(result.mapped, 0);
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
     gpu.Shader.bindCompute(cmd, shader);
     const Push = extern struct { result: u64, a: u32, b: u32, size: [2]u32, tolerance: u32, a_linear: u32 };
-    gpu.Heap.push(cmd, &Push{ .result = result.address, .a = @intFromEnum(a), .b = @intFromEnum(b), .size = .{ got.extent.width, got.extent.height }, .tolerance = tolerance, .a_linear = @intFromBool(got.format == format) });
+    gpu.Heap.push(cmd, &Push{ .result = result.address, .a = a.slot(), .b = b.slot(), .size = .{ got.extent.width, got.extent.height }, .tolerance = tolerance, .a_linear = @intFromBool(got.format == format) });
     cmd.dispatch((got.extent.width + 7) / 8, (got.extent.height + 7) / 8, 1);
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
     return result.slice(Diff)[0];

@@ -202,7 +202,7 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_p
         defer ctx.resources.destroy(ctx, .image, target_id);
         const target = ctx.resources.get(.image, target_id);
         const dst = try heap.image(ctx, .storage, target.handle, target.format);
-        defer heap.release(gpa, dst);
+        defer heap.release(dst);
         const cmd = try rec.begin(ctx);
         heap.bind(cmd);
         const sync = try conv.record(cmd, &heap, f, dst);

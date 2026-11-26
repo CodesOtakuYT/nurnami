@@ -107,7 +107,7 @@ fn newSurface(pc: *PoolCtx) ![*c]c.AVBufferRef {
 fn freeSurface(opaque_: ?*anyopaque, _: [*c]u8) callconv(.c) void {
     const s: *Surface = @ptrCast(@alignCast(opaque_));
     s.sem.wait(s.ctx, s.vkf.sem_value[0]) catch {};
-    if (s.ycbcr) |y| y.heap.releaseRun(s.gpa, y.index, y.slots);
+    if (s.ycbcr) |y| y.heap.release(y.index);
     s.sem.deinit(s.ctx);
     s.ctx.resources.destroy(s.ctx, .image, s.image_id);
     c.av_free(s.vkf);

@@ -51,7 +51,7 @@ fn texturedTriangle(h: *H) !gpu.ImageId {
     }
     try tex.upload(h.ctx, &checker);
     const tex_i = try heap.image(h.ctx, .sampled, tex.handle, tex.format);
-    defer heap.release(h.gpa, tex_i);
+    defer heap.release(tex_i);
     const smp = heap.nearest;
 
     const Vertex = extern struct { pos: [2]f32, uv: [2]f32, color: [4]f32 };
@@ -74,7 +74,7 @@ fn texturedTriangle(h: *H) !gpu.ImageId {
     gpu.Shader.defaultGraphicsState(cmd, gpu.fullRect(ext));
     gpu.Shader.bindGraphics(cmd, sh);
     const Push = extern struct { vertices: u64, texture: u32, sampler_index: u32 };
-    gpu.Heap.push(cmd, &Push{ .vertices = vb.address, .texture = @intFromEnum(tex_i), .sampler_index = smp });
+    gpu.Heap.push(cmd, &Push{ .vertices = vb.address, .texture = tex_i.slot(), .sampler_index = smp });
     cmd.draw(3, 1, 0, 0);
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
@@ -224,7 +224,7 @@ fn videoCase(comptime clip: []const u8) fn (*H) anyerror!gpu.ImageId {
                 const target_id = try h.encodedTarget(f.width, f.height);
                 const target = h.ctx.resources.get(.image, target_id);
                 const dst = try h.heap.image(h.ctx, .storage, target.handle, target.format);
-                defer h.heap.release(h.gpa, dst);
+                defer h.heap.release(dst);
                 const cmd = try h.rec.begin(h.ctx);
                 h.heap.bind(cmd);
                 const sync = try conv.record(cmd, h.heap, f, dst);
@@ -252,7 +252,7 @@ fn quadsCase(h: *H) !gpu.ImageId {
     const tex = h.ctx.resources.get(.image, tex_id);
     try tex.upload(h.ctx, &[_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 });
     const tex_i = try h.heap.image(h.ctx, .sampled, tex.handle, tex.format);
-    defer h.heap.release(h.gpa, tex_i);
+    defer h.heap.release(tex_i);
 
     var lib = text.Font.Library.init();
     defer lib.deinit();
@@ -266,7 +266,7 @@ fn quadsCase(h: *H) !gpu.ImageId {
     try q.rect(10, 10, 60, 40, .{ 0.9, 0.5, 0.1, 1 }, 0);
     try q.rect(80, 10, 60, 40, .{ 0.2, 0.6, 0.9, 1 }, 12);
     try q.rect(40, 30, 70, 30, .{ 0.5, 0.5, 0.5, 0.5 }, 6); // 50% grey over both
-    try q.add(.{ .rect = .{ 150, 10, 40, 40 }, .color = .{ 1, 1, 1, 1 }, .texture = @intFromEnum(tex_i), .sampler = h.heap.linear, .mode = .image });
+    try q.add(.{ .rect = .{ 150, 10, 40, 40 }, .color = .{ 1, 1, 1, 1 }, .texture = tex_i.slot(), .sampler = h.heap.linear, .mode = .image });
     const run = try font.shape(h.gpa, "quads");
     defer run.deinit(h.gpa);
     try text.draw.run(&q, &atlas, &font, run, 12, 80 + font.ascent(), .{ 1, 1, 1, 1 });

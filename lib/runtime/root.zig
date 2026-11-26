@@ -625,7 +625,7 @@ pub const Layer = struct {
     /// Final teardown of the current swapchain (unmaps). GPU already idle.
     fn dropSwapchain(l: *Layer) void {
         if (l.swapchain) |sc| {
-            if (l.content == .custom) for (l.swapchain_views) |i| l.device.heap.release(l.rt.gpa, i);
+            if (l.content == .custom) for (l.swapchain_views) |i| l.device.heap.release(i);
             sc.deinit(&l.device.ctx, &l.rt.display, &l.rt.loop);
             l.rt.gpa.destroy(sc);
             l.swapchain = null;
@@ -767,7 +767,7 @@ pub const Layer = struct {
     fn retire(l: *Layer) !void {
         const sc = l.swapchain orelse return;
         try l.retired.ensureUnusedCapacity(l.rt.gpa, 1);
-        if (l.content == .custom) for (l.swapchain_views) |i| l.device.heap.release(l.rt.gpa, i);
+        if (l.content == .custom) for (l.swapchain_views) |i| l.device.heap.release(i);
         l.retired.appendAssumeCapacity(sc);
         l.swapchain = null;
     }

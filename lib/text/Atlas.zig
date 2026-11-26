@@ -56,7 +56,7 @@ pub fn init(gpa: std.mem.Allocator) !Atlas {
 
 pub fn deinit(self: *Atlas) void {
     for (self.textures.items) |*t| {
-        t.heap.release(self.gpa, t.index);
+        t.heap.release(t.index);
         t.ctx.resources.destroy(t.ctx, .image, t.image_id);
     }
     self.textures.deinit(self.gpa);

@@ -14,7 +14,7 @@ const Timeline = @import("Timeline.zig");
 
 pub const Item = union(enum) {
     /// Descriptor heap slot(s) (`run` > 1 for multi-slot YCbCr descriptors).
-    heap_slot: struct { heap: *Heap, index: Heap.Index, run: u32 = 1 },
+    heap_slot: struct { heap: *Heap, index: Heap.Index },
     image: Resources.ImageId,
     buffer: Resources.BufferId,
     shader: Resources.ShaderId,
@@ -67,20 +67,20 @@ fn collectBatch(self: *Retire, ctx: *const Context) bool {
             } else i += 1;
         }
     }
-    for (done[0..n]) |*e| free(ctx, self.gpa, &e.item); // outside the lock: frees may take others
+    for (done[0..n]) |*e| free(ctx, &e.item); // outside the lock: frees may take others
     return n == done.len;
 }
 
 /// Shutdown: the device is idle (timelines may already be gone) — free everything.
 pub fn drain(self: *Retire, ctx: *const Context) void {
     ctx.device.deviceWaitIdle() catch {};
-    for (self.entries.items) |*e| free(ctx, self.gpa, &e.item);
+    for (self.entries.items) |*e| free(ctx, &e.item);
     self.entries.deinit(self.gpa);
 }
 
-fn free(ctx: *const Context, gpa: std.mem.Allocator, item: *Item) void {
+fn free(ctx: *const Context, item: *Item) void {
     switch (item.*) {
-        .heap_slot => |h| h.heap.releaseRun(gpa, h.index, h.run),
+        .heap_slot => |h| h.heap.release(h.index),
         .image => |id| ctx.resources.destroy(ctx, .image, id),
         .buffer => |id| ctx.resources.destroy(ctx, .buffer, id),
         .shader => |id| ctx.resources.destroy(ctx, .shader, id),

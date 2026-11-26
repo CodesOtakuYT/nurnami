@@ -72,7 +72,7 @@ pub fn toRgbConfig(self: *ColorConvert, heap: *const Heap, desc: Ycbcr.Desc, usa
 pub fn recordToRgb(cmd: vk.CommandBufferProxy, cfg: *const Config, yuv_slot: Heap.Index, size: [2]u32, dst: Heap.Index) void {
     Shader.bindCompute(cmd, cfg.shader);
     const Push = extern struct { yuv_slot: u32, size: [2]u32, dst: u32 };
-    Heap.push(cmd, &Push{ .yuv_slot = @intFromEnum(yuv_slot), .size = size, .dst = @intFromEnum(dst) });
+    Heap.push(cmd, &Push{ .yuv_slot = yuv_slot.slot(), .size = size, .dst = dst.slot() });
     cmd.dispatch((size[0] + 15) / 16, (size[1] + 7) / 8, 1);
 }
 
@@ -107,9 +107,9 @@ pub fn recordFromRgb(self: *ColorConvert, cmd: vk.CommandBufferProxy, src: Heap.
     const Push = extern struct { size: [2]u32, src: u32, y: u32, uv: u32, kr: f32, kb: f32, full: u32, depth: u32, out_scale: f32, in_tf: u32, out_tf: u32, lmin: f32, lmax: f32 };
     Heap.push(cmd, &Push{
         .size = size,
-        .src = @intFromEnum(src),
-        .y = @intFromEnum(y_plane),
-        .uv = @intFromEnum(uv_plane),
+        .src = src.slot(),
+        .y = y_plane.slot(),
+        .uv = uv_plane.slot(),
         .kr = k.kr,
         .kb = k.kb,
         .full = @intFromBool(p.yuv.range == .full),
@@ -161,11 +161,11 @@ test "RGB → Y'CbCr codes: BT.709 limited 8-bit (NV12) and BT.2020 limited 10-b
         const dst = ctx.resources.get(.image, dst_id);
         const pf = planeFormats(cs.depth);
         const s_i = try heap.image(ctx, .sampled, src.handle, src.format);
-        defer heap.release(gpa, s_i);
+        defer heap.release(s_i);
         const y_i = try heap.plane(ctx, .storage, dst.handle, pf[0], 0);
-        defer heap.release(gpa, y_i);
+        defer heap.release(y_i);
         const uv_i = try heap.plane(ctx, .storage, dst.handle, pf[1], 1);
-        defer heap.release(gpa, uv_i);
+        defer heap.release(uv_i);
         const bpp: u64 = if (cs.depth == 8) 1 else 2;
         const out_id = try ctx.resources.createBuffer(ctx, "gpu: out", 16 * bpp + 4 * 2 * bpp);
         defer ctx.resources.destroy(ctx, .buffer, out_id);

@@ -30,9 +30,9 @@ pub fn record(self: *const Mixer, cmd: vk.CommandBufferProxy, mix: FrameQueue.Mi
     const lum = space.luminance();
     gpu.Heap.push(cmd, &Push{
         .size = .{ size.width, size.height },
-        .a = @intFromEnum(frames[mix.ids[0]]),
-        .b = @intFromEnum(frames[mix.ids[if (mix.count == 2) 1 else 0]]),
-        .dst = @intFromEnum(dst),
+        .a = frames[mix.ids[0]].slot(),
+        .b = frames[mix.ids[if (mix.count == 2) 1 else 0]].slot(),
+        .dst = dst.slot(),
         .wa = mix.weights[0],
         .wb = if (mix.count == 2) mix.weights[1] else 0,
         .tf = @intFromEnum(space.transfer),

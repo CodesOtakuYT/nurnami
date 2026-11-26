@@ -52,7 +52,7 @@ pub fn record(self: *Converter, cmd: vk.CommandBufferProxy, heap: *gpu.Heap, f: 
     vkfc.lock_frame.?(f.frames_ctx, s.vkf);
 
     if (s.ycbcr == null or s.ycbcr.?.conversion != &cfg.ycbcr) {
-        if (s.ycbcr) |old| old.heap.releaseRun(s.gpa, old.index, old.slots);
+        if (s.ycbcr) |old| old.heap.release(old.index);
         s.ycbcr = .{ .heap = heap, .index = try heap.ycbcr(self.ctx, s.image.handle, &cfg.ycbcr, cfg.slots), .slots = cfg.slots, .conversion = &cfg.ycbcr };
     }
 

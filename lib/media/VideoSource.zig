@@ -121,8 +121,8 @@ pub fn destroy(s: *VideoSource) void {
     s.thread.join();
     s.ctx.device.deviceWaitIdle() catch {};
     if (s.extent.width != 0) for (&s.pool) |*p| {
-        s.heap.release(s.gpa, p.sampled);
-        s.heap.release(s.gpa, p.storage);
+        s.heap.release(p.sampled);
+        s.heap.release(p.storage);
         s.ctx.resources.destroy(s.ctx, .image, p.image_id);
     };
     s.rec.deinit(s.ctx);
