@@ -59,14 +59,14 @@ pub fn init(ctx: *const Context, gpa: std.mem.Allocator) !Heap {
     // Embedded (YCbCr) samplers are in use, so reserve the larger range.
     const sampler_reserved = std.mem.alignForward(u64, p.min_sampler_heap_reserved_range_with_embedded, p.sampler_heap_alignment);
     const res_id = try ctx.resources.createBufferIn(ctx, "descriptor heap: resources", .descriptor_heap, stride * capacity + reserved, p.resource_heap_alignment);
-    errdefer ctx.resources.destroyBuffer(ctx, res_id);
+    errdefer ctx.resources.destroy(ctx, .buffer, res_id);
     const smp_id = try ctx.resources.createBufferIn(ctx, "descriptor heap: samplers", .descriptor_heap, sampler_stride * sampler_capacity + sampler_reserved, p.sampler_heap_alignment);
-    errdefer ctx.resources.destroyBuffer(ctx, smp_id);
+    errdefer ctx.resources.destroy(ctx, .buffer, smp_id);
     var self: Heap = .{
         .resources_id = res_id,
         .samplers_id = smp_id,
-        .resources = ctx.resources.buffer(res_id),
-        .samplers = ctx.resources.buffer(smp_id),
+        .resources = ctx.resources.get(.buffer, res_id),
+        .samplers = ctx.resources.get(.buffer, smp_id),
         .slots = try sys.RangeAllocator.init(gpa, capacity, capacity),
         .handles = try gpa.alloc(sys.RangeAllocator.Allocation, capacity),
         .gpa = gpa,
@@ -104,8 +104,8 @@ pub fn deinit(self: *Heap, ctx: *const Context, gpa: std.mem.Allocator) void {
     _ = gpa;
     self.slots.deinit(self.gpa);
     self.gpa.free(self.handles);
-    ctx.resources.destroyBuffer(ctx, self.resources_id);
-    ctx.resources.destroyBuffer(ctx, self.samplers_id);
+    ctx.resources.destroy(ctx, .buffer, self.resources_id);
+    ctx.resources.destroy(ctx, .buffer, self.samplers_id);
 }
 
 /// Write an image view descriptor (layout GENERAL) and return its heap index.

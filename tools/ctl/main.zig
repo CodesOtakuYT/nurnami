@@ -119,7 +119,7 @@ pub fn main(init: std.process.Init) !u8 {
 
 /// Create every embedded shader of `M` (pairs .vert with its .frag) on `ctx`; the
 /// registry captures their statistics. Returns the handles to destroy.
-fn createAll(comptime M: type, ctx: *const gpu.Context, heap: *const gpu.Heap, ycbcr: *const gpu.Ycbcr, out: *std.ArrayList(vk.ShaderEXT), gpa: std.mem.Allocator) !void {
+fn createAll(comptime M: type, ctx: *const gpu.Context, heap: *const gpu.Heap, ycbcr: *const gpu.Ycbcr, out: *std.ArrayList(gpu.Shader.Ref), gpa: std.mem.Allocator) !void {
     inline for (M.all) |S| switch (@as(gpu.Shader.Stage, S.stage)) {
         .compute => try out.append(gpa, if (comptime std.mem.eql(u8, S.name, "yuv_to_rgba.comp"))
             try gpu.Shader.createWith(ctx, S, .{ .ycbcr = ycbcr, .heap_stride = @intCast(heap.stride) })
@@ -144,13 +144,13 @@ fn shaders(gpa: std.mem.Allocator) !void {
     var ycbcr: gpu.Ycbcr = undefined;
     try ycbcr.init(ctx, .{ .format = .g8_b8r8_2plane_420_unorm, .model = .bt709, .full_range = false, .x_chroma = .midpoint, .y_chroma = .midpoint });
     defer ycbcr.deinit(ctx);
-    var handles: std.ArrayList(vk.ShaderEXT) = .empty;
+    var handles: std.ArrayList(gpu.Shader.Ref) = .empty;
     defer handles.deinit(gpa);
     defer for (handles.items) |h| gpu.Shader.destroy(ctx, h);
     try createAll(gpu.spirv, ctx, &heap, &ycbcr, &handles, gpa);
     try createAll(media.spirv, ctx, &heap, &ycbcr, &handles, gpa);
 
-    const all = try ctx.shaders.snapshot(gpa);
+    const all = try ctx.resources.shaders(gpa);
     defer gpa.free(all);
     std.debug.print("{s}\n", .{ctx.name()});
     for (all) |e| {
@@ -199,8 +199,8 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_p
         if (n != want) continue;
         std.debug.print("frame {d}: {d}x{d} pts {d} ns, {t} {s} range, {d}-bit, image {t}\n", .{ n, f.width, f.height, f.pts_ns, f.color.matrix, if (f.color.full_range) "full" else "limited", f.color.bit_depth, f.surface.image.format });
         const target_id = try ctx.resources.createImage(ctx, "ctl: target", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = f.width, .height = f.height }, .usage = .{ .storage = true } });
-        defer ctx.resources.destroyImage(ctx, target_id);
-        const target = ctx.resources.image(target_id);
+        defer ctx.resources.destroy(ctx, .image, target_id);
+        const target = ctx.resources.get(.image, target_id);
         const dst = try heap.image(ctx, .storage, target.handle, target.format);
         defer heap.release(gpa, dst);
         const cmd = try rec.begin(ctx);

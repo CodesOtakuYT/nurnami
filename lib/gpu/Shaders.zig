@@ -1,4 +1,4 @@
-//! The registry of live shaders: what each one is (name, stage, code) and what the
+//! What a shader is (name, stage, code) and what the
 //! driver made of it (VK_KHR_pipeline_executable_properties: registers, shared and
 //! local memory, spills, instruction counts — whatever the driver reports).
 //!
@@ -7,13 +7,11 @@
 //! CAPTURE_STATISTICS, read, and destroyed. Machine code for a pipeline and a shader
 //! object can differ slightly; this is the driver's best equivalent.
 //!
-//! Statistics are computed when a shader is registered (once per distinct shader;
-//! ycbcr variants are separate entries). Owned by `Context` (`ctx.shaders`);
-//! thread-safe.
+//! Statistics are computed when a shader is created (gpu.Shader), and kept with it
+//! in the registry (`ctx.resources`, kind `.shader`).
 const Shaders = @This();
 const std = @import("std");
 const vk = @import("vulkan");
-const sys = @import("sys");
 const Context = @import("Context.zig");
 const Shader = @import("Shader.zig");
 const Ycbcr = @import("Ycbcr.zig");
@@ -64,57 +62,9 @@ pub const Entry = struct {
     }
 };
 
-gpa: std.mem.Allocator,
-entries: std.ArrayList(Entry) = .empty,
-lock: sys.SpinLock = .{},
-
-pub fn init(gpa: std.mem.Allocator) Shaders {
-    return .{ .gpa = gpa };
-}
-
-pub fn deinit(self: *Shaders) void {
-    for (self.entries.items) |e| log.err("leaked shader '{s}'", .{e.info.name});
-    std.debug.assert(self.entries.items.len == 0);
-    self.entries.deinit(self.gpa);
-}
-
-pub fn register(self: *Shaders, ctx: *const Context, handle: vk.ShaderEXT, info: Info) void {
-    var e: Entry = .{ .handle = handle, .info = info };
-    capture(ctx, &e) catch |err| log.err("shader statistics for '{s}': {t}", .{ info.name, err });
-    self.lock.lock();
-    defer self.lock.unlock();
-    self.entries.append(self.gpa, e) catch @panic("oom");
-}
-
-pub fn unregister(self: *Shaders, handle: vk.ShaderEXT) void {
-    self.lock.lock();
-    defer self.lock.unlock();
-    for (self.entries.items, 0..) |e, i| if (e.handle == handle) {
-        _ = self.entries.swapRemove(i);
-        return;
-    };
-    std.debug.panic("gpu.Shaders: unregistering an unknown shader", .{});
-}
-
-/// A copy of every entry (for display), sorted by name.
-pub fn snapshot(self: *Shaders, gpa: std.mem.Allocator) ![]Entry {
-    self.lock.lock();
-    const out = gpa.dupe(Entry, self.entries.items) catch |e| {
-        self.lock.unlock();
-        return e;
-    };
-    self.lock.unlock();
-    std.mem.sort(Entry, out, {}, struct {
-        fn lt(_: void, a: Entry, b: Entry) bool {
-            return std.mem.lessThan(u8, a.info.name, b.info.name);
-        }
-    }.lt);
-    return out;
-}
-
 /// Compile `e.info` into a statistics-capturing pipeline, keep the executable of
 /// `e.info.stage`.
-fn capture(ctx: *const Context, e: *Entry) !void {
+pub fn capture(ctx: *const Context, e: *Entry) !void {
     const info = e.info;
     var flags2: vk.PipelineCreateFlags2CreateInfo = .{ .flags = .{ .capture_statistics_khr = true, .descriptor_heap_ext = true } };
     var m: vk.DescriptorSetAndBindingMappingEXT = undefined;

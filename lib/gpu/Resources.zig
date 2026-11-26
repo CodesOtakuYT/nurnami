@@ -1,32 +1,70 @@
-//! The one registry of GPU resources: every image and buffer lives here and is
-//! named by a typed, generational id (`ImageId`, `BufferId`) — stale ids are
-//! caught, never aliased. Owners keep ids; `image(id)` / `buffer(id)` give a pointer
-//! that stays valid until the resource is destroyed. Destruction is immediate
-//! (`destroy*`) or after the GPU is done (`ctx.retire.after(..., .{ .image = id })`).
-//! At context teardown, anything still live is reported by label and id (a leak).
+//! The one registry of GPU objects: every Vulkan object we create — images,
+//! buffers, shaders, semaphores, YCbCr conversions, command pools — lives here,
+//! named by a typed generational id (`Id(.image)`, `Id(.shader)`, …): a stale id is
+//! caught, never aliased; ids of different kinds don't mix.
+//!
+//! Owners keep ids. Wrappers (Timeline, Recorder, Ycbcr, …) create their Vulkan
+//! object, `add` it here, and keep the id (plus the handle value for hot paths);
+//! destruction always comes back here — `destroy` now, or `ctx.retire.after` once
+//! the GPU is done — so every kind is freed the same way, counted the same way, and
+//! reported by label if leaked at teardown.
+//!
+//! (Image views live and die with their image; buffer memory ranges are the
+//! arena's. Descriptor-heap slots are generation-checked by `gpu.Heap`.)
 //!
 //! Owned by `Context` (`ctx.resources`); thread-safe.
 const Resources = @This();
 const std = @import("std");
+const vk = @import("vulkan");
 const sys = @import("sys");
 const Context = @import("Context.zig");
 const Image = @import("Image.zig");
 const Buffer = @import("Buffer.zig");
 const Arena = @import("Arena.zig");
+const Shaders = @import("Shaders.zig");
 const log = std.log.scoped(.gpu);
+
+pub const Kind = enum { image, buffer, shader, timeline, semaphore, ycbcr, command_pool };
+
+/// What the registry holds for each kind.
+pub fn Value(comptime k: Kind) type {
+    return switch (k) {
+        .image => Image,
+        .buffer => Buffer,
+        .shader => Shaders.Entry,
+        .timeline, .semaphore => vk.Semaphore,
+        .ycbcr => vk.SamplerYcbcrConversion,
+        .command_pool => vk.CommandPool,
+    };
+}
 
 fn Entry(comptime T: type) type {
     return struct { value: T, label: []const u8 };
 }
 
-const Images = sys.SlotMap(Entry(Image));
-const Buffers = sys.SlotMap(Entry(Buffer));
-pub const ImageId = Images.Id;
-pub const BufferId = Buffers.Id;
+fn Map(comptime k: Kind) type {
+    return sys.SlotMap(Entry(Value(k)));
+}
+
+/// The id type of kind `k`.
+pub fn Id(comptime k: Kind) type {
+    return Map(k).Id;
+}
+
+pub const ImageId = Id(.image);
+pub const BufferId = Id(.buffer);
+pub const ShaderId = Id(.shader);
 
 gpa: std.mem.Allocator,
-images: Images = .{},
-buffers: Buffers = .{},
+maps: struct {
+    image: Map(.image) = .{},
+    buffer: Map(.buffer) = .{},
+    shader: Map(.shader) = .{},
+    timeline: Map(.timeline) = .{},
+    semaphore: Map(.semaphore) = .{},
+    ycbcr: Map(.ycbcr) = .{},
+    command_pool: Map(.command_pool) = .{},
+} = .{},
 lock: sys.SpinLock = .{},
 /// Device memory behind live images; bytes of live buffers.
 image_bytes: u64 = 0,
@@ -36,39 +74,92 @@ pub fn init(gpa: std.mem.Allocator) Resources {
     return .{ .gpa = gpa };
 }
 
-/// Every resource must be gone (after `retire.drain`); leftovers are reported, then
-/// freed.
-pub fn deinit(self: *Resources, ctx: *const Context) void {
-    var leaked = false;
-    var it = self.images.iterator();
-    while (it.next()) |e| {
-        log.err("leaked image {f} '{s}' ({d}x{d} {t})", .{ e.id, e.value.label, e.value.value.extent.width, e.value.value.extent.height, e.value.value.format });
-        e.value.value.deinit(ctx);
-        leaked = true;
-    }
-    var bt = self.buffers.iterator();
-    while (bt.next()) |e| {
-        log.err("leaked buffer {f} '{s}' ({d} bytes)", .{ e.id, e.value.label, e.value.value.size });
-        e.value.value.deinit(ctx);
-        leaked = true;
-    }
-    self.images.deinit(self.gpa);
-    self.buffers.deinit(self.gpa);
-    std.debug.assert(!leaked);
+fn map(self: *Resources, comptime k: Kind) *Map(k) {
+    return &@field(self.maps, @tagName(k));
 }
 
-/// A new image; `label` (static) names it in leak reports and debugging.
-pub fn createImage(self: *Resources, ctx: *const Context, label: []const u8, desc: Image.Desc) !ImageId {
-    var img = try Image.create(ctx, desc);
-    errdefer img.deinit(ctx);
+/// Every object must be gone (after `retire.drain`); leftovers are reported by kind,
+/// label and id, freed, and fail the assertion.
+pub fn deinit(self: *Resources, ctx: *const Context) void {
+    var leaked: usize = 0;
+    inline for (comptime std.meta.tags(Kind)) |k| {
+        const m = self.map(k);
+        var it = m.iterator();
+        while (it.next()) |e| {
+            log.err("leaked {t} {f} '{s}'", .{ k, e.id, e.value.label });
+            free(k, ctx, &e.value.value);
+            leaked += 1;
+        }
+        m.deinit(self.gpa);
+    }
+    std.debug.assert(leaked == 0);
+}
+
+fn free(comptime k: Kind, ctx: *const Context, v: *Value(k)) void {
+    switch (k) {
+        .image => v.deinit(ctx),
+        .buffer => v.deinit(ctx),
+        .shader => ctx.device.destroyShaderEXT(v.handle, null),
+        .timeline, .semaphore => ctx.device.destroySemaphore(v.*, null),
+        .ycbcr => ctx.device.destroySamplerYcbcrConversion(v.*, null),
+        .command_pool => ctx.device.destroyCommandPool(v.*, null),
+    }
+}
+
+/// Register a created object; `label` (static) names it in leak reports and the
+/// debug overlay.
+pub fn add(self: *Resources, comptime k: Kind, label: []const u8, value: Value(k)) !Id(k) {
     self.lock.lock();
     defer self.lock.unlock();
-    const id = try self.images.insert(self.gpa, .{ .value = img, .label = label });
-    self.image_bytes += img.allocation.size;
+    const id = try self.map(k).insert(self.gpa, .{ .value = value, .label = label });
+    switch (k) {
+        .image => self.image_bytes += value.allocation.size,
+        .buffer => self.buffer_bytes += value.size,
+        else => {},
+    }
     return id;
 }
 
-/// Mapped storage buffer (see Buffer.init).
+/// The object; the pointer stays valid until it is destroyed. Panics on a stale id.
+pub fn get(self: *Resources, comptime k: Kind, id: Id(k)) *Value(k) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    return &self.map(k).get(id).value;
+}
+
+/// Null if `id` was destroyed (its generation moved on).
+pub fn tryGet(self: *Resources, comptime k: Kind, id: Id(k)) ?*Value(k) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    const e = self.map(k).tryGet(id) orelse return null;
+    return &e.value;
+}
+
+/// Destroy now (the GPU no longer uses it). The id, and every copy, goes stale.
+pub fn destroy(self: *Resources, ctx: *const Context, comptime k: Kind, id: Id(k)) void {
+    var e = blk: {
+        self.lock.lock();
+        defer self.lock.unlock();
+        const e = self.map(k).remove(id);
+        switch (k) {
+            .image => self.image_bytes -= e.value.allocation.size,
+            .buffer => self.buffer_bytes -= e.value.size,
+            else => {},
+        }
+        break :blk e;
+    };
+    free(k, ctx, &e.value);
+}
+
+// ── constructors for the kinds built from a description ──
+
+pub fn createImage(self: *Resources, ctx: *const Context, label: []const u8, desc: Image.Desc) !ImageId {
+    var img = try Image.create(ctx, desc);
+    errdefer img.deinit(ctx);
+    return self.add(.image, label, img);
+}
+
+/// Mapped storage buffer.
 pub fn createBuffer(self: *Resources, ctx: *const Context, label: []const u8, size: u64) !BufferId {
     return self.createBufferIn(ctx, label, .storage, size, 256);
 }
@@ -81,53 +172,41 @@ pub fn createDeviceBuffer(self: *Resources, ctx: *const Context, label: []const 
 pub fn createBufferIn(self: *Resources, ctx: *const Context, label: []const u8, class: Arena.Class, size: u64, alignment: u64) !BufferId {
     var b = try Buffer.init(ctx, class, size, alignment);
     errdefer b.deinit(ctx);
-    self.lock.lock();
-    defer self.lock.unlock();
-    const id = try self.buffers.insert(self.gpa, .{ .value = b, .label = label });
-    self.buffer_bytes += b.size;
-    return id;
+    return self.add(.buffer, label, b);
 }
 
-pub fn image(self: *Resources, id: ImageId) *Image {
-    self.lock.lock();
-    defer self.lock.unlock();
-    return &self.images.get(id).value;
-}
+// ── views ──
 
-pub fn buffer(self: *Resources, id: BufferId) *Buffer {
-    self.lock.lock();
-    defer self.lock.unlock();
-    return &self.buffers.get(id).value;
-}
-
-/// Destroy now (the GPU no longer uses it).
-pub fn destroyImage(self: *Resources, ctx: *const Context, id: ImageId) void {
-    var e = blk: {
-        self.lock.lock();
-        defer self.lock.unlock();
-        const e = self.images.remove(id);
-        self.image_bytes -= e.value.allocation.size;
-        break :blk e;
-    };
-    e.value.deinit(ctx);
-}
-
-pub fn destroyBuffer(self: *Resources, ctx: *const Context, id: BufferId) void {
-    var e = blk: {
-        self.lock.lock();
-        defer self.lock.unlock();
-        const e = self.buffers.remove(id);
-        self.buffer_bytes -= e.value.size;
-        break :blk e;
-    };
-    e.value.deinit(ctx);
-}
-
-/// Live counts (debug overlay, tests).
-pub const Counts = struct { images: u32, buffers: u32, image_bytes: u64, buffer_bytes: u64 };
+pub const Counts = struct {
+    live: std.EnumArray(Kind, u32),
+    image_bytes: u64,
+    buffer_bytes: u64,
+};
 
 pub fn counts(self: *Resources) Counts {
     self.lock.lock();
     defer self.lock.unlock();
-    return .{ .images = self.images.count(), .buffers = self.buffers.count(), .image_bytes = self.image_bytes, .buffer_bytes = self.buffer_bytes };
+    var live: std.EnumArray(Kind, u32) = .initFill(0);
+    inline for (comptime std.meta.tags(Kind)) |k| live.set(k, self.map(k).count());
+    return .{ .live = live, .image_bytes = self.image_bytes, .buffer_bytes = self.buffer_bytes };
+}
+
+/// A copy of every live shader (with driver statistics), sorted by name.
+pub fn shaders(self: *Resources, gpa: std.mem.Allocator) ![]Shaders.Entry {
+    self.lock.lock();
+    const m = self.map(.shader);
+    const out = gpa.alloc(Shaders.Entry, m.count()) catch |e| {
+        self.lock.unlock();
+        return e;
+    };
+    var it = m.iterator();
+    var i: usize = 0;
+    while (it.next()) |e| : (i += 1) out[i] = e.value.value;
+    self.lock.unlock();
+    std.mem.sort(Shaders.Entry, out, {}, struct {
+        fn lt(_: void, a: Shaders.Entry, b: Shaders.Entry) bool {
+            return std.mem.lessThan(u8, a.info.name, b.info.name);
+        }
+    }.lt);
+    return out;
 }

@@ -17,7 +17,7 @@ pub const Item = union(enum) {
     heap_slot: struct { heap: *Heap, index: Heap.Index, run: u32 = 1 },
     image: Resources.ImageId,
     buffer: Resources.BufferId,
-    shader: vk.ShaderEXT,
+    shader: Resources.ShaderId,
 };
 
 const Entry = struct { semaphore: vk.Semaphore, value: u64, item: Item };
@@ -81,8 +81,8 @@ pub fn drain(self: *Retire, ctx: *const Context) void {
 fn free(ctx: *const Context, gpa: std.mem.Allocator, item: *Item) void {
     switch (item.*) {
         .heap_slot => |h| h.heap.releaseRun(gpa, h.index, h.run),
-        .image => |id| ctx.resources.destroyImage(ctx, id),
-        .buffer => |id| ctx.resources.destroyBuffer(ctx, id),
-        .shader => |sh| @import("Shader.zig").destroy(ctx, sh),
+        .image => |id| ctx.resources.destroy(ctx, .image, id),
+        .buffer => |id| ctx.resources.destroy(ctx, .buffer, id),
+        .shader => |id| ctx.resources.destroy(ctx, .shader, id),
     }
 }

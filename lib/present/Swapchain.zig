@@ -57,7 +57,7 @@ pub fn init(self: *Swapchain, gpa: std.mem.Allocator, ctx: *const gpu.Context, d
             .usage = .{ .color_attachment = true, .storage = true, .transfer_dst = true },
             .tiling = .{ .dmabuf = mods },
         });
-        img.* = ctx.resources.image(id.*);
+        img.* = ctx.resources.get(.image, id.*);
         try buf.init(ctx, d, loop, drm, img.*);
     }
 }
@@ -94,7 +94,7 @@ pub fn destroyReleased(self: *Swapchain, ctx: *const gpu.Context) void {
 fn free(self: *Swapchain, ctx: *const gpu.Context) void {
     for (self.image_ids, &self.buffers) |id, *buf| {
         buf.deinit(ctx);
-        ctx.resources.destroyImage(ctx, id);
+        ctx.resources.destroy(ctx, .image, id);
     }
 }
 

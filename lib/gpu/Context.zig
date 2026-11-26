@@ -10,7 +10,6 @@ const Memory = @import("Memory.zig");
 const Retire = @import("Retire.zig");
 const Arena = @import("Arena.zig");
 const Resources = @import("Resources.zig");
-const Shaders = @import("Shaders.zig");
 
 
 pub const Queue = struct {
@@ -31,8 +30,7 @@ retire: *Retire,
 arena: *Arena,
 /// Every image and buffer, by id (gpu.Resources).
 resources: *Resources,
-/// Every live shader and its driver statistics (gpu.Shaders).
-shaders: *Shaders,
+
 
 /// graphics + compute + transfer
 main: Queue,
@@ -103,8 +101,6 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
     self.arena.* = Arena.init(gpa);
     self.resources = try gpa.create(Resources);
     self.resources.* = Resources.init(gpa);
-    self.shaders = try gpa.create(Shaders);
-    self.shaders.* = Shaders.init(gpa);
 
 
     self.main = self.queue(fams[0]);
@@ -160,8 +156,7 @@ pub fn deinit(self: *Context, gpa: std.mem.Allocator) void {
     gpa.destroy(self.retire);
     self.resources.deinit(self); // reports leaks
     gpa.destroy(self.resources);
-    self.shaders.deinit();
-    gpa.destroy(self.shaders);
+
 
     self.arena.deinit(self);
     gpa.destroy(self.arena);

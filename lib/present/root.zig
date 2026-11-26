@@ -113,12 +113,12 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
     var bufs: [2]Buffer = undefined;
     for (&ids, &imgs, &bufs) |*id, *img, *buf| {
         id.* = try ctx.resources.createImage(ctx, "present test: producer image", .{ .format = .b8g8r8a8_unorm, .extent = .{ .width = 256, .height = 144 }, .usage = .{ .transfer_dst = true }, .tiling = .{ .dmabuf = mods } });
-        img.* = ctx.resources.image(id.*);
+        img.* = ctx.resources.get(.image, id.*);
         try buf.init(ctx, &e.d, &e.loop, e.drm, img.*);
     }
-    var done = try gpu.SyncFileSemaphore.init(ctx);
+    var done = try gpu.SyncFileSemaphore.init(ctx, "present test: done");
     defer done.deinit(ctx);
-    var free = try gpu.SyncFileSemaphore.init(ctx);
+    var free = try gpu.SyncFileSemaphore.init(ctx, "present test: free");
     defer free.deinit(ctx);
 
     for (0..6) |i| {
@@ -152,6 +152,6 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
     for (&bufs) |*b| while (b.pending) e.pump();
     for (ids, &bufs) |id, *buf| {
         buf.deinit(ctx);
-        ctx.resources.destroyImage(ctx, id);
+        ctx.resources.destroy(ctx, .image, id);
     }
 }

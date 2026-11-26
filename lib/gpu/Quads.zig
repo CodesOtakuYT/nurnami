@@ -34,8 +34,8 @@ pub const Quad = extern struct {
 
 ctx: *const Context,
 heap: *Heap,
-vs: vk.ShaderEXT,
-fs: vk.ShaderEXT,
+vs: Shader.Ref,
+fs: Shader.Ref,
 gpa: std.mem.Allocator,
 pending: std.ArrayList(Quad) = .empty,
 
@@ -70,7 +70,7 @@ pub fn draw(self: *Quads, cmd: vk.CommandBufferProxy, rec: *Recorder, area: vk.R
     @memcpy(chunk.mapped, std.mem.sliceAsBytes(self.pending.items));
     Shader.defaultGraphicsState(cmd, area);
     cmd.setColorBlendEnableEXT(0, &.{.true});
-    Shader.bindGraphics(cmd, self.vs, self.fs);
+    Shader.bindGraphics(cmd, .{ .vs = self.vs, .fs = self.fs });
     const Push = extern struct { quads: u64, target_size: [2]f32 };
     Heap.push(cmd, &Push{ .quads = chunk.address, .target_size = .{ @floatFromInt(area.extent.width), @floatFromInt(area.extent.height) } });
     cmd.draw(6, @intCast(n), 0, 0);

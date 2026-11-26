@@ -3,17 +3,22 @@
 const Timeline = @This();
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
+const Resources = @import("Resources.zig");
 
+id: Resources.Id(.timeline),
 semaphore: vk.Semaphore,
 value: u64 = 0,
 
-pub fn init(ctx: *const Context) !Timeline {
+/// `label` (static) names it in the registry.
+pub fn init(ctx: *const Context, label: []const u8) !Timeline {
     const ti: vk.SemaphoreTypeCreateInfo = .{ .semaphore_type = .timeline, .initial_value = 0 };
-    return .{ .semaphore = try ctx.device.createSemaphore(&.{ .p_next = &ti }, null) };
+    const sem = try ctx.device.createSemaphore(&.{ .p_next = &ti }, null);
+    errdefer ctx.device.destroySemaphore(sem, null);
+    return .{ .id = try ctx.resources.add(.timeline, label, sem), .semaphore = sem };
 }
 
 pub fn deinit(self: *Timeline, ctx: *const Context) void {
-    ctx.device.destroySemaphore(self.semaphore, null);
+    ctx.resources.destroy(ctx, .timeline, self.id);
 }
 
 /// Highest value the GPU has reached.

@@ -163,7 +163,7 @@ const Dbg = struct {
             d.rate_at = now;
             const dev = vs.device;
             d.gpu = .{ .ctx = dev.ctx.stats(), .heap = dev.heap.stats(), .ring = dev.rec.ringStats(), .decode_ring = vs.source.rec.ringStats() };
-            if (dev.ctx.shaders.snapshot(p.rt.gpa)) |all| {
+            if (dev.ctx.resources.shaders(p.rt.gpa)) |all| {
                 defer p.rt.gpa.free(all);
                 const n = @min(all.len, d.gpu.?.shaders.len);
                 @memcpy(d.gpu.?.shaders[0..n], all[0..n]);
@@ -674,8 +674,11 @@ const App = struct {
                 y += 18;
             }
             // the registry and the removal queue
+            const live = c.resources.live;
             d.label(8, y, white, "resources", .{});
-            d.label(bar_x, y, white, "{d} images {d:.0}M   {d} buffers {d:.1}M   {d} retiring", .{ c.resources.images, MiB(c.resources.image_bytes), c.resources.buffers, MiB(c.resources.buffer_bytes), c.retire_pending });
+            d.label(bar_x, y, white, "{d} images {d:.0}M   {d} buffers {d:.1}M   {d} retiring", .{ live.get(.image), MiB(c.resources.image_bytes), live.get(.buffer), MiB(c.resources.buffer_bytes), c.retire_pending });
+            y += 18;
+            d.label(bar_x, y, dim, "{d} shaders  {d} timelines  {d} semaphores  {d} ycbcr  {d} cmd pools", .{ live.get(.shader), live.get(.timeline), live.get(.semaphore), live.get(.ycbcr), live.get(.command_pool) });
             y += 26;
             // shaders: one row per distinct shader (instances counted), columns placed
             // after their widest cell

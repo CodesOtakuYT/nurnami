@@ -205,7 +205,7 @@ fn onRemoveBuffer(data: ?*anyopaque, pwb: [*c]c.struct_pw_buffer) callconv(.c) v
 fn dropSlot(self: *Screen, s: *Slot) void {
     // Still being read by the consumer: freed when its GPU work passes (no wait).
     if (s.image) |img| {
-        if (s.held) |h| self.ctx.retire.after(h.timeline, h.value, .{ .image = img }) else self.ctx.resources.destroyImage(self.ctx, img);
+        if (s.held) |h| self.ctx.retire.after(h.timeline, h.value, .{ .image = img }) else self.ctx.resources.destroy(self.ctx, .image, img);
     }
     if (s.fence) |*f| f.deinit(self.ctx);
     if (self.latest) |l| if (&self.slots[l] == s) {
@@ -262,12 +262,12 @@ pub fn take(self: *Screen) !?Frame {
             .usage = .{ .sampled = true, .transfer_src = true },
             .tiling = .{ .import = .{ .fd = @intCast(buf.*.datas[0].fd), .modifier = self.modifier, .planes = planes[0..n] } },
         });
-        s.fence = try gpu.SyncFileSemaphore.init(self.ctx);
+        s.fence = try gpu.SyncFileSemaphore.init(self.ctx, "capture: implicit-sync read fence");
     }
     // Implicit sync → explicit: wait for the producer's writes to this buffer.
     const fence = try sys.dmabuf.exportReadFence(@intCast(buf.*.datas[0].fd));
     try s.fence.?.importSyncFile(self.ctx, fence);
-    return .{ .image = self.ctx.resources.image(s.image.?), .wait = s.fence.?.wait(.{ .compute_shader = true, .copy = true }), .at_ns = sys.time.monotonicNs(), .slot = i };
+    return .{ .image = self.ctx.resources.get(.image, s.image.?), .wait = s.fence.?.wait(.{ .compute_shader = true, .copy = true }), .at_ns = sys.time.monotonicNs(), .slot = i };
 }
 
 /// The consumer's GPU reads of `frame` finish at `value` on `timeline`; the buffer

@@ -6,16 +6,21 @@ const SyncFileSemaphore = @This();
 const std = @import("std");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
+const Resources = @import("Resources.zig");
 
+id: Resources.Id(.semaphore),
 semaphore: vk.Semaphore,
 
-pub fn init(ctx: *const Context) !SyncFileSemaphore {
+/// `label` (static) names it in the registry.
+pub fn init(ctx: *const Context, label: []const u8) !SyncFileSemaphore {
     const ex: vk.ExportSemaphoreCreateInfo = .{ .handle_types = .{ .sync_fd = true } };
-    return .{ .semaphore = try ctx.device.createSemaphore(&.{ .p_next = &ex }, null) };
+    const sem = try ctx.device.createSemaphore(&.{ .p_next = &ex }, null);
+    errdefer ctx.device.destroySemaphore(sem, null);
+    return .{ .id = try ctx.resources.add(.semaphore, label, sem), .semaphore = sem };
 }
 
 pub fn deinit(self: *SyncFileSemaphore, ctx: *const Context) void {
-    ctx.device.destroySemaphore(self.semaphore, null);
+    ctx.resources.destroy(ctx, .semaphore, self.id);
 }
 
 pub fn signal(self: *const SyncFileSemaphore) vk.SemaphoreSubmitInfo {

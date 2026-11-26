@@ -197,16 +197,16 @@ test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference
     // A 4x1 ramp of encoded values (RGBA16 unorm, like a deep video slot).
     const codes = [4]f32{ 0.0, 0.25, 0.508, 0.75 };
     const src_id = try ctx.resources.createImage(ctx, "media: src", .{ .format = .r16g16b16a16_unorm, .extent = .{ .width = 4, .height = 1 }, .usage = .{ .sampled = true } });
-    defer ctx.resources.destroyImage(ctx, src_id);
-    const src = ctx.resources.image(src_id);
+    defer ctx.resources.destroy(ctx, .image, src_id);
+    const src = ctx.resources.get(.image, src_id);
     var texels: [16]u16 = undefined;
     for (codes, 0..) |v, i| texels[i * 4 ..][0..4].* = .{ @intFromFloat(@round(v * 65535)), @intFromFloat(@round(v * 65535)), @intFromFloat(@round(v * 65535)), 65535 };
     try src.upload(ctx, std.mem.sliceAsBytes(&texels));
     const src_i = try heap.image(ctx, .sampled, src.handle, src.format);
     defer heap.release(gpa, src_i);
     const dst_id = try ctx.resources.createImage(ctx, "media: dst", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = 4, .height = 1 }, .usage = .{ .storage = true } });
-    defer ctx.resources.destroyImage(ctx, dst_id);
-    const dst = ctx.resources.image(dst_id);
+    defer ctx.resources.destroy(ctx, .image, dst_id);
+    const dst = ctx.resources.get(.image, dst_id);
     const dst_i = try heap.image(ctx, .storage, dst.handle, dst.format);
     defer heap.release(gpa, dst_i);
 

@@ -6,6 +6,8 @@ const std = @import("std");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
 const Ycbcr = @import("Ycbcr.zig");
+const Resources = @import("Resources.zig");
+const Shaders = @import("Shaders.zig");
 
 pub const Stage = enum { compute, vertex, fragment };
 
@@ -26,20 +28,30 @@ pub const Options = struct {
     heap_stride: u32 = 0,
 };
 
+/// A live shader: its registry id (ownership, destroy) and handle (binding).
+pub const Ref = struct { id: Resources.ShaderId, handle: vk.ShaderEXT };
+
+/// Register `handle`: driver statistics are captured now and kept with it.
+fn register(ctx: *const Context, handle: vk.ShaderEXT, info: Shaders.Info) !Ref {
+    var e: Shaders.Entry = .{ .handle = handle, .info = info };
+    Shaders.capture(ctx, &e) catch |err| std.log.scoped(.gpu).err("shader statistics for '{s}': {t}", .{ info.name, err });
+    return .{ .id = try ctx.resources.add(.shader, info.name, e), .handle = handle };
+}
+
 /// A compute shader. `Code`: a shader type from a generated `spirv` module (name,
 /// stage, code).
-pub fn create(ctx: *const Context, comptime Code: type) !vk.ShaderEXT {
+pub fn create(ctx: *const Context, comptime Code: type) !Ref {
     return createWith(ctx, Code, .{});
 }
 
-pub fn createWith(ctx: *const Context, comptime Code: type, opts: Options) !vk.ShaderEXT {
+pub fn createWith(ctx: *const Context, comptime Code: type, opts: Options) !Ref {
     comptime std.debug.assert(Code.stage == .compute);
     const sh = try createOne(ctx, .compute, Code.code, opts);
-    ctx.shaders.register(ctx, sh, .{ .name = Code.name, .stage = .compute, .code = Code.code, .ycbcr = opts.ycbcr, .heap_stride = opts.heap_stride });
-    return sh;
+    errdefer ctx.device.destroyShaderEXT(sh, null);
+    return register(ctx, sh, .{ .name = Code.name, .stage = .compute, .code = Code.code, .ycbcr = opts.ycbcr, .heap_stride = opts.heap_stride });
 }
 
-pub const Graphics = struct { vs: vk.ShaderEXT, fs: vk.ShaderEXT };
+pub const Graphics = struct { vs: Ref, fs: Ref };
 
 /// A vertex + fragment pair (linked through `next_stage`; registered together so
 /// their statistics come from one pipeline).
@@ -48,9 +60,10 @@ pub fn createGraphics(ctx: *const Context, comptime V: type, comptime F: type) !
     const vs = try createOne(ctx, .vertex, V.code, .{});
     errdefer ctx.device.destroyShaderEXT(vs, null);
     const fs = try createOne(ctx, .fragment, F.code, .{});
-    ctx.shaders.register(ctx, vs, .{ .name = V.name, .stage = .vertex, .code = V.code, .partner = F.code });
-    ctx.shaders.register(ctx, fs, .{ .name = F.name, .stage = .fragment, .code = F.code, .partner = V.code });
-    return .{ .vs = vs, .fs = fs };
+    errdefer ctx.device.destroyShaderEXT(fs, null);
+    const v = try register(ctx, vs, .{ .name = V.name, .stage = .vertex, .code = V.code, .partner = F.code });
+    errdefer ctx.resources.destroy(ctx, .shader, v.id);
+    return .{ .vs = v, .fs = try register(ctx, fs, .{ .name = F.name, .stage = .fragment, .code = F.code, .partner = V.code }) };
 }
 
 pub fn mapping(opts: Options, out: *vk.DescriptorSetAndBindingMappingEXT) ?vk.ShaderDescriptorSetAndBindingMappingInfoEXT {
@@ -99,17 +112,16 @@ pub fn flagsOf(stage: Stage) vk.ShaderStageFlags {
     return flags(stage);
 }
 
-pub fn destroy(ctx: *const Context, s: vk.ShaderEXT) void {
-    ctx.shaders.unregister(s);
-    ctx.device.destroyShaderEXT(s, null);
+pub fn destroy(ctx: *const Context, s: Ref) void {
+    ctx.resources.destroy(ctx, .shader, s.id);
 }
 
-pub fn bindCompute(cmd: vk.CommandBufferProxy, s: vk.ShaderEXT) void {
-    cmd.bindShadersEXT(&.{.{ .compute = true }}, &.{s});
+pub fn bindCompute(cmd: vk.CommandBufferProxy, s: Ref) void {
+    cmd.bindShadersEXT(&.{.{ .compute = true }}, &.{s.handle});
 }
 
-pub fn bindGraphics(cmd: vk.CommandBufferProxy, vs: vk.ShaderEXT, fs: vk.ShaderEXT) void {
-    cmd.bindShadersEXT(&.{ .{ .vertex = true }, .{ .fragment = true } }, &.{ vs, fs });
+pub fn bindGraphics(cmd: vk.CommandBufferProxy, g: Graphics) void {
+    cmd.bindShadersEXT(&.{ .{ .vertex = true }, .{ .fragment = true } }, &.{ g.vs.handle, g.fs.handle });
 }
 
 /// Baseline dynamic state for drawing into `area` of the current render target

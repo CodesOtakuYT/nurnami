@@ -64,8 +64,8 @@ pub fn init(self: *Buffer, ctx: *const gpu.Context, d: *wl.Display, loop: *sys.L
         .buffer = buffer,
         .timeline = tl,
         .timeline_wl = c.wp_linux_drm_syncobj_manager_v1_import_timeline(d.globals.wp_linux_drm_syncobj_manager_v1, tl_fd).?,
-        .done = try gpu.SyncFileSemaphore.init(ctx),
-        .free = try gpu.SyncFileSemaphore.init(ctx),
+        .done = try gpu.SyncFileSemaphore.init(ctx, "present: render done"),
+        .free = try gpu.SyncFileSemaphore.init(ctx, "present: buffer release"),
         .efd = @intCast(std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC)),
     };
 }

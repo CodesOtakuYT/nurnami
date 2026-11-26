@@ -87,8 +87,8 @@ fn newSurface(pc: *PoolCtx) ![*c]c.AVBufferRef {
         .sem = undefined,
         .vkf = c.av_vk_frame_alloc() orelse return error.OutOfMemory,
     };
-    s.image = ctx.resources.image(s.image_id);
-    s.sem = try gpu.Timeline.init(ctx);
+    s.image = ctx.resources.get(.image, s.image_id);
+    s.sem = try gpu.Timeline.init(ctx, "media: frame timeline");
     const f = s.vkf;
     f.img[0] = Device.raw(c.VkImage, s.image.handle);
     f.tiling = c.VK_IMAGE_TILING_OPTIMAL;
@@ -109,7 +109,7 @@ fn freeSurface(opaque_: ?*anyopaque, _: [*c]u8) callconv(.c) void {
     s.sem.wait(s.ctx, s.vkf.sem_value[0]) catch {};
     if (s.ycbcr) |y| y.heap.releaseRun(s.gpa, y.index, y.slots);
     s.sem.deinit(s.ctx);
-    s.ctx.resources.destroyImage(s.ctx, s.image_id);
+    s.ctx.resources.destroy(s.ctx, .image, s.image_id);
     c.av_free(s.vkf);
     s.gpa.destroy(s);
 }

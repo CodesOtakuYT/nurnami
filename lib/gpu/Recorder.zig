@@ -38,13 +38,17 @@ published: struct {
     stalls: std.atomic.Value(u64) = .init(0),
 } = .{},
 gpa: std.mem.Allocator,
+pool_id: @import("Resources.zig").Id(.command_pool),
 
 pub fn init(ctx: *const Context, gpa: std.mem.Allocator, queue: Context.Queue) !Recorder {
     const pool = try ctx.device.createCommandPool(&.{
         .flags = .{ .reset_command_buffer = true },
         .queue_family_index = queue.family,
     }, null);
-    return .{ .queue = queue, .pool = pool, .timeline = try Timeline.init(ctx), .gpa = gpa };
+    errdefer ctx.device.destroyCommandPool(pool, null);
+    const pool_id = try ctx.resources.add(.command_pool, "recorder command pool", pool);
+    errdefer ctx.resources.destroy(ctx, .command_pool, pool_id);
+    return .{ .queue = queue, .pool = pool, .pool_id = pool_id, .timeline = try Timeline.init(ctx, "recorder timeline"), .gpa = gpa };
 }
 
 pub fn deinit(self: *Recorder, ctx: *const Context) void {
@@ -52,7 +56,7 @@ pub fn deinit(self: *Recorder, ctx: *const Context) void {
     ctx.retire.collect(ctx); // nothing queued may refer to this timeline after it's gone
     if (self.ring) |*r| r.deinit(ctx, self.gpa);
     self.timeline.deinit(ctx);
-    ctx.device.destroyCommandPool(self.pool, null);
+    ctx.resources.destroy(ctx, .command_pool, self.pool_id);
 }
 
 pub fn begin(self: *Recorder, ctx: *const Context) !vk.CommandBufferProxy {

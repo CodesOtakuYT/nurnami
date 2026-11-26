@@ -6,7 +6,7 @@ const spirv = @import("spirv");
 const FrameQueue = @import("FrameQueue.zig");
 const vk = gpu.vk;
 
-shader: vk.ShaderEXT,
+shader: gpu.Shader.Ref,
 
 pub fn init(ctx: *const gpu.Context) !Mixer {
     return .{ .shader = try gpu.Shader.create(ctx, spirv.@"mix.comp") };

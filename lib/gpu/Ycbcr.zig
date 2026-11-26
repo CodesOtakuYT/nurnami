@@ -12,6 +12,7 @@ const Ycbcr = @This();
 const std = @import("std");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
+const Resources = @import("Resources.zig");
 
 /// The matrix (one definition: gpu.color).
 pub const Model = @import("color.zig").Matrix;
@@ -36,6 +37,7 @@ fn location(s: Siting) vk.ChromaLocation {
 }
 
 desc: Desc,
+id: Resources.Id(.ycbcr),
 conversion: vk.SamplerYcbcrConversion,
 /// Links the conversion into image views and the sampler.
 info: vk.SamplerYcbcrConversionInfo,
@@ -57,8 +59,10 @@ pub fn init(self: *Ycbcr, ctx: *const Context, desc: Desc) !void {
         .chroma_filter = .linear,
         .force_explicit_reconstruction = .false,
     }, null);
+    errdefer ctx.device.destroySamplerYcbcrConversion(conversion, null);
     self.* = .{
         .desc = desc,
+        .id = try ctx.resources.add(.ycbcr, "ycbcr conversion", conversion),
         .conversion = conversion,
         .info = .{ .conversion = conversion },
         .sampler = undefined,
@@ -84,7 +88,7 @@ pub fn init(self: *Ycbcr, ctx: *const Context, desc: Desc) !void {
 }
 
 pub fn deinit(self: *Ycbcr, ctx: *const Context) void {
-    ctx.device.destroySamplerYcbcrConversion(self.conversion, null);
+    ctx.resources.destroy(ctx, .ycbcr, self.id);
 }
 
 /// Heap slots one YCbCr image descriptor of `format` occupies: the larger of the

@@ -66,7 +66,7 @@ pub const Case = struct {
 
 const Diff = struct { bad: u32, max_delta: u32 };
 
-fn gpuDiff(h: *H, got: *const gpu.Image, want: *const gpu.Image, tolerance: u8, shader: vk.ShaderEXT, result: *gpu.Buffer) !Diff {
+fn gpuDiff(h: *H, got: *const gpu.Image, want: *const gpu.Image, tolerance: u8, shader: gpu.Shader.Ref, result: *gpu.Buffer) !Diff {
     const a = try h.heap.image(h.ctx, .storage, got.handle, got.format);
     defer h.heap.release(h.gpa, a);
     const b = try h.heap.image(h.ctx, .storage, want.handle, want.format);
@@ -129,8 +129,8 @@ pub fn main(init: std.process.Init) !u8 {
     const diff_shader = try gpu.Shader.create(ctx, spirv.@"diff.comp");
     defer gpu.Shader.destroy(ctx, diff_shader);
     const result_id = try ctx.resources.createBuffer(ctx, "harness: result", @sizeOf(Diff));
-    defer ctx.resources.destroyBuffer(ctx, result_id);
-    const result = ctx.resources.buffer(result_id);
+    defer ctx.resources.destroy(ctx, .buffer, result_id);
+    const result = ctx.resources.get(.buffer, result_id);
 
     const dir = std.Io.Dir.cwd();
     try dir.createDirPath(io, golden_dir);
@@ -141,8 +141,8 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.indexOf(u8, case.name, filter) == null) continue;
         ran += 1;
         const got_id = try case.run(&h);
-        defer ctx.resources.destroyImage(ctx, got_id);
-        const got = ctx.resources.image(got_id);
+        defer ctx.resources.destroy(ctx, .image, got_id);
+        const got = ctx.resources.get(.image, got_id);
 
         var path_buf: [256]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}.pam", .{ golden_dir, case.name });
@@ -171,8 +171,8 @@ pub fn main(init: std.process.Init) !u8 {
             continue;
         }
         const want_id = try h.encodedTarget(want_cpu.width, want_cpu.height);
-        defer ctx.resources.destroyImage(ctx, want_id);
-        const want = ctx.resources.image(want_id);
+        defer ctx.resources.destroy(ctx, .image, want_id);
+        const want = ctx.resources.get(.image, want_id);
         try want.upload(ctx, want_cpu.data);
 
         const d = try gpuDiff(&h, got, want, case.tolerance, diff_shader, result);
