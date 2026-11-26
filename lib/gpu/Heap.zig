@@ -34,8 +34,10 @@ stride: u64,
 sampler_stride: u64,
 reserved: u64,
 sampler_reserved: u64,
-/// Descriptor slots (runs of up to 3 for YCbCr): the range math is sys.RangeAllocator.
+/// Descriptor slots (runs of up to 3 for YCbCr): the range math is sys.RangeAllocator;
+/// `handles[slot]` is the allocation starting at that slot (release by index).
 slots: sys.RangeAllocator,
+handles: []sys.RangeAllocator.Allocation,
 gpa: std.mem.Allocator,
 next_sampler: u32 = 0,
 /// Standard samplers, written once at init. Shaders take their index in push data.
@@ -55,7 +57,8 @@ pub fn init(ctx: *const Context, gpa: std.mem.Allocator) !Heap {
     var self: Heap = .{
         .resources = try Buffer.initIn(ctx, .descriptor_heap, stride * capacity + reserved, p.resource_heap_alignment),
         .samplers = try Buffer.initIn(ctx, .descriptor_heap, sampler_stride * sampler_capacity + sampler_reserved, p.sampler_heap_alignment),
-        .slots = try sys.RangeAllocator.init(gpa, capacity),
+        .slots = try sys.RangeAllocator.init(gpa, capacity, capacity),
+        .handles = try gpa.alloc(sys.RangeAllocator.Allocation, capacity),
         .gpa = gpa,
         .stride = stride,
         .sampler_stride = sampler_stride,
@@ -90,6 +93,7 @@ fn samplerInfo(filter: vk.Filter) vk.SamplerCreateInfo {
 pub fn deinit(self: *Heap, ctx: *const Context, gpa: std.mem.Allocator) void {
     _ = gpa;
     self.slots.deinit(self.gpa);
+    self.gpa.free(self.handles);
     self.resources.deinit(ctx);
     self.samplers.deinit(ctx);
 }
@@ -112,8 +116,9 @@ pub fn plane(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format
 fn take(self: *Heap, n: u32) u32 {
     self.lock.lock();
     defer self.lock.unlock();
-    const at = (self.slots.alloc(self.gpa, n, 1) catch @panic("oom")) orelse std.debug.panic("gpu.Heap: {d} descriptor slots in use", .{capacity});
-    return @intCast(at);
+    const a = self.slots.alloc(n, 1) orelse std.debug.panic("gpu.Heap: {d} descriptor slots in use", .{capacity});
+    self.handles[a.offset] = a;
+    return @intCast(a.offset);
 }
 
 /// A YCbCr image descriptor (view of the whole multi-planar image with the
@@ -145,7 +150,8 @@ pub fn releaseRun(self: *Heap, gpa: std.mem.Allocator, i: Index, slots: u32) voi
     _ = gpa;
     self.lock.lock();
     defer self.lock.unlock();
-    self.slots.release(self.gpa, @intFromEnum(i), slots) catch @panic("oom");
+    _ = slots;
+    self.slots.release(self.handles[@intFromEnum(i)]);
 }
 
 fn view(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format: vk.Format, aspect: vk.ImageAspectFlags) !Index {

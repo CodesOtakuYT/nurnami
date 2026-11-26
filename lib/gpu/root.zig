@@ -56,6 +56,7 @@ pub const Scope = struct {
 pub const color = @import("color.zig");
 pub const Retire = @import("Retire.zig");
 pub const Quads = @import("Quads.zig");
+pub const Arena = @import("Arena.zig");
 
 pub fn barrier(cmd: vk.CommandBufferProxy, src: Scope, dst: Scope) void {
     const mb: vk.MemoryBarrier2 = .{ .src_stage_mask = src.stage, .src_access_mask = src.access, .dst_stage_mask = dst.stage, .dst_access_mask = dst.access };
@@ -173,4 +174,30 @@ pub fn beginRendering(cmd: vk.CommandBufferProxy, view: vk.ImageView, extent: vk
         .color_attachment_count = 1,
         .p_color_attachments = @ptrCast(&att),
     });
+}
+
+test "device-only buffers: filled through the upload ring, read back exactly" {
+    const gpa = std.testing.allocator;
+    var single: Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var rec = try Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var dev_buf = try Buffer.initDevice(ctx, 4096);
+    defer dev_buf.deinit(ctx);
+    try std.testing.expectEqual(@as(usize, 0), dev_buf.mapped.len); // not CPU-visible
+    var back = try Buffer.init(ctx, 4096);
+    defer back.deinit(ctx);
+    var data: [4096]u8 = undefined;
+    for (&data, 0..) |*x, i| x.* = @truncate(i * 7);
+
+    const cmd = try rec.begin(ctx);
+    try rec.copyToBuffer(ctx, cmd, &dev_buf, 0, &data, .{ .stage = .{ .copy = true }, .access = .{ .transfer_read = true } });
+    const src_b, const src_o = Arena.bufferOf(dev_buf.range_);
+    const dst_b, const dst_o = Arena.bufferOf(back.range_);
+    const region: vk.BufferCopy = .{ .src_offset = src_o, .dst_offset = dst_o, .size = data.len };
+    cmd.copyBuffer(src_b, dst_b, &.{region});
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    try std.testing.expectEqualSlices(u8, &data, back.mapped);
 }

@@ -12,9 +12,16 @@ size: u64,
 address: vk.DeviceAddress,
 mapped: []u8,
 
-/// Storage data (by device address). 256-byte aligned: covers every buffer use.
+/// Storage data (by device address), CPU-mapped. 256-byte aligned: covers every
+/// buffer use.
 pub fn init(ctx: *const Context, size: u64) !Buffer {
     return initIn(ctx, .storage, size, 256);
+}
+
+/// GPU-only storage (not mapped; `mapped` is empty): fill it with
+/// `Recorder.copyToBuffer`.
+pub fn initDevice(ctx: *const Context, size: u64) !Buffer {
+    return initIn(ctx, .device, size, 256);
 }
 
 pub fn initIn(ctx: *const Context, class: Arena.Class, size: u64, alignment: u64) !Buffer {

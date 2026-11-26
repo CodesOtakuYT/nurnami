@@ -92,6 +92,7 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
     self.retire.* = Retire.init(gpa);
     self.memory = try gpa.create(Memory);
     self.memory.* = Memory.init(self.device, self.instance.getPhysicalDeviceMemoryProperties(physical));
+    self.memory.requireRebar();
     self.arena = try gpa.create(Arena);
     self.arena.* = Arena.init(gpa);
 

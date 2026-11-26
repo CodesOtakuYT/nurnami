@@ -100,6 +100,19 @@ pub fn upload(self: *Recorder, ctx: *const Context, n: u64, alignment: u64) !Upl
     return self.ring.?.alloc(ctx, self.gpa, &self.timeline, value, n, alignment);
 }
 
+/// Record a copy of `data` into `dst` at `offset` through the upload ring, made
+/// visible to `then` (the stages/accesses that read it next).
+pub fn copyToBuffer(self: *Recorder, ctx: *const Context, cmd: vk.CommandBufferProxy, dst: *const @import("Buffer.zig"), offset: u64, data: []const u8, then: @import("root.zig").Scope) !void {
+    std.debug.assert(offset + data.len <= dst.size);
+    const chunk = try self.upload(ctx, data.len, 16);
+    @memcpy(chunk.mapped, data);
+    const src_buf, const src_off = @import("Arena.zig").bufferOf(self.ring.?.slice);
+    const dst_buf, const dst_off = @import("Arena.zig").bufferOf(dst.range_);
+    const region: vk.BufferCopy = .{ .src_offset = src_off + (chunk.address - self.ring.?.slice.address), .dst_offset = dst_off + offset, .size = data.len };
+    cmd.copyBuffer(src_buf, dst_buf, &.{region});
+    @import("root.zig").barrier(cmd, .{ .stage = .{ .copy = true }, .access = .{ .transfer_write = true } }, then);
+}
+
 /// A command buffer whose last submission completed (allocating up to max_slots).
 fn pick(self: *Recorder, ctx: *const Context) !usize {
     const done = try self.timeline.completed(ctx);

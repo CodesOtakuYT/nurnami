@@ -1,9 +1,14 @@
 //! Megabuffers: every `gpu.Buffer` is a sub-range of a few large buffers, not its own
-//! VkBuffer + VkDeviceMemory. Blocks are `.mapped` memory (device-local +
-//! host-visible, ReBAR) with device addresses, created through `gpu.Memory` (the one
-//! allocator), one block list per usage class; ranges within a block come from a
-//! `sys.RangeAllocator` (the math lives there). Owned by `Context` (`ctx.arena`);
-//! thread-safe.
+//! VkBuffer + VkDeviceMemory. Blocks are created through `gpu.Memory` (the one
+//! allocator), one block list per class, all device-addressable:
+//!   storage         — mapped (device-local + host-visible, ReBAR): CPU writes
+//!                     directly; per-frame and small data.
+//!   device          — device-local only, never mapped: large, mostly-static GPU
+//!                     data (weights, geometry), filled by GPU copies from an upload
+//!                     ring (`Recorder.copyToBuffer`).
+//!   descriptor_heap — descriptor heap memory (mapped; descriptors are host-written).
+//! Ranges within a block come from a `sys.RangeAllocator` (TLSF; the math lives
+//! there). Owned by `Context` (`ctx.arena`); thread-safe.
 const Arena = @This();
 const std = @import("std");
 const vk = @import("vulkan");
@@ -15,18 +20,30 @@ pub const block_size: u64 = 64 << 20;
 
 /// What a buffer is bound as: blocks of different classes have different usage.
 pub const Class = enum {
-    /// Storage/vertex/index data reached by device address.
+    /// Storage/vertex/index data reached by device address, CPU-mapped.
     storage,
+    /// GPU-only data (not mapped); filled by transfers.
+    device,
     /// Descriptor heap memory (VK_EXT_descriptor_heap).
     descriptor_heap,
 
     fn usage(c: Class) vk.BufferUsageFlags {
         return switch (c) {
-            .storage => .{ .storage_buffer = true, .shader_device_address = true, .transfer_src = true, .transfer_dst = true },
+            .storage, .device => .{ .storage_buffer = true, .shader_device_address = true, .transfer_src = true, .transfer_dst = true },
             .descriptor_heap => .{ .descriptor_heap_ext = true, .shader_device_address = true },
         };
     }
+
+    fn memory(c: Class) Memory.Kind {
+        return switch (c) {
+            .storage, .descriptor_heap => .mapped,
+            .device => .device,
+        };
+    }
 };
+
+/// Live sub-ranges per block (bounds each block's allocator node pool).
+const max_per_block = 4096;
 
 const Block = struct {
     handle: vk.Buffer,
@@ -39,6 +56,7 @@ const Block = struct {
 /// A sub-range handed out (what `gpu.Buffer` holds).
 pub const Slice = struct {
     block: *Block,
+    handle: sys.RangeAllocator.Allocation,
     offset: u64,
     size: u64,
     address: vk.DeviceAddress,
@@ -69,30 +87,36 @@ pub fn alloc(self: *Arena, ctx: *const Context, class: Class, size: u64, alignme
     self.lock.lock();
     defer self.lock.unlock();
     for (self.blocks.items) |b| if (b.class == class) {
-        if (try b.ranges.alloc(self.gpa, size, alignment)) |off| return slice(b, off, size);
+        if (b.ranges.alloc(size, alignment)) |a| return slice(b, a, size);
     };
     const b = try self.newBlock(ctx, class, @max(block_size, std.mem.alignForward(u64, size, 1 << 16)));
-    return slice(b, (try b.ranges.alloc(self.gpa, size, alignment)).?, size);
+    return slice(b, b.ranges.alloc(size, alignment).?, size);
 }
 
 pub fn free(self: *Arena, s: Slice) void {
     self.lock.lock();
     defer self.lock.unlock();
-    s.block.ranges.release(self.gpa, s.offset, s.size) catch @panic("oom");
+    s.block.ranges.release(s.handle);
 }
 
-fn slice(b: *Block, offset: u64, size: u64) Slice {
-    return .{ .block = b, .offset = offset, .size = size, .address = b.address + offset, .mapped = b.allocation.mapped[offset..][0..size] };
+fn slice(b: *Block, a: sys.RangeAllocator.Allocation, size: u64) Slice {
+    const mapped: []u8 = if (b.allocation.mapped.len > 0) b.allocation.mapped[a.offset..][0..size] else &.{};
+    return .{ .block = b, .handle = a, .offset = a.offset, .size = size, .address = b.address + a.offset, .mapped = mapped };
+}
+
+/// The VkBuffer and offset of a slice (transfer commands).
+pub fn bufferOf(s: Slice) struct { vk.Buffer, u64 } {
+    return .{ s.block.handle, s.offset };
 }
 
 fn newBlock(self: *Arena, ctx: *const Context, class: Class, size: u64) !*Block {
     const handle = try ctx.device.createBuffer(&.{ .size = size, .usage = class.usage(), .sharing_mode = .exclusive }, null);
     errdefer ctx.device.destroyBuffer(handle, null);
-    const allocation = try ctx.memory.buffer(handle, .mapped);
+    const allocation = try ctx.memory.buffer(handle, class.memory());
     errdefer ctx.memory.free(allocation);
     const b = try self.gpa.create(Block);
     errdefer self.gpa.destroy(b);
-    b.* = .{ .handle = handle, .allocation = allocation, .address = ctx.device.getBufferDeviceAddress(&.{ .buffer = handle }), .class = class, .ranges = try sys.RangeAllocator.init(self.gpa, size) };
+    b.* = .{ .handle = handle, .allocation = allocation, .address = ctx.device.getBufferDeviceAddress(&.{ .buffer = handle }), .class = class, .ranges = try sys.RangeAllocator.init(self.gpa, size, max_per_block) };
     try self.blocks.append(self.gpa, b);
     return b;
 }

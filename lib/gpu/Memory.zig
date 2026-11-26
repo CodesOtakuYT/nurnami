@@ -68,31 +68,51 @@ fn typeIndex(self: *const Memory, bits: u32, kind: Kind) u32 {
 pub fn image(self: *Memory, handle: vk.Image, kind: Kind) !Allocation {
     std.debug.assert(kind != .mapped); // images are never host-mapped; host image copy instead
     const req = self.device.getImageMemoryRequirements(handle);
-    const a = try self.allocate(req, kind, .{ .image = handle });
+    const a = try self.allocate(req, kind, .{ .image = handle }, false);
     errdefer self.free(a);
     try self.device.bindImageMemory(handle, a.memory, 0);
     return a;
 }
 
 /// Allocate, bind and (for `.mapped`) map dedicated memory for `buffer`.
+/// Buffers are device-addressable: `.mapped` (CPU-visible, persistently mapped) or
+/// `.device` (GPU-only).
 pub fn buffer(self: *Memory, handle: vk.Buffer, kind: Kind) !Allocation {
-    std.debug.assert(kind == .mapped); // one kind of buffer: ReBAR, device-addressable
+    std.debug.assert(kind == .mapped or kind == .device);
     const req = self.device.getBufferMemoryRequirements(handle);
-    var a = try self.allocate(req, kind, .{ .buffer = handle });
+    var a = try self.allocate(req, kind, .{ .buffer = handle }, true);
     errdefer self.free(a);
     try self.device.bindBufferMemory(handle, a.memory, 0);
-    const ptr = (try self.device.mapMemory(a.memory, 0, vk.WHOLE_SIZE, .{})).?;
-    a.mapped = @as([*]u8, @ptrCast(ptr))[0..req.size];
+    if (kind == .mapped) {
+        const ptr = (try self.device.mapMemory(a.memory, 0, vk.WHOLE_SIZE, .{})).?;
+        a.mapped = @as([*]u8, @ptrCast(ptr))[0..req.size];
+    }
     return a;
 }
 
-fn allocate(self: *Memory, req: vk.MemoryRequirements, kind: Kind, dedicated: vk.MemoryDedicatedAllocateInfo) !Allocation {
+/// Resizable BAR: the mapped kind must reach (nearly) all of VRAM, or megabuffers
+/// and upload rings would exhaust a 256 MB BAR window. Required, like every other
+/// device feature (no smaller-BAR path).
+pub fn requireRebar(self: *const Memory) void {
+    const want: vk.Flags = @bitCast(properties(.mapped));
+    var vram: u64 = 0;
+    var bar: u64 = 0;
+    for (self.props.memory_heaps[0..self.props.memory_heap_count]) |h| if (h.flags.device_local) {
+        vram = @max(vram, h.size);
+    };
+    for (self.props.memory_types[0..self.props.memory_type_count]) |t| {
+        const have: vk.Flags = @bitCast(t.property_flags);
+        if (have & want == want) bar = @max(bar, self.props.memory_heaps[t.heap_index].size);
+    }
+    if (bar < vram / 2) std.debug.panic("gpu: Resizable BAR is off (host-visible VRAM {d} MiB of {d} MiB): enable it in the firmware/driver", .{ bar >> 20, vram >> 20 });
+}
+
+fn allocate(self: *Memory, req: vk.MemoryRequirements, kind: Kind, dedicated: vk.MemoryDedicatedAllocateInfo, addressable: bool) !Allocation {
     var ded = dedicated;
     const flags: vk.MemoryAllocateFlagsInfo = .{ .flags = .{ .device_address = true }, .device_mask = 0 };
     const exp: vk.ExportMemoryAllocateInfo = .{ .handle_types = .{ .dma_buf_ext = true } };
     ded.p_next = switch (kind) {
-        .device => null,
-        .mapped => &flags,
+        .device, .mapped => if (addressable) &flags else null,
         .dmabuf => &exp,
         .imported => unreachable,
     };
