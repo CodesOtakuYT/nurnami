@@ -439,6 +439,14 @@ const App = struct {
                 defer r.deinit(d.a.rt.gpa);
                 text.draw.run(&d.a.dbg_quads, &d.a.atlas, &d.a.font, r, x * d.k, y * d.k + d.a.font.ascent(), color) catch {};
             }
+            /// Width of the text in overlay units.
+            fn width(d: @This(), comptime f: []const u8, args: anytype) f32 {
+                var buf: [96]u8 = undefined;
+                const s = std.fmt.bufPrint(&buf, f, args) catch return 0;
+                const r = d.a.font.shape(d.a.rt.gpa, s) catch return 0;
+                defer r.deinit(d.a.rt.gpa);
+                return r.advance / d.k;
+            }
         };
         const d: D = .{ .a = a, .vt = vt, .k = k };
         const white = [4]f32{ 0.92, 0.92, 0.95, 1 };
@@ -601,8 +609,13 @@ const App = struct {
                     gg.rect(x, yy, w * std.math.clamp(frac, 0, 1), 14, col);
                 }
             };
-            const bar_x: f32 = 120;
-            const bar_w: f32 = 100;
+            const gap: f32 = 10;
+            const row_labels = [_][]const u8{ "vram", "arena storage", "arena device", "arena heap", "descriptors", "upload (draw)", "upload (decode)", "resources" };
+            var key_w: f32 = 0;
+            for (row_labels) |l| key_w = @max(key_w, d.width("{s}", .{l}));
+            const bar_x: f32 = 8 + key_w + gap;
+            const bar_w: f32 = 90;
+            const val_x = bar_x + bar_w + gap;
             const fill = struct {
                 fn col(f: f32, ok: [4]f32, warn: [4]f32, bad: [4]f32) [4]f32 {
                     return if (f > 0.9) bad else if (f > 0.7) warn else ok;
@@ -615,25 +628,29 @@ const App = struct {
             const vf = @as(f32, @floatFromInt(c.vram_usage)) / @as(f32, @floatFromInt(@max(1, c.vram_budget)));
             d.label(8, y, white, "vram", .{});
             Bar.draw(g, bar_x, y + 2, bar_w, vf, fill(vf, green, amber, red), off);
-            d.label(bar_x + bar_w + 8, y, white, "{d:.0} / {d:.0} MiB  (card {d:.0})", .{ MiB(c.vram_usage), MiB(c.vram_budget), MiB(c.vram_size) });
+            d.label(val_x, y, white, "{d:.0} / {d:.0} MiB  (card {d:.0})", .{ MiB(c.vram_usage), MiB(c.vram_budget), MiB(c.vram_size) });
             y += 18;
-            // allocations by memory kind
+            // allocations by memory kind, laid out one after another
             {
                 var x: f32 = 8;
                 inline for (.{ "device", "mapped", "dmabuf", "imported" }) |name| {
-                    const s = c.memory.get(@field(gpu.Memory.Kind, name));
-                    d.label(x, y, if (s.count > 0) white else dim, "{s} {d}×{d:.0}M", .{ name, s.count, MiB(s.bytes) });
-                    x += 136;
+                    const st = c.memory.get(@field(gpu.Memory.Kind, name));
+                    d.label(x, y, if (st.count > 0) white else dim, "{s} {d}×{d:.0}M", .{ name, st.count, MiB(st.bytes) });
+                    x += d.width("{s} {d}×{d:.0}M", .{ name, st.count, MiB(st.bytes) }) + 16;
                 }
             }
             y += 20;
             // megabuffer classes: used of reserved, fragmentation
-            inline for (.{ "storage", "device", "descriptor_heap" }) |name| {
-                const a_ = c.arena.get(@field(gpu.Arena.Class, name));
+            inline for (.{ .{ "storage", "arena storage" }, .{ "device", "arena device" }, .{ "descriptor_heap", "arena heap" } }) |cl| {
+                const a_ = c.arena.get(@field(gpu.Arena.Class, cl[0]));
                 const f = @as(f32, @floatFromInt(a_.used)) / @as(f32, @floatFromInt(@max(1, a_.reserved)));
-                d.label(8, y, if (a_.blocks > 0) white else dim, "arena {s}", .{if (comptime std.mem.eql(u8, name, "descriptor_heap")) "heap" else name});
+                const tone = if (a_.blocks > 0) white else dim;
+                d.label(8, y, tone, cl[1], .{});
                 Bar.draw(g, bar_x, y + 2, bar_w, f, blue, off);
-                d.label(bar_x + bar_w + 8, y, if (a_.blocks > 0) white else dim, "{d:.1}/{d:.0}M  {d} live  {d} holes  max {d:.0}M", .{ MiB(a_.used), MiB(a_.reserved), a_.slices, a_.free_ranges, MiB(a_.largest_free) });
+                if (a_.blocks > 0)
+                    d.label(val_x, y, tone, "{d:.1}/{d:.0}M  {d} live  {d} holes  max {d:.0}M", .{ MiB(a_.used), MiB(a_.reserved), a_.slices, a_.free_ranges, MiB(a_.largest_free) })
+                else
+                    d.label(val_x, y, tone, "no blocks", .{});
                 y += 18;
             }
             // descriptor heap slots
@@ -641,7 +658,7 @@ const App = struct {
                 const f = @as(f32, @floatFromInt(gs.heap.slots)) / @as(f32, @floatFromInt(gs.heap.capacity));
                 d.label(8, y, white, "descriptors", .{});
                 Bar.draw(g, bar_x, y + 2, bar_w, f, fill(f, green, amber, red), off);
-                d.label(bar_x + bar_w + 8, y, white, "{d} slots / {d}  ({d} descriptors)", .{ gs.heap.slots, gs.heap.capacity, gs.heap.descriptors });
+                d.label(val_x, y, white, "{d} / {d} slots  ({d} descriptors)", .{ gs.heap.slots, gs.heap.capacity, gs.heap.descriptors });
                 y += 18;
             }
             // upload rings: bytes the GPU hasn't passed yet; stalls = waited for space
@@ -650,32 +667,58 @@ const App = struct {
                 const f = if (st.capacity == 0) 0 else @as(f32, @floatFromInt(st.in_flight)) / @as(f32, @floatFromInt(st.capacity));
                 d.label(8, y, if (st.capacity > 0) white else dim, r[0], .{});
                 Bar.draw(g, bar_x, y + 2, bar_w, f, fill(f, green, amber, red), off);
-                d.label(bar_x + bar_w + 8, y, if (st.stalls > 0) amber else white, "{d:.0} KiB in flight / {d:.0}M  {d} stalls", .{ @as(f32, @floatFromInt(st.in_flight)) / 1024, MiB(st.capacity), st.stalls });
+                if (st.capacity == 0)
+                    d.label(val_x, y, dim, "unused (no uploads yet)", .{})
+                else
+                    d.label(val_x, y, if (st.stalls > 0) amber else white, "{d:.0} KiB / {d:.0}M in flight  {d} stalls", .{ @as(f32, @floatFromInt(st.in_flight)) / 1024, MiB(st.capacity), st.stalls });
                 y += 18;
             }
             // the registry and the removal queue
             d.label(8, y, white, "resources", .{});
             d.label(bar_x, y, white, "{d} images {d:.0}M   {d} buffers {d:.1}M   {d} retiring", .{ c.resources.images, MiB(c.resources.image_bytes), c.resources.buffers, MiB(c.resources.buffer_bytes), c.retire_pending });
             y += 26;
-            // shaders: driver statistics (registers → occupancy on this GPU class)
-            d.label(8, y, dim, "shaders", .{});
-            d.label(150, y, dim, "regs", .{});
-            d.label(200, y, dim, "occupancy", .{});
-            d.label(350, y, dim, "shared", .{});
-            d.label(420, y, dim, "stack", .{});
-            d.label(480, y, dim, "code", .{});
-            y += 18;
+            // shaders: one row per distinct shader (instances counted), columns placed
+            // after their widest cell
+            const Row = struct { e: *const gpu.Shaders.Entry, n: u32 };
+            var rows: [16]Row = undefined;
+            var nr: usize = 0;
             for (gs.shaders[0..gs.n_shaders]) |*e| {
-                d.label(8, y, white, "{s}", .{e.info.name});
-                if (e.get("Register Count")) |r| d.label(150, y, white, "{d:.0}", .{r});
+                const seen = for (rows[0..nr]) |*r| {
+                    if (std.mem.eql(u8, r.e.info.name, e.info.name)) break r;
+                } else null;
+                if (seen) |r| r.n += 1 else {
+                    rows[nr] = .{ .e = e, .n = 1 };
+                    nr += 1;
+                }
+            }
+            var name_w = d.width("shaders", .{});
+            for (rows[0..nr]) |r| name_w = @max(name_w, d.width("{s} ×{d}", .{ r.e.info.name, r.n }));
+            const cx = [_]f32{ 8, 8 + name_w + gap };
+            const regs_x = cx[1];
+            const occ_x = regs_x + d.width("regs", .{}) + gap;
+            const occ_bar: f32 = 60;
+            const shared_x = occ_x + occ_bar + d.width("48/48", .{}) + 2 * gap;
+            const stack_x = shared_x + d.width("shared", .{}) + gap;
+            const code_x = stack_x + d.width("stack", .{}) + gap;
+            d.label(cx[0], y, dim, "shaders", .{});
+            d.label(regs_x, y, dim, "regs", .{});
+            d.label(occ_x, y, dim, "occupancy", .{});
+            d.label(shared_x, y, dim, "shared", .{});
+            d.label(stack_x, y, dim, "stack", .{});
+            d.label(code_x, y, dim, "code", .{});
+            y += 18;
+            for (rows[0..nr]) |r| {
+                const e = r.e;
+                if (r.n > 1) d.label(cx[0], y, white, "{s} ×{d}", .{ e.info.name, r.n }) else d.label(cx[0], y, white, "{s}", .{e.info.name});
+                if (e.get("Register Count")) |val| d.label(regs_x, y, white, "{d:.0}", .{val});
                 if (e.warpsByRegisters()) |w| {
                     const f = @as(f32, @floatFromInt(w)) / 48;
-                    Bar.draw(g, 200, y + 2, 80, f, if (f >= 0.5) green else if (f >= 0.25) amber else red, off);
-                    d.label(286, y, white, "{d}/48", .{w});
+                    Bar.draw(g, occ_x, y + 2, occ_bar, f, if (f >= 0.5) green else if (f >= 0.25) amber else red, off);
+                    d.label(occ_x + occ_bar + 6, y, white, "{d}/48", .{w});
                 }
-                if (e.get("Shared Memory Size")) |sm| d.label(350, y, if (sm > 0) white else dim, "{d:.0}", .{sm});
-                if (e.get("Stack Size")) |st| d.label(420, y, if (st > 0) amber else dim, "{d:.0}", .{st});
-                if (e.get("Binary Size")) |bs| d.label(480, y, dim, "{d:.1}K", .{bs / 1024});
+                if (e.get("Shared Memory Size")) |val| d.label(shared_x, y, if (val > 0) white else dim, "{d:.0}", .{val}) else d.label(shared_x, y, dim, "–", .{});
+                if (e.get("Stack Size")) |val| d.label(stack_x, y, if (val > 0) amber else dim, "{d:.0}", .{val});
+                if (e.get("Binary Size")) |val| d.label(code_x, y, dim, "{d:.1}K", .{val / 1024});
                 y += 18;
             }
             y += 8;
