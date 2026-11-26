@@ -6,7 +6,8 @@
 //! Two inputs:
 //!   * `encode(Decoder.Frame)` — a decoded frame, copied plane by plane (transcode);
 //!   * `encodeImage(rgb image)` — any RGB image (e.g. a screencast frame),
-//!     converted by a compute pass (rgb_to_nv12) straight into the source frame.
+//!     converted by gpu.ColorConvert straight into the source frame, to the
+//!     `signal` (matrix, range, depth, transfer) the stream is tagged with.
 //!
 //! Frame sync follows FFmpeg's AVVkFrame protocol: lock, wait at `sem_value`,
 //! signal `sem_value + 1`, unlock.
@@ -20,16 +21,27 @@ const Frames = @import("Frames.zig");
 const Output = @import("Output.zig");
 const averr = @import("container").averr;
 const vk = gpu.vk;
-const spirv = @import("spirv");
 
 pub const Codec = enum { h264, hevc };
+
+pub const Signal = struct {
+    yuv: gpu.color.Yuv = .{},
+    transfer: gpu.color.Transfer = .gamma22,
+    primaries: gpu.color.Primaries = .bt709,
+};
+
+pub const Rgb = struct {
+    heap: *gpu.Heap,
+    convert: *gpu.ColorConvert,
+    /// What the RGB source holds.
+    transfer: gpu.color.Transfer,
+    luminance: gpu.color.Luminance = gpu.color.Luminance.sdr,
+};
 
 pub const Options = struct {
     codec: Codec,
     width: u32,
     height: u32,
-    /// 10-bit (P010) instead of 8-bit (NV12) source frames.
-    deep: bool = false,
     /// Time base of the pts the frames carry (the decoder's stream time base).
     time_base: c.AVRational,
     framerate: c.AVRational,
@@ -39,10 +51,11 @@ pub const Options = struct {
     gop: ?u32 = null,
     /// Output container wants codec headers out of band (MP4, MKV).
     global_header: bool = true,
-    /// For `encodeImage` (RGB input): the descriptor heap the conversion uses.
-    heap: ?*gpu.Heap = null,
-    /// What the input RGB is (tagged on the stream).
-    rgb_is_srgb: bool = false,
+    /// The signal written (and tagged in the stream): Y'CbCr encoding (depth 8 →
+    /// NV12, 10 → P010), transfer, primaries.
+    signal: Signal = .{},
+    /// RGB input (`encodeImage`): converted by the device's ColorConvert.
+    rgb: ?Rgb = null,
 };
 
 gpa: std.mem.Allocator,
@@ -55,8 +68,8 @@ pools: std.ArrayList(*c.AVBufferPool) = .empty,
 rec: gpu.Recorder,
 params: *c.AVCodecParameters,
 frames_in: u64 = 0,
-heap: ?*gpu.Heap = null,
-rgb_shader: ?vk.ShaderEXT = null,
+signal: Signal,
+rgb: ?Rgb = null,
 
 pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
     const self = try gpa.create(Encoder);
@@ -79,13 +92,26 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
     codec.*.pix_fmt = c.AV_PIX_FMT_VULKAN;
     codec.*.hw_device_ctx = c.av_buffer_ref(device.hw);
     if (o.global_header) codec.*.flags |= c.AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (o.heap != null) {
-        // RGB input converted with BT.709 limited range (rgb_to_nv12).
-        codec.*.colorspace = c.AVCOL_SPC_BT709;
-        codec.*.color_range = c.AVCOL_RANGE_MPEG;
-        codec.*.color_primaries = c.AVCOL_PRI_BT709;
-        codec.*.color_trc = if (o.rgb_is_srgb) c.AVCOL_TRC_IEC61966_2_1 else c.AVCOL_TRC_BT709;
-    }
+    // Stream tags = the signal we write.
+    codec.*.colorspace = switch (o.signal.yuv.matrix) {
+        .bt601 => c.AVCOL_SPC_SMPTE170M,
+        .bt709 => c.AVCOL_SPC_BT709,
+        .bt2020 => c.AVCOL_SPC_BT2020_NCL,
+    };
+    codec.*.color_range = if (o.signal.yuv.range == .full) c.AVCOL_RANGE_JPEG else c.AVCOL_RANGE_MPEG;
+    codec.*.color_primaries = switch (o.signal.primaries) {
+        .bt709 => c.AVCOL_PRI_BT709,
+        .bt601_625 => c.AVCOL_PRI_BT470BG,
+        .bt601_525 => c.AVCOL_PRI_SMPTE170M,
+        .bt2020 => c.AVCOL_PRI_BT2020,
+        .display_p3 => c.AVCOL_PRI_SMPTE432,
+    };
+    codec.*.color_trc = switch (o.signal.transfer) {
+        .gamma22 => c.AVCOL_TRC_IEC61966_2_1, // sRGB-encoded (desktop content)
+        .linear => c.AVCOL_TRC_LINEAR,
+        .pq => c.AVCOL_TRC_SMPTE2084,
+        .hlg => c.AVCOL_TRC_ARIB_STD_B67,
+    };
     if (o.qp) |qp| {
         _ = c.av_opt_set_int(codec.*.priv_data, "qp", qp, 0);
         _ = c.av_opt_set(codec.*.priv_data, "rc_mode", "cqp", 0);
@@ -99,23 +125,20 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
         .frames_ref = c.av_hwframe_ctx_alloc(device.hw) orelse return error.OutOfMemory,
         .rec = try gpu.Recorder.init(device.ctx, gpa, device.ctx.main),
         .params = c.avcodec_parameters_alloc() orelse return error.OutOfMemory,
-        .heap = o.heap,
+        .signal = o.signal,
+        .rgb = o.rgb,
     };
-    if (o.heap != null) {
-        std.debug.assert(!o.deep); // 8-bit RGB sources → NV12
-        self.rgb_shader = try gpu.Shader.create(device.ctx, .compute, spirv.@"rgb_to_nv12.comp");
-    }
     // Source frames: ours (Frames), usable by any encode profile (video
     // maintenance 1), filled by transfer copies.
     const hwfc: *c.AVHWFramesContext = @ptrCast(@alignCast(self.frames_ref.*.data));
     hwfc.format = c.AV_PIX_FMT_VULKAN;
-    hwfc.sw_format = if (o.deep) c.AV_PIX_FMT_P010LE else c.AV_PIX_FMT_NV12;
+    hwfc.sw_format = if (o.signal.yuv.depth > 8) c.AV_PIX_FMT_P010LE else c.AV_PIX_FMT_NV12;
     hwfc.width = @intCast(o.width);
     hwfc.height = @intCast(o.height);
     const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(hwfc.hwctx));
     vkfc.usage = c.VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | c.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     vkfc.img_flags = c.VK_IMAGE_CREATE_VIDEO_PROFILE_INDEPENDENT_BIT_KHR;
-    if (o.heap != null) {
+    if (o.rgb != null) {
         // Per-plane storage views for the RGB conversion.
         vkfc.usage |= c.VK_IMAGE_USAGE_STORAGE_BIT;
         vkfc.img_flags |= c.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | c.VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -134,7 +157,6 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
 pub fn close(self: *Encoder) void {
     self.out.deinit();
     self.rec.deinit(self.ctx); // waits for our copies
-    if (self.rgb_shader) |sh| gpu.Shader.destroy(self.ctx, sh);
     var codec: [*c]c.AVCodecContext = self.codec;
     c.avcodec_free_context(&codec);
     c.av_buffer_unref(&self.frames_ref);
@@ -169,7 +191,8 @@ pub fn encode(self: *Encoder, src: Decoder.Frame) !void {
 /// `Options.time_base`. Returns the point on `timeline()` after which `src` is no
 /// longer read.
 pub fn encodeImage(self: *Encoder, src: *const gpu.Image, wait: ?vk.SemaphoreSubmitInfo, pts: i64) !u64 {
-    const heap = self.heap.?;
+    const rgb = self.rgb.?;
+    const heap = rgb.heap;
     const dst: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
     defer {
         var f: [*c]c.AVFrame = dst;
@@ -184,20 +207,21 @@ pub fn encodeImage(self: *Encoder, src: *const gpu.Image, wait: ?vk.SemaphoreSub
 
     // Views for this conversion; their slots are freed once the GPU is past it.
     const src_i = try heap.image(self.ctx, .sampled, src.handle, src.format);
-    const y_i = try heap.plane(self.ctx, .storage, d.image.handle, .r8_unorm, 0);
-    const uv_i = try heap.plane(self.ctx, .storage, d.image.handle, .r8g8_unorm, 1);
+    const plane_fmt = gpu.ColorConvert.planeFormats(self.signal.yuv.depth);
+    const y_i = try heap.plane(self.ctx, .storage, d.image.handle, plane_fmt[0], 0);
+    const uv_i = try heap.plane(self.ctx, .storage, d.image.handle, plane_fmt[1], 1);
 
     const cmd = try self.rec.begin(self.ctx);
     const range: vk.ImageSubresourceRange = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 };
     const bar: vk.ImageMemoryBarrier2 = .{ .src_stage_mask = .{ .compute_shader = true }, .src_access_mask = .{}, .dst_stage_mask = .{ .compute_shader = true }, .dst_access_mask = .{ .shader_storage_write = true }, .old_layout = @enumFromInt(d.vkf.layout[0]), .new_layout = gpu.Image.layout, .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED, .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED, .image = d.image.handle, .subresource_range = range };
     cmd.pipelineBarrier2(&.{ .image_memory_barrier_count = 1, .p_image_memory_barriers = @ptrCast(&bar) });
     heap.bind(cmd);
-    gpu.Shader.bindCompute(cmd, self.rgb_shader.?);
-    const w: u32 = @intCast(dst.width);
-    const h: u32 = @intCast(dst.height);
-    const Push = extern struct { size: [2]u32, src: u32, y: u32, uv: u32 };
-    gpu.Heap.push(cmd, &Push{ .size = .{ w, h }, .src = @intFromEnum(src_i), .y = @intFromEnum(y_i), .uv = @intFromEnum(uv_i) });
-    cmd.dispatch((w / 2 + 15) / 16, (h / 2 + 7) / 8, 1);
+    try rgb.convert.recordFromRgb(cmd, src_i, y_i, uv_i, .{ @intCast(dst.width), @intCast(dst.height) }, .{
+        .in = rgb.transfer,
+        .out = self.signal.transfer,
+        .yuv = self.signal.yuv,
+        .luminance = rgb.luminance,
+    });
 
     var waits: [2]vk.SemaphoreSubmitInfo = undefined;
     var nw: usize = 0;

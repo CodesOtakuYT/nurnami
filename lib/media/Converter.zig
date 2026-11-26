@@ -1,53 +1,30 @@
-//! Decoded YUV frame → RGBA image on the GPU through a hardware YCbCr sampler,
-//! sampling the decoder's image directly (no copy). Follows the AVVkFrame protocol:
-//! lock, wait the frame's timeline at `sem_value`, signal `sem_value + 1`, bump, unlock.
-//!
-//! One conversion + shader per colour configuration (format, matrix, range), created
-//! on first use and cached.
+//! Decoded frame → RGBA on the GPU, sampling the decoder's image directly (no copy):
+//! the conversion is gpu.ColorConvert's (owned here, one per device — the encoder
+//! uses the same one); this adds FFmpeg's AVVkFrame protocol (lock, wait the frame's
+//! timeline at `sem_value`, signal `sem_value + 1`, bump, unlock) and the per-frame
+//! YCbCr descriptor cache.
 const Converter = @This();
 const std = @import("std");
 const gpu = @import("gpu");
-const spirv = @import("spirv");
 const c = @import("c");
 const Decoder = @import("Decoder.zig");
 const vk = gpu.vk;
-const SpinLock = @import("sys").SpinLock;
 
-pub const max_configs = 8;
-
-const Config = struct {
-    ycbcr: gpu.Ycbcr,
-    shader: vk.ShaderEXT,
-    slots: u32,
-};
-
+convert: gpu.ColorConvert,
 ctx: *const gpu.Context,
-configs: [max_configs]*Config = undefined,
-count: usize = 0,
-gpa: std.mem.Allocator,
-/// Shared by decode threads of one device: config lookup/creation is locked.
-lock: SpinLock = .{},
 
 pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context) Converter {
-    return .{ .ctx = ctx, .gpa = gpa };
+    return .{ .convert = gpu.ColorConvert.init(gpa, ctx), .ctx = ctx };
 }
 
 pub fn deinit(self: *Converter) void {
-    for (self.configs[0..self.count]) |cfg| {
-        gpu.Shader.destroy(self.ctx, cfg.shader);
-        cfg.ycbcr.deinit(self.ctx);
-        self.gpa.destroy(cfg);
-    }
+    self.convert.deinit();
 }
 
-fn config(self: *Converter, heap: *const gpu.Heap, f: Decoder.Frame) !*Config {
-    const desc: gpu.Ycbcr.Desc = .{
+fn config(self: *Converter, heap: *const gpu.Heap, f: Decoder.Frame) !*gpu.ColorConvert.Config {
+    return self.convert.toRgbConfig(heap, .{
         .format = f.surface.image.format,
-        .model = switch (f.color.matrix) {
-            .bt601 => .bt601,
-            .bt709 => .bt709,
-            .bt2020 => .bt2020,
-        },
+        .model = f.color.matrix,
         .full_range = f.color.full_range,
         .x_chroma = switch (f.color.chroma) {
             .left, .top_left => .cosited_even,
@@ -57,18 +34,7 @@ fn config(self: *Converter, heap: *const gpu.Heap, f: Decoder.Frame) !*Config {
             .left, .center => .midpoint,
             .top_left, .top => .cosited_even,
         },
-    };
-    self.lock.lock();
-    defer self.lock.unlock();
-    for (self.configs[0..self.count]) |cfg| if (std.meta.eql(cfg.ycbcr.desc, desc)) return cfg;
-    std.debug.assert(self.count < max_configs);
-    const cfg = try self.gpa.create(Config);
-    try cfg.ycbcr.init(self.ctx, desc);
-    cfg.slots = try gpu.Ycbcr.descriptorCount(self.ctx, desc.format, f.surface.image_usage, f.surface.image_flags);
-    cfg.shader = try gpu.Shader.createWith(self.ctx, .compute, spirv.@"yuv_to_rgba.comp", .{ .ycbcr = &cfg.ycbcr, .heap_stride = @intCast(heap.stride) });
-    self.configs[self.count] = cfg;
-    self.count += 1;
-    return cfg;
+    }, f.surface.image_usage, f.surface.image_flags);
 }
 
 /// Semaphore ops the submission containing `record`'s commands must carry.
@@ -107,10 +73,7 @@ pub fn record(self: *Converter, cmd: vk.CommandBufferProxy, heap: *gpu.Heap, f: 
     };
     cmd.pipelineBarrier2(&.{ .image_memory_barrier_count = 1, .p_image_memory_barriers = @ptrCast(&b) });
 
-    gpu.Shader.bindCompute(cmd, cfg.shader);
-    const Push = extern struct { yuv_slot: u32, size: [2]u32, dst: u32 };
-    gpu.Heap.push(cmd, &Push{ .yuv_slot = @intFromEnum(s.ycbcr.?.index), .size = .{ f.width, f.height }, .dst = @intFromEnum(dst) });
-    cmd.dispatch((f.width + 15) / 16, (f.height + 7) / 8, 1);
+    gpu.ColorConvert.recordToRgb(cmd, cfg, s.ycbcr.?.index, .{ f.width, f.height }, dst);
 
     const v = s.vkf.sem_value[0];
     return .{

@@ -55,6 +55,7 @@ const Recorder = struct {
     cast: *portal.ScreenCast,
     gpu_single: *gpu.Single,
     heap: gpu.Heap,
+    convert: gpu.ColorConvert,
     dev: media.Device,
     pw: pipewire.Context = undefined,
     screen_core: ?pipewire.Core = null,
@@ -146,8 +147,9 @@ const Recorder = struct {
             .framerate = .{ .num = 60, .den = 1 },
             .qp = r.o.qp,
             .global_header = global,
-            .heap = &r.heap,
-            .rgb_is_srgb = true,
+            // Screen content is sRGB-encoded: keep that encoding, BT.709 limited 8-bit.
+            .signal = .{ .yuv = .{ .matrix = .bt709, .range = .limited, .depth = 8 }, .transfer = .gamma22, .primaries = .bt709 },
+            .rgb = .{ .heap = &r.heap, .convert = &r.convert, .transfer = .gamma22 },
         });
         r.v_out = try mux.addStream(r.venc.?.params, video_tb);
         if (r.sound != null) {
@@ -235,6 +237,7 @@ pub fn main(init: std.process.Init) !u8 {
         .cast = undefined,
         .gpu_single = &single,
         .heap = try gpu.Heap.init(&single.ctx, gpa),
+        .convert = gpu.ColorConvert.init(gpa, &single.ctx),
         .dev = try media.Device.init(&single.ctx),
         .pkt = c.av_packet_alloc().?,
     };
@@ -255,6 +258,7 @@ pub fn main(init: std.process.Init) !u8 {
         var p: [*c]c.AVPacket = r.pkt;
         c.av_packet_free(&p);
         r.dev.deinit();
+        r.convert.deinit();
         r.heap.deinit(&single.ctx, gpa);
     }
 

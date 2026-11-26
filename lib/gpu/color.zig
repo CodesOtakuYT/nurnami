@@ -67,6 +67,31 @@ pub const Primaries = enum {
     }
 };
 
+/// Y'CbCr matrix (BT.601 / BT.709 / BT.2020 non-constant luminance).
+pub const Matrix = enum {
+    bt601,
+    bt709,
+    bt2020,
+
+    /// Luma weights of R and B (G = 1 − Kr − Kb).
+    pub fn coefficients(m: Matrix) struct { kr: f32, kb: f32 } {
+        return switch (m) {
+            .bt601 => .{ .kr = 0.299, .kb = 0.114 },
+            .bt709 => .{ .kr = 0.2126, .kb = 0.0722 },
+            .bt2020 => .{ .kr = 0.2627, .kb = 0.0593 },
+        };
+    }
+};
+
+pub const Range = enum { limited, full };
+
+/// A Y'CbCr encoding: matrix, range, bits per sample (8 → NV12, 10 → P010).
+pub const Yuv = struct {
+    matrix: Matrix = .bt709,
+    range: Range = .limited,
+    depth: u8 = 8,
+};
+
 /// Encoding of the samples (ids shared with color.glsl).
 pub const Transfer = enum(u32) {
     linear = 0,

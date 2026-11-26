@@ -33,7 +33,8 @@ pub fn transcode(gpa: std.mem.Allocator, dev: *Device, in_path: []const u8, out_
         .codec = o.codec,
         .width = @intCast(p.width),
         .height = @intCast(p.height),
-        .deep = p.format == c.AV_PIX_FMT_YUV420P10LE,
+        // Planes are copied: the signal (and its tags) is the source's.
+        .signal = signalOf(p),
         .time_base = vst.time_base,
         .framerate = fr,
         .qp = o.qp,
@@ -103,4 +104,33 @@ pub fn transcode(gpa: std.mem.Allocator, dev: *Device, in_path: []const u8, out_
     try mux.finish();
     stats.bytes = mux.file.size;
     return stats;
+}
+
+/// The signal a stream carries, from its codec parameters (unspecified → BT.709 SDR).
+fn signalOf(p: *const c.AVCodecParameters) Encoder.Signal {
+    const desc = c.av_pix_fmt_desc_get(p.format);
+    return .{
+        .yuv = .{
+            .matrix = switch (p.color_space) {
+                c.AVCOL_SPC_BT2020_NCL, c.AVCOL_SPC_BT2020_CL => .bt2020,
+                c.AVCOL_SPC_SMPTE170M, c.AVCOL_SPC_BT470BG => .bt601,
+                else => .bt709,
+            },
+            .range = if (p.color_range == c.AVCOL_RANGE_JPEG) .full else .limited,
+            .depth = if (desc != null and desc.*.comp[0].depth > 8) 10 else 8,
+        },
+        .transfer = switch (p.color_trc) {
+            c.AVCOL_TRC_SMPTE2084 => .pq,
+            c.AVCOL_TRC_ARIB_STD_B67 => .hlg,
+            c.AVCOL_TRC_LINEAR => .linear,
+            else => .gamma22,
+        },
+        .primaries = switch (p.color_primaries) {
+            c.AVCOL_PRI_BT2020 => .bt2020,
+            c.AVCOL_PRI_SMPTE432 => .display_p3,
+            c.AVCOL_PRI_BT470BG => .bt601_625,
+            c.AVCOL_PRI_SMPTE170M => .bt601_525,
+            else => .bt709,
+        },
+    };
 }

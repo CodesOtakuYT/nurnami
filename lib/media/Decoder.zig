@@ -23,7 +23,7 @@ const vk = gpu.vk;
 pub const Surface = Frames.Surface;
 
 pub const Color = struct {
-    matrix: enum { bt601, bt709, bt2020 },
+    matrix: gpu.color.Matrix,
     full_range: bool,
     bit_depth: u8,
     /// 4:2:0 chroma siting.

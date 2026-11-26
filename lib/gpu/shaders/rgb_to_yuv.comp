@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "color.glsl"
+// RGB → 4:2:0 Y'CbCr into two planes (NV12 / P010), every parameter from
+// gpu.color: input transfer → linear → output transfer, the matrix (Kr, Kb), range
+// and bit depth. One invocation per 2×2 block: four luma codes, one chroma pair
+// (the average of the block). Codes are written to UNORM plane views: `out_scale`
+// maps a code to the view's range (8-bit: 1/255; P010 in R16: 2^6/65535).
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(descriptor_heap) uniform texture2D textures[];
+layout(descriptor_heap) uniform writeonly image2D images[];
+layout(push_constant, scalar) uniform Push {
+    uvec2 size; uint src; uint y_plane; uint uv_plane;
+    float kr; float kb;
+    uint full_range; uint depth; float out_scale;
+    uint in_tf; uint out_tf; float lmin; float lmax;
+} p;
+
+void main() {
+    uvec2 blk = gl_GlobalInvocationID.xy;
+    uvec2 o = blk * 2u;
+    if (any(greaterThanEqual(o, p.size))) return;
+    float kg = 1.0 - p.kr - p.kb;
+    float maxc = float((1u << p.depth) - 1u);
+    float k = float(1u << (p.depth - 8u)); // limited-range codes scale with depth
+    vec2 cbcr = vec2(0.0);
+    for (uint j = 0u; j < 2u; j++) for (uint i = 0u; i < 2u; i++) {
+        ivec2 at = ivec2(min(o + uvec2(i, j), p.size - 1u));
+        vec3 rgb = texelFetch(textures[p.src], at, 0).rgb;
+        vec3 e = from_linear(to_linear(rgb, p.in_tf, p.lmin, p.lmax), p.out_tf, p.lmin, p.lmax);
+        float y = p.kr * e.r + kg * e.g + p.kb * e.b;
+        vec2 c = vec2((e.b - y) / (2.0 * (1.0 - p.kb)), (e.r - y) / (2.0 * (1.0 - p.kr)));
+        float ycode = p.full_range != 0u ? round(y * maxc) : round((16.0 + 219.0 * y) * k);
+        imageStore(images[p.y_plane], ivec2(o + uvec2(i, j)), vec4(ycode * p.out_scale));
+        cbcr += c;
+    }
+    cbcr /= 4.0;
+    vec2 ccode = p.full_range != 0u ? round((cbcr + 0.5) * maxc) : round((128.0 + 224.0 * cbcr) * k);
+    imageStore(images[p.uv_plane], ivec2(blk), vec4(ccode * p.out_scale, 0.0, 0.0));
+}

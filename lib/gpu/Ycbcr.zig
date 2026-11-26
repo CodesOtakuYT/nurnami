@@ -13,7 +13,8 @@ const std = @import("std");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
 
-pub const Model = enum { bt601, bt709, bt2020 };
+/// The matrix (one definition: gpu.color).
+pub const Model = @import("color.zig").Matrix;
 
 /// Where chroma samples sit relative to luma, per axis (Vulkan can express
 /// co-sited-with-even-luma or midpoint).
