@@ -7,6 +7,9 @@
 //! against the views (topmost = last) and delivered in view-local pixels.
 //!
 //! No Wayland here: the runtime uses this per surface, the harness uses it headless.
+//!
+//! Colors in this API (backgrounds, view clears, Painter) are premultiplied and
+//! sRGB-encoded; targets hold linear light (gpu.color), so they're linearized here.
 const std = @import("std");
 const gpu = @import("gpu");
 const vk = gpu.vk;
@@ -104,13 +107,13 @@ pub fn compose(f: Frame, views: []const View) void {
     for (views) |v| if (v.visible) {
         if (v.handler.prepare) |p| p(v.handler.ctx, f.cmd, viewTarget(f, v));
     };
-    gpu.beginRendering(f.cmd, f.target.view, extent, f.background);
+    gpu.beginRendering(f.cmd, f.target.view, extent, gpu.color.srgbToLinear(f.background));
     for (views) |v| {
         if (!v.visible) continue;
         const t = viewTarget(f, v);
         if (t.area.extent.width == 0 or t.area.extent.height == 0) continue;
         if (v.clear) |col| {
-            const att: vk.ClearAttachment = .{ .aspect_mask = .{ .color = true }, .color_attachment = 0, .clear_value = .{ .color = .{ .float_32 = col } } };
+            const att: vk.ClearAttachment = .{ .aspect_mask = .{ .color = true }, .color_attachment = 0, .clear_value = .{ .color = .{ .float_32 = gpu.color.srgbToLinear(col) } } };
             const rect: vk.ClearRect = .{ .rect = t.area, .base_array_layer = 0, .layer_count = 1 };
             f.cmd.clearAttachments(&.{att}, &.{rect});
         }
@@ -144,7 +147,7 @@ pub const Painter = struct {
         const x2 = std.math.clamp(@round(ax + (x + w) * p.k), x1, ax + @as(f32, @floatFromInt(p.area.extent.width)));
         const y2 = std.math.clamp(@round(ay + (y + h) * p.k), y1, ay + @as(f32, @floatFromInt(p.area.extent.height)));
         if (x2 - x1 < 1 or y2 - y1 < 1) return;
-        const att: vk.ClearAttachment = .{ .aspect_mask = .{ .color = true }, .color_attachment = 0, .clear_value = .{ .color = .{ .float_32 = color } } };
+        const att: vk.ClearAttachment = .{ .aspect_mask = .{ .color = true }, .color_attachment = 0, .clear_value = .{ .color = .{ .float_32 = gpu.color.srgbToLinear(color) } } };
         const r: vk.ClearRect = .{ .rect = .{ .offset = .{ .x = @intFromFloat(x1), .y = @intFromFloat(y1) }, .extent = .{ .width = @intFromFloat(x2 - x1), .height = @intFromFloat(y2 - y1) } }, .base_array_layer = 0, .layer_count = 1 };
         p.cmd.clearAttachments(&.{att}, &.{r});
     }

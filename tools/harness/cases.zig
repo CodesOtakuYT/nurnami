@@ -21,7 +21,7 @@ pub const all = [_]harness.Case{
 fn clear(h: *H) !gpu.Image {
     const img = try h.target(64, 64);
     const cmd = try h.rec.begin(h.ctx);
-    cmd.clearColorImage(img.handle, gpu.Image.layout, &.{ .float_32 = .{ 0.2, 0.4, 0.8, 1 } }, &.{gpu.Image.range()});
+    cmd.clearColorImage(img.handle, gpu.Image.layout, &.{ .float_32 = gpu.color.srgbToLinear(.{ 0.2, 0.4, 0.8, 1 }) }, &.{gpu.Image.range()});
     _ = try h.rec.submit(h.ctx, &.{}, &.{});
     return img;
 }
@@ -37,7 +37,7 @@ fn texturedTriangle(h: *H) !gpu.Image {
     const target = try h.target(ext.width, ext.height);
 
     // 4x4 checker, uploaded straight from the CPU (host image copy).
-    var tex = try gpu.Image.init(h.ctx, .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .sampled = true } });
+    var tex = try gpu.Image.init(h.ctx, .{ .format = .r8g8b8a8_srgb, .extent = .{ .width = 4, .height = 4 }, .usage = .{ .sampled = true } });
     defer tex.deinit(h.ctx);
     var checker: [4 * 4 * 4]u8 = undefined;
     for (0..16) |i| {
@@ -54,9 +54,9 @@ fn texturedTriangle(h: *H) !gpu.Image {
     var vb = try gpu.Buffer.init(h.ctx, 3 * @sizeOf(Vertex), .{ .storage_buffer = true });
     defer vb.deinit(h.ctx);
     @memcpy(vb.slice(Vertex)[0..3], &[_]Vertex{
-        .{ .pos = .{ 0, -0.8 }, .uv = .{ 0.5, 0 }, .color = .{ 1, 0.2, 0.2, 1 } },
-        .{ .pos = .{ 0.8, 0.8 }, .uv = .{ 1, 1 }, .color = .{ 0.2, 1, 0.2, 1 } },
-        .{ .pos = .{ -0.8, 0.8 }, .uv = .{ 0, 1 }, .color = .{ 0.2, 0.2, 1, 1 } },
+        .{ .pos = .{ 0, -0.8 }, .uv = .{ 0.5, 0 }, .color = gpu.color.srgbToLinear(.{ 1, 0.2, 0.2, 1 }) },
+        .{ .pos = .{ 0.8, 0.8 }, .uv = .{ 1, 1 }, .color = gpu.color.srgbToLinear(.{ 0.2, 1, 0.2, 1 }) },
+        .{ .pos = .{ -0.8, 0.8 }, .uv = .{ 0, 1 }, .color = gpu.color.srgbToLinear(.{ 0.2, 0.2, 1, 1 }) },
     });
 
     const vs = try gpu.Shader.create(h.ctx, .vertex, spirv.@"textured.vert");
@@ -66,7 +66,7 @@ fn texturedTriangle(h: *H) !gpu.Image {
 
     const cmd = try h.rec.begin(h.ctx);
     heap.bind(cmd);
-    gpu.beginRendering(cmd, target.view, ext, .{ 0.05, 0.05, 0.08, 1 });
+    gpu.beginRendering(cmd, target.view, ext, gpu.color.srgbToLinear(.{ 0.05, 0.05, 0.08, 1 }));
     gpu.Shader.defaultGraphicsState(cmd, gpu.fullRect(ext));
     gpu.Shader.bindGraphics(cmd, vs, fs);
     const Push = extern struct { vertices: u64, texture: u32, sampler_index: u32 };
@@ -107,7 +107,7 @@ fn textCase(h: *H) !gpu.Image {
 
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
-    gpu.beginRendering(cmd, target.view, ext, .{ 0.07, 0.07, 0.1, 1 });
+    gpu.beginRendering(cmd, target.view, ext, gpu.color.srgbToLinear(.{ 0.07, 0.07, 0.1, 1 }));
     try r.draw(cmd, &atlas, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
@@ -139,7 +139,7 @@ fn paragraphCase(h: *H) !gpu.Image {
     try r.layout(&atlas, &font, l, 20, 12, .{ 0.9, 0.92, 1, 1 });
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
-    gpu.beginRendering(cmd, target.view, ext, .{ 0.07, 0.07, 0.1, 1 });
+    gpu.beginRendering(cmd, target.view, ext, gpu.color.srgbToLinear(.{ 0.07, 0.07, 0.1, 1 }));
     try r.draw(cmd, &atlas, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
@@ -216,7 +216,8 @@ fn videoCase(comptime clip: []const u8) fn (*H) anyerror!gpu.Image {
             while (try d.next()) |f| : (n += 1) {
                 defer d.release(f);
                 if (n != 15) continue;
-                const target = try h.target(f.width, f.height);
+                // The converter's output is display-encoded RGB (vs FFmpeg's).
+                const target = try h.encodedTarget(f.width, f.height);
                 const dst = try h.heap.image(h.ctx, .storage, target.handle, target.format);
                 defer h.heap.release(h.gpa, dst);
                 const cmd = try h.rec.begin(h.ctx);

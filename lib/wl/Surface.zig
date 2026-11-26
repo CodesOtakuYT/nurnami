@@ -36,6 +36,10 @@ fractional: *c.struct_wp_fractional_scale_v1,
 /// be dmabufs, so surfaces showing e.g. single-pixel buffers never get one.
 syncobj: ?*c.struct_wp_linux_drm_syncobj_surface_v1 = null,
 subsurface: ?*c.struct_wl_subsurface = null,
+/// Color management for this surface (created on first `describe`), and the
+/// description last set.
+color: ?*c.struct_wp_color_management_surface_v1 = null,
+described: ?*c.struct_wp_image_description_v1 = null,
 /// Preferred scale ×120 (wp_fractional_scale); 120 = 1.0.
 scale120: u32 = 120,
 /// Outputs this surface is currently on.
@@ -80,10 +84,23 @@ pub fn deinit(self: *Surface) void {
     for (self.feedbacks) |f| if (f) |e| c.wp_presentation_feedback_destroy(e.fb);
     if (self.subsurface) |ss| c.wl_subsurface_destroy(ss);
     if (self.syncobj) |so| c.wp_linux_drm_syncobj_surface_v1_destroy(so);
+    if (self.color) |cs| c.wp_color_management_surface_v1_destroy(cs);
     c.wp_fractional_scale_v1_destroy(self.fractional);
     c.wp_fifo_v1_destroy(self.fifo);
     c.wp_viewport_destroy(self.viewport);
     c.wl_surface_destroy(self.surface);
+}
+
+/// Describe what this surface's buffers contain (applied on the next commit).
+pub fn describe(self: *Surface, desc: *c.struct_wp_image_description_v1) void {
+    if (self.described == desc) return;
+    const cs = self.color orelse blk: {
+        const x = c.wp_color_manager_v1_get_surface(self.display.globals.wp_color_manager_v1, self.surface).?;
+        self.color = x;
+        break :blk x;
+    };
+    c.wp_color_management_surface_v1_set_image_description(cs, desc, c.WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+    self.described = desc;
 }
 
 /// Explicit-sync object for dmabuf presentation (created once).

@@ -229,6 +229,9 @@ pub fn shaderModule(b: *std.Build, dir: []const u8, files: []const []const u8, o
     var src: std.ArrayList(u8) = .empty;
     for (files) |f| {
         const cmd = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.4", "-Werror" });
+        // Shared GLSL (color math) for every shader; tracked so edits rebuild.
+        cmd.addPrefixedDirectoryArg("-I", b.path("lib/gpu/shaders"));
+        cmd.addFileInput(b.path("lib/gpu/shaders/color.glsl"));
         cmd.addArg(if (optimize == .debug) "-g" else "-O");
         cmd.addArg("-o");
         const spv_name = b.fmt("{s}.spv", .{f});

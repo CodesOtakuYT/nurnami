@@ -16,7 +16,12 @@ const vk = gpu.vk;
 const media = @import("media");
 
 pub const golden_dir = "tests/golden";
-pub const format: vk.Format = .r8g8b8a8_unorm;
+/// Render cases draw what the runtime draws: linear light in half floats
+/// (gpu.color). Goldens are 8-bit sRGB; linear results are encoded for comparison.
+pub const format: vk.Format = .r16g16b16a16_sfloat;
+/// Goldens, and cases whose output is already display-encoded (video conversion
+/// against FFmpeg's RGB).
+pub const encoded_format: vk.Format = .r8g8b8a8_unorm;
 
 /// What a case gets: the device, a main-queue recorder, the descriptor heap.
 pub const H = struct {
@@ -27,10 +32,20 @@ pub const H = struct {
     /// One per device (YCbCr conversions + their shaders are device-lifetime objects).
     converter: *media.Converter,
 
-    /// Render target for a case: RGBA8, usable as attachment, storage and transfer dst.
+    /// Render target for a case: linear RGBA16F, usable as attachment, storage and
+    /// transfer dst.
     pub fn target(h: *H, width: u32, height: u32) !gpu.Image {
+        return h.targetOf(format, width, height);
+    }
+
+    /// Target for already-encoded output (compared as-is).
+    pub fn encodedTarget(h: *H, width: u32, height: u32) !gpu.Image {
+        return h.targetOf(encoded_format, width, height);
+    }
+
+    fn targetOf(h: *H, f: vk.Format, width: u32, height: u32) !gpu.Image {
         return gpu.Image.init(h.ctx, .{
-            .format = format,
+            .format = f,
             .extent = .{ .width = width, .height = height },
             .usage = .{ .color_attachment = true, .storage = true, .transfer_dst = true },
         });
@@ -52,25 +67,35 @@ pub const Case = struct {
 const Diff = struct { bad: u32, max_delta: u32 };
 
 fn gpuDiff(h: *H, got: *const gpu.Image, want: *const gpu.Image, tolerance: u8, shader: vk.ShaderEXT, result: *gpu.Buffer) !Diff {
-    const a = try h.heap.image(h.ctx, .storage, got.handle, format);
+    const a = try h.heap.image(h.ctx, .storage, got.handle, got.format);
     defer h.heap.release(h.gpa, a);
-    const b = try h.heap.image(h.ctx, .storage, want.handle, format);
+    const b = try h.heap.image(h.ctx, .storage, want.handle, want.format);
     defer h.heap.release(h.gpa, b);
     @memset(result.mapped, 0);
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
     gpu.Shader.bindCompute(cmd, shader);
-    const Push = extern struct { result: u64, a: u32, b: u32, size: [2]u32, tolerance: u32 };
-    gpu.Heap.push(cmd, &Push{ .result = result.address, .a = @intFromEnum(a), .b = @intFromEnum(b), .size = .{ got.extent.width, got.extent.height }, .tolerance = tolerance });
+    const Push = extern struct { result: u64, a: u32, b: u32, size: [2]u32, tolerance: u32, a_linear: u32 };
+    gpu.Heap.push(cmd, &Push{ .result = result.address, .a = @intFromEnum(a), .b = @intFromEnum(b), .size = .{ got.extent.width, got.extent.height }, .tolerance = tolerance, .a_linear = @intFromBool(got.format == format) });
     cmd.dispatch((got.extent.width + 7) / 8, (got.extent.height + 7) / 8, 1);
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
     return result.slice(Diff)[0];
 }
 
+/// The image as 8-bit sRGB (linear targets are encoded: premultiplied, straight
+/// encode of each channel — targets are opaque or composited on black).
 fn readback(h: *H, img: *const gpu.Image) !pix.Rgba8 {
     try h.rec.wait(h.ctx, h.rec.timeline.value);
     const out = try pix.Rgba8.alloc(h.gpa, img.extent.width, img.extent.height);
-    try img.readback(h.ctx, out.data);
+    if (img.format == encoded_format) {
+        try img.readback(h.ctx, out.data);
+        return out;
+    }
+    const half = try h.gpa.alloc(f16, @as(usize, img.extent.width) * img.extent.height * 4);
+    defer h.gpa.free(half);
+    try img.readback(h.ctx, std.mem.sliceAsBytes(half));
+    for (half, out.data) |v, *o| o.* = @intFromFloat(@round(gpu.color.srgbEncode(@floatCast(v)) * 255));
+    for (0..out.data.len / 4) |i| out.data[i * 4 + 3] = @intFromFloat(@round(std.math.clamp(@as(f32, @floatCast(half[i * 4 + 3])), 0, 1) * 255));
     return out;
 }
 
@@ -140,7 +165,7 @@ pub fn main(init: std.process.Init) !u8 {
             failed += 1;
             continue;
         }
-        var want = try h.target(want_cpu.width, want_cpu.height);
+        var want = try h.encodedTarget(want_cpu.width, want_cpu.height);
         defer want.deinit(ctx);
         try want.upload(ctx, want_cpu.data);
 

@@ -402,6 +402,8 @@ pub const Layer = struct {
     /// Sync children's commits are cached until the parent commits; desync ones apply
     /// immediately and must not cost the parent a commit.
     mode: Mode = .desync,
+    /// What the buffers contain (described to the compositor on every commit).
+    space: gpu.color.Space = .srgb,
 
     // .views / .custom
     swapchain: ?*present.Swapchain = null,
@@ -555,6 +557,29 @@ pub const Layer = struct {
     }
 
     /// Change a solid layer's color.
+    /// What this layer's buffers contain (see gpu.color). UI layers stay sRGB; a
+    /// video describes its surface as its stream's space.
+    pub fn setSpace(l: *Layer, s: gpu.color.Space) void {
+        l.space = s;
+    }
+
+    /// The surface's image description for `space` (cached by the display).
+    fn describe(l: *Layer) void {
+        const s = l.space;
+        const lum = s.luminance();
+        const desc = l.rt.display.description(.{
+            .primaries = s.primaries.xy(),
+            .min_lum = lum.min,
+            .max_lum = lum.max,
+            .reference_lum = lum.reference,
+            .mastering = if (s.mastering) |m| .{ .primaries = m.primaries, .min = m.min, .max = m.max } else null,
+            .max_cll = s.max_cll,
+            .max_fall = s.max_fall,
+        }) catch |e| std.debug.panic("runtime: image description: {t}", .{e});
+        l.surface.describe(desc);
+    }
+
+    /// Solid color: premultiplied, sRGB-encoded (linearized for the surface).
     pub fn setColor(l: *Layer, rgba: [4]f32) void {
         l.content = .{ .solid = rgba };
         if (l.solid_buffer) |b| c.wl_buffer_destroy(b);
@@ -625,6 +650,7 @@ pub const Layer = struct {
     }
 
     fn commitNow(l: *Layer, tag: ?i64) void {
+        l.describe();
         const seq = l.surface.requestFeedback();
         l.surface.commit();
         if (tag) |t| l.tracker.committed(seq, sys.time.monotonicNs(), t);
@@ -669,7 +695,8 @@ pub const Layer = struct {
                             return @intFromFloat(@round(@as(f64, std.math.clamp(x, 0, 1)) * @as(f64, std.math.maxInt(u32))));
                         }
                     }.f;
-                    l.solid_buffer = c.wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(l.rt.display.globals.wp_single_pixel_buffer_manager_v1, ch(rgba[0]), ch(rgba[1]), ch(rgba[2]), ch(rgba[3])).?;
+                    const lin = gpu.color.srgbToLinear(rgba); // the surface is linear
+                    l.solid_buffer = c.wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(l.rt.display.globals.wp_single_pixel_buffer_manager_v1, ch(lin[0]), ch(lin[1]), ch(lin[2]), ch(lin[3])).?;
                 }
                 c.wl_surface_attach(l.surface.surface, l.solid_buffer, 0, 0);
                 c.wl_surface_damage_buffer(l.surface.surface, 0, 0, 1, 1);

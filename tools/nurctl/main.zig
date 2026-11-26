@@ -4,6 +4,8 @@
 //!   nurctl diff <a.pam> <b.pam> <out.png> [tolerance]
 //!                                   heat map of per-pixel max-channel deltas + stats
 //!   nurctl device                   print what the gpu layer sees on this machine
+//!   nurctl colors                   compositor color management + fp16/10-bit dmabuf
+//!                                   formats it accepts (what the color pipeline needs)
 //!   nurctl decode <file> <frame> <out.png>
 //!                                   hardware-decode one frame (Vulkan Video on our
 //!                                   device) and convert it with the YCbCr sampler
@@ -11,6 +13,7 @@ const std = @import("std");
 const pix = @import("pix");
 const gpu = @import("gpu");
 const media = @import("media");
+const wl = @import("wl");
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
@@ -18,6 +21,7 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) return usage();
     const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "colors")) return colors(gpa);
     if (std.mem.eql(u8, cmd, "png") and args.len == 4) {
         const dir = std.Io.Dir.cwd();
         const bytes = try dir.readFileAlloc(io, args[2], gpa, .limited(1 << 28));
@@ -143,4 +147,65 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_p
 fn usage() u8 {
     std.debug.print("usage: nurctl png <in.pam> <out.png> | nurctl device | nurctl decode <file> <frame> <out.png>\n", .{});
     return 2;
+}
+
+fn colors(gpa: std.mem.Allocator) !u8 {
+    const c = wl.c;
+    var d: wl.Display = undefined;
+    try d.init(gpa);
+    defer d.deinit(gpa);
+    const caps = d.color;
+    const Named = struct { v: u32, n: []const u8 };
+    const groups = [_]struct { title: []const u8, set: u32, items: []const Named }{
+        .{ .title = "features", .set = caps.features, .items = &.{
+            .{ .v = c.WP_COLOR_MANAGER_V1_FEATURE_ICC_V2_V4, .n = "icc" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC, .n = "parametric" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES, .n = "set_primaries" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_FEATURE_SET_TF_POWER, .n = "set_tf_power" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES, .n = "set_luminances" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES, .n = "set_mastering_display_primaries" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_FEATURE_EXTENDED_TARGET_VOLUME, .n = "extended_target_volume" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB, .n = "windows_scrgb" },
+        } },
+        .{ .title = "transfer functions", .set = caps.tfs, .items = &.{
+            .{ .v = c.WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886, .n = "bt1886" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22, .n = "gamma22" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28, .n = "gamma28" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR, .n = "ext_linear" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB, .n = "srgb" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ, .n = "st2084_pq" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG, .n = "hlg" },
+        } },
+        .{ .title = "primaries", .set = caps.primaries, .items = &.{
+            .{ .v = c.WP_COLOR_MANAGER_V1_PRIMARIES_SRGB, .n = "srgb" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_PRIMARIES_BT2020, .n = "bt2020" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3, .n = "display_p3" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_PRIMARIES_ADOBE_RGB, .n = "adobe_rgb" },
+        } },
+        .{ .title = "intents", .set = caps.intents, .items = &.{
+            .{ .v = c.WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL, .n = "perceptual" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_RENDER_INTENT_RELATIVE, .n = "relative" },
+            .{ .v = c.WP_COLOR_MANAGER_V1_RENDER_INTENT_ABSOLUTE, .n = "absolute" },
+        } },
+    };
+    for (groups) |g| {
+        std.debug.print("{s}:", .{g.title});
+        for (g.items) |it| if (wl.Display.ColorCaps.has(g.set, it.v)) std.debug.print(" {s}", .{it.n});
+        std.debug.print("\n", .{});
+    }
+    const fourcc = [_]struct { v: u32, n: []const u8 }{
+        .{ .v = 0x48344241, .n = "ABGR16161616F" }, // 'AB4H'
+        .{ .v = 0x48344258, .n = "XBGR16161616F" }, // 'XB4H'
+        .{ .v = 0x30334241, .n = "ABGR2101010" }, // 'AB30'
+        .{ .v = 0x30334258, .n = "XBGR2101010" }, // 'XB30'
+        .{ .v = 0x34324241, .n = "ABGR8888" },
+    };
+    for (fourcc) |f| {
+        var n: usize = 0;
+        for (d.dmabuf.formats.items) |fm| {
+            if (fm.format == f.v and fm.device == d.dmabuf.main_device) n += 1;
+        }
+        std.debug.print("dmabuf {s}: {d} modifiers on the main device\n", .{ f.n, n });
+    }
+    return 0;
 }

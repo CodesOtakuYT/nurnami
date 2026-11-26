@@ -38,6 +38,8 @@ pub const Color = struct {
     bit_depth: u8,
     /// 4:2:0 chroma siting.
     chroma: Chroma,
+    /// Primaries, transfer and HDR metadata of the decoded RGB.
+    space: gpu.color.Space,
 };
 
 pub const Chroma = enum {
@@ -243,6 +245,7 @@ fn wrap(self: *Decoder, frame: *c.AVFrame) Frame {
         .height = @intCast(frame.height),
         .pts_ns = c.av_rescale_q(pts, self.time_base, .{ .num = 1, .den = 1_000_000_000 }),
         .color = .{
+            .space = spaceOf(frame),
             .matrix = switch (frame.colorspace) {
                 c.AVCOL_SPC_BT709 => .bt709,
                 c.AVCOL_SPC_BT2020_NCL, c.AVCOL_SPC_BT2020_CL => .bt2020,
@@ -372,4 +375,52 @@ fn freeSurface(opaque_: ?*anyopaque, _: [*c]u8) callconv(.c) void {
     s.image.deinit(s.ctx);
     c.av_free(s.vkf);
     s.gpa.destroy(s);
+}
+
+/// Color space of a decoded frame; unspecified fields follow the height convention
+/// (HD and up: BT.709) like the matrix does.
+fn spaceOf(frame: *const c.AVFrame) gpu.color.Space {
+    var s: gpu.color.Space = .{
+        .primaries = switch (frame.color_primaries) {
+            c.AVCOL_PRI_BT2020 => .bt2020,
+            c.AVCOL_PRI_BT470BG => .bt601_625,
+            c.AVCOL_PRI_SMPTE170M, c.AVCOL_PRI_SMPTE240M => .bt601_525,
+            c.AVCOL_PRI_SMPTE432 => .display_p3,
+            c.AVCOL_PRI_BT709 => .bt709,
+            else => if (frame.height > 576) .bt709 else .bt601_625,
+        },
+        .transfer = switch (frame.color_trc) {
+            c.AVCOL_TRC_SMPTE2084 => .pq,
+            c.AVCOL_TRC_ARIB_STD_B67 => .hlg,
+            c.AVCOL_TRC_IEC61966_2_1 => .srgb,
+            c.AVCOL_TRC_LINEAR => .linear,
+            else => .bt1886, // BT.709/601/2020 SDR video, and unspecified
+        },
+    };
+    if (c.av_frame_get_side_data(frame, c.AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) |sd| {
+        const m: *const c.AVMasteringDisplayMetadata = @ptrCast(@alignCast(sd.*.data));
+        if (m.has_primaries != 0 and m.has_luminance != 0) {
+            const q = struct {
+                fn f(r: c.AVRational) f64 {
+                    return @as(f64, @floatFromInt(r.num)) / @as(f64, @floatFromInt(r.den));
+                }
+            }.f;
+            s.mastering = .{
+                .primaries = .{
+                    .{ q(m.display_primaries[0][0]), q(m.display_primaries[0][1]) },
+                    .{ q(m.display_primaries[1][0]), q(m.display_primaries[1][1]) },
+                    .{ q(m.display_primaries[2][0]), q(m.display_primaries[2][1]) },
+                    .{ q(m.white_point[0]), q(m.white_point[1]) },
+                },
+                .min = @floatCast(q(m.min_luminance)),
+                .max = @floatCast(q(m.max_luminance)),
+            };
+        }
+    }
+    if (c.av_frame_get_side_data(frame, c.AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)) |sd| {
+        const l: *const c.AVContentLightMetadata = @ptrCast(@alignCast(sd.*.data));
+        s.max_cll = l.MaxCLL;
+        s.max_fall = l.MaxFALL;
+    }
+    return s;
 }

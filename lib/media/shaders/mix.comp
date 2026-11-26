@@ -3,15 +3,18 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_samplerless_texture_functions : require
-// Frame-queue mix: dst = wa·a + wb·b (wb = 0 for a single frame).
+#extension GL_GOOGLE_include_directive : require
+#include "color.glsl"
+// Frame-queue mix in linear light: dst = wa·lin(a) + wb·lin(b) (wb = 0 for one frame).
+// Slots hold source-encoded RGB; dst is the surface's linear, normalized range.
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(descriptor_heap) uniform texture2D frames[];
 layout(descriptor_heap) uniform writeonly image2D images[];
-layout(push_constant, scalar) uniform Push { uvec2 size; uint a; uint b; uint dst; float wa; float wb; } p;
+layout(push_constant, scalar) uniform Push { uvec2 size; uint a; uint b; uint dst; float wa; float wb; uint tf; float lmin; float lmax; } p;
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(id, p.size))) return;
-    vec3 c = texelFetch(frames[p.a], ivec2(id), 0).rgb * p.wa;
-    if (p.wb > 0.0) c += texelFetch(frames[p.b], ivec2(id), 0).rgb * p.wb;
+    vec3 c = to_linear(texelFetch(frames[p.a], ivec2(id), 0).rgb, p.tf, p.lmin, p.lmax) * p.wa;
+    if (p.wb > 0.0) c += to_linear(texelFetch(frames[p.b], ivec2(id), 0).rgb, p.tf, p.lmin, p.lmax) * p.wb;
     imageStore(images[p.dst], ivec2(id), vec4(c, 1.0));
 }

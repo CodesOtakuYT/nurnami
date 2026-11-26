@@ -7,6 +7,7 @@ const c = @import("c");
 const Input = @import("Input.zig");
 const Dmabuf = @import("Dmabuf.zig");
 const Output = @import("Output.zig");
+const Color = @import("Color.zig");
 
 pub const Globals = struct {
     wl_compositor: *c.struct_wl_compositor,
@@ -58,6 +59,10 @@ dmabuf: Dmabuf,
 gpa: std.mem.Allocator,
 /// Live outputs (hotplug-aware).
 outputs: std.ArrayList(*Output) = .empty,
+/// What the compositor's color management supports (wp_color_manager_v1 events).
+color: ColorCaps = .{},
+/// Image descriptions (created once per distinct color space).
+descriptions: Color = undefined,
 /// Clock of wp_presentation timestamps (CLOCK_MONOTONIC on KDE).
 presentation_clock: u32 = 0,
 seen: [global_names.len]bool = @splat(false),
@@ -86,12 +91,16 @@ pub fn init(self: *Display, gpa: std.mem.Allocator) !void {
     }
     _ = c.xdg_wm_base_add_listener(self.globals.xdg_wm_base, &wm_base_listener, null);
     _ = c.wp_presentation_add_listener(self.globals.wp_presentation, &presentation_l, self);
+    _ = c.wp_color_manager_v1_add_listener(self.globals.wp_color_manager_v1, &color_l, &self.color);
     try self.dmabuf.init(gpa, self.globals.zwp_linux_dmabuf_v1);
     roundtrip(self); // seat capabilities, keymap, dmabuf default feedback, outputs
     roundtrip(self);
+    Color.require(self.color);
+    self.descriptions = .{ .mgr = self.globals.wp_color_manager_v1 };
 }
 
 pub fn deinit(self: *Display, gpa: std.mem.Allocator) void {
+    self.descriptions.deinit(gpa);
     for (self.outputs.items) |o| o.destroy(gpa);
     self.outputs.deinit(gpa);
     self.dmabuf.deinit(gpa);
@@ -185,11 +194,61 @@ fn onGlobalRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callc
     // using it is invalid — that is a crash, not a recoverable state.
 }
 
+/// Bit sets indexed by the protocol enums' values.
+pub const ColorCaps = struct {
+    intents: u32 = 0,
+    features: u32 = 0,
+    tfs: u32 = 0,
+    primaries: u32 = 0,
+    done: bool = false,
+
+    pub fn has(set: u32, value: u32) bool {
+        return set & (@as(u32, 1) << @intCast(value)) != 0;
+    }
+};
+
+const color_l: c.struct_wp_color_manager_v1_listener = .{
+    .supported_intent = struct {
+        fn f(d: ?*anyopaque, _: ?*c.struct_wp_color_manager_v1, v: u32) callconv(.c) void {
+            capsOf(d).intents |= @as(u32, 1) << @intCast(v);
+        }
+    }.f,
+    .supported_feature = struct {
+        fn f(d: ?*anyopaque, _: ?*c.struct_wp_color_manager_v1, v: u32) callconv(.c) void {
+            capsOf(d).features |= @as(u32, 1) << @intCast(v);
+        }
+    }.f,
+    .supported_tf_named = struct {
+        fn f(d: ?*anyopaque, _: ?*c.struct_wp_color_manager_v1, v: u32) callconv(.c) void {
+            capsOf(d).tfs |= @as(u32, 1) << @intCast(v);
+        }
+    }.f,
+    .supported_primaries_named = struct {
+        fn f(d: ?*anyopaque, _: ?*c.struct_wp_color_manager_v1, v: u32) callconv(.c) void {
+            capsOf(d).primaries |= @as(u32, 1) << @intCast(v);
+        }
+    }.f,
+    .done = struct {
+        fn f(d: ?*anyopaque, _: ?*c.struct_wp_color_manager_v1) callconv(.c) void {
+            capsOf(d).done = true;
+        }
+    }.f,
+};
+
+fn capsOf(d: ?*anyopaque) *ColorCaps {
+    return @ptrCast(@alignCast(d));
+}
+
 const presentation_l: c.struct_wp_presentation_listener = .{ .clock_id = onClockId };
 
 fn onClockId(data: ?*anyopaque, _: ?*c.struct_wp_presentation, clk: u32) callconv(.c) void {
     const self: *Display = @ptrCast(@alignCast(data));
     self.presentation_clock = clk;
+}
+
+/// The ready image description for `p` (see wl.Color).
+pub fn description(self: *Display, p: Color.Params) !*c.struct_wp_image_description_v1 {
+    return self.descriptions.description(self.gpa, self, p);
 }
 
 /// Free seats marked gone (after their users dropped references to them).

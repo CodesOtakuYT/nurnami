@@ -47,6 +47,9 @@ const Free = struct {
 
 pub const Slot = struct {
     image: gpu.Image,
+    /// Color space of the frame currently in the slot (written before its Ready is
+    /// published; the slot holds source-encoded RGB in it).
+    space: gpu.color.Space = .{},
     /// For the consumer (sampled) and the converter (storage).
     sampled: gpu.Heap.Index,
     storage: gpu.Heap.Index,
@@ -231,6 +234,7 @@ fn loop(s: *VideoSource) !void {
         if (s.extent.width == 0) try s.setup(f);
 
         const p = &s.pool[fr.slot];
+        p.space = f.color.space;
         const cmd = try s.rec.begin(s.ctx);
         p.image.initBarrier(cmd, gpu.Scope.compute_write);
         s.heap.bind(cmd);
@@ -249,10 +253,16 @@ fn loop(s: *VideoSource) !void {
     }
 }
 
+/// 8-bit sources fit RGBA8 exactly; deeper ones (10/12-bit, HDR) keep their
+/// precision in RGBA16.
+fn slotFormat(f: Decoder.Frame) vk.Format {
+    return if (f.color.bit_depth > 8) .r16g16b16a16_unorm else .r8g8b8a8_unorm;
+}
+
 fn setup(s: *VideoSource, f: Decoder.Frame) !void {
     const ext: vk.Extent2D = .{ .width = f.width, .height = f.height };
     for (&s.pool) |*p| {
-        p.image = try gpu.Image.init(s.ctx, .{ .format = .r8g8b8a8_unorm, .extent = ext, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+        p.image = try gpu.Image.init(s.ctx, .{ .format = slotFormat(f), .extent = ext, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
         p.sampled = try s.heap.image(s.ctx, .sampled, p.image.handle, p.image.format);
         p.storage = try s.heap.image(s.ctx, .storage, p.image.handle, p.image.format);
     }

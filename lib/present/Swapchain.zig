@@ -17,7 +17,8 @@ const c = wl.c;
 const Buffer = @import("Buffer.zig");
 
 pub const slots = 3;
-pub const format: vk.Format = .b8g8r8a8_unorm;
+/// Linear light in half floats (see gpu.color): what every surface is described as.
+pub const format: vk.Format = .r16g16b16a16_sfloat;
 
 surface: *wl.Surface,
 extent: vk.Extent2D,

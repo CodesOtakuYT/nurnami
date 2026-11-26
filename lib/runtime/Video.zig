@@ -190,7 +190,9 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     const v: *Video = @ptrCast(@alignCast(ctx));
     const s = v.stream;
     const mix = v.planned;
-    v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent);
+    const space = s.source.pool[mix.ids[0]].space;
+    v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent, space);
+    v.layer.setSpace(space); // the surface is described as what the mixer wrote
     // The submission carrying this is the recorder's next timeline value.
     const value = d.device.rec.timeline.value + 1;
     var conv_value = s.slot_ready[mix.ids[0]];

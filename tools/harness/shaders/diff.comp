@@ -6,13 +6,26 @@
 // Golden comparison on the GPU: count texels whose max channel delta exceeds the
 // tolerance, and track the overall max delta (in 0..255 units).
 layout(local_size_x = 8, local_size_y = 8) in;
+#extension GL_GOOGLE_include_directive : require
+#include "color.glsl"
 layout(descriptor_heap, rgba8) uniform readonly image2D images[];
+layout(descriptor_heap, rgba16f) uniform readonly image2D linear_images[];
 layout(buffer_reference, scalar) buffer Result { uint bad; uint max_delta; };
-layout(push_constant, scalar) uniform Push { Result result; uint a; uint b; uvec2 size; uint tolerance; } p;
+layout(push_constant, scalar) uniform Push { Result result; uint a; uint b; uvec2 size; uint tolerance; uint a_linear; } p;
+
+vec3 srgb_oetf(vec3 l) {
+    l = clamp(l, 0.0, 1.0);
+    return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, greaterThan(l, vec3(0.0031308)));
+}
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(id, p.size))) return;
-    vec4 d = abs(imageLoad(images[p.a], ivec2(id)) - imageLoad(images[p.b], ivec2(id)));
+    vec4 got;
+    if (p.a_linear != 0u) {
+        vec4 l = imageLoad(linear_images[p.a], ivec2(id));
+        got = vec4(srgb_oetf(l.rgb), clamp(l.a, 0.0, 1.0));
+    } else got = imageLoad(images[p.a], ivec2(id));
+    vec4 d = abs(round(got * 255.0) / 255.0 - imageLoad(images[p.b], ivec2(id)));
     uint delta = uint(round(max(max(d.r, d.g), max(d.b, d.a)) * 255.0));
     atomicMax(p.result.max_delta, delta);
     if (delta > p.tolerance) atomicAdd(p.result.bad, 1);

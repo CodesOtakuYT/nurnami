@@ -64,6 +64,8 @@ pub fn begin(self: *Renderer, timeline: *const gpu.Timeline) !void {
 /// Queue a shaped run with its baseline origin at (x, y) in target pixels.
 pub fn run(self: *Renderer, atlas: *Atlas, font: *const Font, r: Font.Run, x: f32, y: f32, color: [4]f32) !void {
     const out = self.ring[self.frame].slice(Instance);
+    // `color` is straight sRGB + alpha; the target is linear (coverage blends there).
+    const linear: [4]f32 = .{ gpu.color.srgbDecode(color[0]), gpu.color.srgbDecode(color[1]), gpu.color.srgbDecode(color[2]), color[3] };
     for (r.glyphs) |g| {
         const e = try atlas.get(font, g.id);
         if (e.w == 0) continue;
@@ -72,7 +74,7 @@ pub fn run(self: *Renderer, atlas: *Atlas, font: *const Font, r: Font.Run, x: f3
             .pos = .{ @round(x + g.x) + @as(f32, @floatFromInt(e.left)), @round(y + g.y) - @as(f32, @floatFromInt(e.top)) },
             .size = .{ @floatFromInt(e.w), @floatFromInt(e.h) },
             .uv = .{ @floatFromInt(e.x), @floatFromInt(e.y) },
-            .color = color,
+            .color = linear,
         };
         self.count += 1;
     }

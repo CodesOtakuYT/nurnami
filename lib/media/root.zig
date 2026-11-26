@@ -174,3 +174,86 @@ test "seek: rapid seeks (key repeat) — only the last one lands" {
     const last = try r.seek(7777 * ms, .exact);
     try std.testing.expect(last.pts >= 7777 * ms - ms and last.pts < 7777 * ms + frame_ns);
 }
+
+test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx);
+    defer heap.deinit(ctx, gpa);
+    var rec = try gpu.Recorder.init(ctx, ctx.main);
+    defer rec.deinit(ctx);
+    var mixer = try Mixer.init(ctx);
+    defer mixer.deinit(ctx);
+
+    // A 4x1 ramp of encoded values (RGBA16 unorm, like a deep video slot).
+    const codes = [4]f32{ 0.0, 0.25, 0.508, 0.75 };
+    var src = try gpu.Image.init(ctx, .{ .format = .r16g16b16a16_unorm, .extent = .{ .width = 4, .height = 1 }, .usage = .{ .sampled = true } });
+    defer src.deinit(ctx);
+    var texels: [16]u16 = undefined;
+    for (codes, 0..) |v, i| texels[i * 4 ..][0..4].* = .{ @intFromFloat(@round(v * 65535)), @intFromFloat(@round(v * 65535)), @intFromFloat(@round(v * 65535)), 65535 };
+    try src.upload(ctx, std.mem.sliceAsBytes(&texels));
+    const src_i = try heap.image(ctx, .sampled, src.handle, src.format);
+    defer heap.release(gpa, src_i);
+    var dst = try gpu.Image.init(ctx, .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = 4, .height = 1 }, .usage = .{ .storage = true } });
+    defer dst.deinit(ctx);
+    const dst_i = try heap.image(ctx, .storage, dst.handle, dst.format);
+    defer heap.release(gpa, dst_i);
+
+    const Ref = struct {
+        fn pq(e: f64) f64 {
+            const m1 = 0.1593017578125;
+            const m2 = 78.84375;
+            const c1 = 0.8359375;
+            const c2 = 18.8515625;
+            const c3 = 18.6875;
+            const p = std.math.pow(f64, e, 1.0 / m2);
+            return 10000 * std.math.pow(f64, @max(p - c1, 0) / (c2 - c3 * p), 1.0 / m1);
+        }
+        fn hlg(e: f64) f64 { // gray: scene light → display (1000 cd/m², γ 1.2)
+            const a = 0.17883277;
+            const b = 0.28466892;
+            const cc = 0.55991073;
+            const s = if (e <= 0.5) e * e / 3 else (@exp((e - cc) / a) + b) / 12;
+            return 1000 * std.math.pow(f64, s, 1.2);
+        }
+    };
+    const cases = [_]struct { tf: gpu.color.Transfer, want: fn (f64) f64 }{
+        .{ .tf = .pq, .want = struct {
+            fn f(e: f64) f64 {
+                const l = gpu.color.Luminance.pq;
+                return (Ref.pq(e) - l.min) / (l.max - l.min);
+            }
+        }.f },
+        .{ .tf = .hlg, .want = struct {
+            fn f(e: f64) f64 {
+                const l = gpu.color.Luminance.hlg;
+                return (Ref.hlg(e) - l.min) / (l.max - l.min);
+            }
+        }.f },
+        .{ .tf = .bt1886, .want = struct {
+            fn f(e: f64) f64 {
+                return std.math.pow(f64, e, 2.4);
+            }
+        }.f },
+    };
+    inline for (cases) |cs| {
+        const cmd = try rec.begin(ctx);
+        dst.initBarrier(cmd, gpu.Scope.compute_write);
+        heap.bind(cmd);
+        var frames = [_]gpu.Heap.Index{src_i};
+        mixer.record(cmd, .{ .count = 1, .ids = .{ 0, 0 }, .weights = .{ 1, 0 } }, &frames, dst_i, .{ .width = 4, .height = 1 }, .{ .primaries = .bt2020, .transfer = cs.tf });
+        try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+        var out: [16]f16 = undefined;
+        try dst.readback(ctx, std.mem.sliceAsBytes(&out));
+        for (codes, 0..) |e, i| {
+            const q: f64 = @round(e * 65535) / 65535; // what the texel actually holds
+            const want = cs.want(q);
+            const got: f64 = @floatCast(out[i * 4]);
+            // half float: ~1e-3 relative, plus a small absolute floor near black
+            try std.testing.expectApproxEqAbs(want, got, @abs(want) * 2e-3 + 2e-5);
+        }
+    }
+}
