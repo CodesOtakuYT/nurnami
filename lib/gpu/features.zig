@@ -57,6 +57,8 @@ pub const Features = struct {
         .storage_buffer_8_bit_access = .true,
         .scalar_block_layout = .true,
         .runtime_descriptor_array = .true,
+        // gpu.Quads: each instance may sample a different texture in one draw.
+        .shader_sampled_image_array_non_uniform_indexing = .true,
     },
     v13: vk.PhysicalDeviceVulkan13Features = .{
         .dynamic_rendering = .true,

@@ -55,7 +55,7 @@ pub const Device = struct {
     fn init(d: *Device, gpa: std.mem.Allocator, inst: *const gpu.Instance, physical: vk.PhysicalDevice) !void {
         d.ctx = try gpu.Context.init(gpa, inst, physical);
         errdefer d.ctx.deinit(gpa);
-        d.rec = try gpu.Recorder.init(&d.ctx, d.ctx.main);
+        d.rec = try gpu.Recorder.init(&d.ctx, gpa, d.ctx.main);
         errdefer d.rec.deinit(&d.ctx);
         d.heap = try gpu.Heap.init(&d.ctx, gpa);
         d.drm = sys.drm.Device.open(d.ctx.drm_render);
@@ -740,7 +740,7 @@ pub const Layer = struct {
         var waits: [4]vk.SemaphoreSubmitInfo = undefined;
         var nw: usize = 0;
         switch (l.content) {
-            .views => |v| scene.compose(.{ .ctx = &d.ctx, .heap = &d.heap, .timeline = &d.rec.timeline, .cmd = cmd, .target = f.image, .scale120 = l.scale120, .background = v.background }, l.views.items),
+            .views => |v| scene.compose(.{ .ctx = &d.ctx, .heap = &d.heap, .rec = &d.rec, .cmd = cmd, .target = f.image, .scale120 = l.scale120, .background = v.background }, l.views.items),
             .custom => |cu| {
                 const w = try cu.record(cu.ctx, .{ .device = d, .cmd = cmd, .image = f.image, .image_index = l.swapchain_views[f.slot], .extent = sc.extent });
                 for (w.items[0..w.len]) |x| {

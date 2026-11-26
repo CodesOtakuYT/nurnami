@@ -10,6 +10,7 @@ pub const all = [_]harness.Case{
     .{ .name = "text", .run = textCase },
     .{ .name = "text_paragraph", .run = paragraphCase },
     .{ .name = "views", .run = viewsCase },
+    .{ .name = "quads", .run = quadsCase },
     // Hardware decode + hardware YCbCr sampler vs. FFmpeg software decode + swscale.
     // Max observed delta is 1 (rounding); tolerance 2.
     .{ .name = "video_h264", .reference = @import("test_media").h264_frame15, .tolerance = 2, .run = videoCase("h264") },
@@ -93,22 +94,21 @@ fn textCase(h: *H) !gpu.Image {
     defer small.deinit();
     var atlas = try text.Atlas.init(h.gpa);
     defer atlas.deinit();
-    var r = try text.Renderer.init(h.ctx, h.heap);
-    defer r.deinit(h.ctx);
+    var q = try gpu.Quads.init(h.ctx, h.heap);
+    defer q.deinit();
 
     const title = try big.shape(h.gpa, "nurnami AVA office");
     defer title.deinit(h.gpa);
     const sub = try small.shape(h.gpa, "Vulkan 1.4 · Wayland · io_uring");
     defer sub.deinit(h.gpa);
 
-    try r.begin(&h.rec.timeline);
-    try r.run(&atlas, &big, title, 12, 12 + big.ascent(), .{ 1, 1, 1, 1 });
-    try r.run(&atlas, &small, sub, 12, 60 + small.ascent(), .{ 0.6, 0.8, 1, 1 });
+    try text.draw.run(&q, &atlas, &big, title, 12, 12 + big.ascent(), .{ 1, 1, 1, 1 });
+    try text.draw.run(&q, &atlas, &small, sub, 12, 60 + small.ascent(), .{ 0.6, 0.8, 1, 1 });
 
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
     gpu.beginRendering(cmd, target.view, ext, gpu.color.srgbToLinear(.{ 0.07, 0.07, 0.1, 1 }));
-    try r.draw(cmd, &atlas, gpu.fullRect(ext));
+    try q.draw(cmd, h.rec, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
     return target;
@@ -127,20 +127,19 @@ fn paragraphCase(h: *H) !gpu.Image {
     defer font.deinit();
     var atlas = try text.Atlas.init(h.gpa);
     defer atlas.deinit();
-    var r = try text.Renderer.init(h.ctx, h.heap);
-    defer r.deinit(h.ctx);
+    var q = try gpu.Quads.init(h.ctx, h.heap);
+    defer q.deinit();
 
     const l = try text.Layout.init(h.gpa, &font,
         "Subsurfaces are first-class: every layer presents on its own cadence, zero-copy, with explicit sync.\nNew paragraph after a hard break.",
         280);
     defer l.deinit(h.gpa);
 
-    try r.begin(&h.rec.timeline);
-    try r.layout(&atlas, &font, l, 20, 12, .{ 0.9, 0.92, 1, 1 });
+    try text.draw.layout(&q, &atlas, &font, l, 20, 12, .{ 0.9, 0.92, 1, 1 });
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
     gpu.beginRendering(cmd, target.view, ext, gpu.color.srgbToLinear(.{ 0.07, 0.07, 0.1, 1 }));
-    try r.draw(cmd, &atlas, gpu.fullRect(ext));
+    try q.draw(cmd, h.rec, gpu.fullRect(ext));
     cmd.endRendering();
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
     return target;
@@ -162,28 +161,28 @@ fn viewsCase(h: *H) !gpu.Image {
     defer font.deinit();
     var atlas = try text.Atlas.init(h.gpa);
     defer atlas.deinit();
-    var r = try text.Renderer.init(h.ctx, h.heap);
-    defer r.deinit(h.ctx);
+    var q = try gpu.Quads.init(h.ctx, h.heap);
+    defer q.deinit();
 
     const Label = struct {
         s: []const u8,
         h: *H,
-        r: *text.Renderer,
+        q: *gpu.Quads,
         atlas: *text.Atlas,
         font: *text.Font,
         fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, t: scene.ViewTarget) void {
             const l: *@This() = @ptrCast(@alignCast(ctx));
             const run = l.font.shape(l.h.gpa, l.s) catch unreachable;
             defer run.deinit(l.h.gpa);
-            l.r.run(l.atlas, l.font, run, 8, 8 + l.font.ascent(), .{ 1, 1, 1, 1 }) catch unreachable;
-            l.r.draw(cmd, l.atlas, t.area) catch unreachable;
+            text.draw.run(l.q, l.atlas, l.font, run, 8, 8 + l.font.ascent(), .{ 1, 1, 1, 1 }) catch unreachable;
+            l.q.draw(cmd, t.rec, t.area) catch unreachable;
         }
     };
     const Noop = struct {
         fn render(_: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {}
     };
-    var left: Label = .{ .s = "left view", .h = h, .r = &r, .atlas = &atlas, .font = &font };
-    var right: Label = .{ .s = "right view", .h = h, .r = &r, .atlas = &atlas, .font = &font };
+    var left: Label = .{ .s = "left view", .h = h, .q = &q, .atlas = &atlas, .font = &font };
+    var right: Label = .{ .s = "right view", .h = h, .q = &q, .atlas = &atlas, .font = &font };
     var dummy: u8 = 0;
     const views = [_]scene.View{
         .{ .rect = .{ .x = 0, .y = 0, .w = 120, .h = 120 }, .handler = .{ .ctx = &left, .render = Label.render }, .clear = .{ 0.4, 0.1, 0.1, 1 } },
@@ -192,10 +191,9 @@ fn viewsCase(h: *H) !gpu.Image {
         .{ .rect = .{ .x = 90, .y = 70, .w = 60, .h = 40 }, .handler = .{ .ctx = &dummy, .render = Noop.render }, .clear = .{ 0.1, 0.2, 0.6, 1 } },
     };
 
-    try r.begin(&h.rec.timeline);
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
-    scene.compose(.{ .ctx = h.ctx, .heap = h.heap, .timeline = &h.rec.timeline, .cmd = cmd, .target = &target, .scale120 = 180, .background = .{ 0, 0, 0, 1 } }, &views);
+    scene.compose(.{ .ctx = h.ctx, .heap = h.heap, .rec = h.rec, .cmd = cmd, .target = &target, .scale120 = 180, .background = .{ 0, 0, 0, 1 } }, &views);
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
     return target;
 }
@@ -231,4 +229,44 @@ fn videoCase(comptime clip: []const u8) fn (*H) anyerror!gpu.Image {
             return error.FrameMissing;
         }
     }.run;
+}
+
+/// gpu.Quads, every mode in one batch, in order: solid, rounded, translucent
+/// overlap (blending), an image (sRGB texture, linear sampler), text coverage.
+fn quadsCase(h: *H) !gpu.Image {
+    const text = @import("text");
+    const fonts = @import("test_fonts");
+    const ext: gpu.vk.Extent2D = .{ .width = 200, .height = 120 };
+    const target = try h.target(ext.width, ext.height);
+
+    var tex = try gpu.Image.init(h.ctx, .{ .format = .r8g8b8a8_srgb, .extent = .{ .width = 2, .height = 2 }, .usage = .{ .sampled = true } });
+    defer tex.deinit(h.ctx);
+    try tex.upload(h.ctx, &[_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 });
+    const tex_i = try h.heap.image(h.ctx, .sampled, tex.handle, tex.format);
+    defer h.heap.release(h.gpa, tex_i);
+
+    var lib = text.Font.Library.init();
+    defer lib.deinit();
+    var font = text.Font.init(&lib, fonts.inter_regular, 16);
+    defer font.deinit();
+    var atlas = try text.Atlas.init(h.gpa);
+    defer atlas.deinit();
+    var q = try gpu.Quads.init(h.ctx, h.heap);
+    defer q.deinit();
+
+    try q.rect(10, 10, 60, 40, .{ 0.9, 0.5, 0.1, 1 }, 0);
+    try q.rect(80, 10, 60, 40, .{ 0.2, 0.6, 0.9, 1 }, 12);
+    try q.rect(40, 30, 70, 30, .{ 0.5, 0.5, 0.5, 0.5 }, 6); // 50% grey over both
+    try q.add(.{ .rect = .{ 150, 10, 40, 40 }, .color = .{ 1, 1, 1, 1 }, .texture = @intFromEnum(tex_i), .sampler = h.heap.linear, .mode = .image });
+    const run = try font.shape(h.gpa, "quads");
+    defer run.deinit(h.gpa);
+    try text.draw.run(&q, &atlas, &font, run, 12, 80 + font.ascent(), .{ 1, 1, 1, 1 });
+
+    const cmd = try h.rec.begin(h.ctx);
+    h.heap.bind(cmd);
+    gpu.beginRendering(cmd, target.view, ext, gpu.color.srgbToLinear(.{ 0.05, 0.05, 0.07, 1 }));
+    try q.draw(cmd, h.rec, gpu.fullRect(ext));
+    cmd.endRendering();
+    try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
+    return target;
 }

@@ -76,7 +76,7 @@ const SeekRig = struct {
         r.dev = try Device.init(&r.single.ctx);
         r.heap = try gpu.Heap.init(&r.single.ctx, std.testing.allocator);
         r.converter = Converter.init(gpa, &r.single.ctx);
-        r.rec = try gpu.Recorder.init(&r.single.ctx, r.single.ctx.main);
+        r.rec = try gpu.Recorder.init(&r.single.ctx, std.testing.allocator, r.single.ctx.main);
         r.loop = .init(8);
         r.src = try VideoSource.create(gpa, &r.dev, &r.heap, &r.converter, &r.rec.timeline, path, .{ .looping = false });
         r.src.ready_ev.watch(&r.loop);
@@ -187,7 +187,7 @@ test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference
     const ctx = &single.ctx;
     var heap = try gpu.Heap.init(ctx, gpa);
     defer heap.deinit(ctx, gpa);
-    var rec = try gpu.Recorder.init(ctx, ctx.main);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
     var mixer = try Mixer.init(ctx);
     defer mixer.deinit(ctx);

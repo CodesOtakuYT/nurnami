@@ -5,11 +5,16 @@
 //! allocates another, so many submissions per frame (every layer, every view) never
 //! wait on the CPU. Only when `max_slots` are all in flight does it wait for the
 //! oldest — real backpressure, not a fixed small ring.
+//!
+//! One command buffer is open at a time (begin … submit, asserted), so the value it
+//! will signal is known at `begin`: `upload` tags per-frame data with exactly that
+//! value, and the recorder's own ring reclaims it once the GPU passes it.
 const Recorder = @This();
 const std = @import("std");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
 const Timeline = @import("Timeline.zig");
+const Upload = @import("Upload.zig");
 
 pub const max_slots = 32;
 
@@ -21,28 +26,36 @@ pending: [max_slots]u64 = @splat(0),
 allocated: usize = 0,
 timeline: Timeline,
 current: usize = 0,
+/// The value the open command buffer will signal (null: none open).
+open: ?u64 = null,
+/// Per-frame data ring (created on first `upload`).
+ring: ?Upload = null,
+gpa: std.mem.Allocator,
 
-pub fn init(ctx: *const Context, queue: Context.Queue) !Recorder {
+pub fn init(ctx: *const Context, gpa: std.mem.Allocator, queue: Context.Queue) !Recorder {
     const pool = try ctx.device.createCommandPool(&.{
         .flags = .{ .reset_command_buffer = true },
         .queue_family_index = queue.family,
     }, null);
-    return .{ .queue = queue, .pool = pool, .timeline = try Timeline.init(ctx) };
+    return .{ .queue = queue, .pool = pool, .timeline = try Timeline.init(ctx), .gpa = gpa };
 }
 
 pub fn deinit(self: *Recorder, ctx: *const Context) void {
     self.timeline.wait(ctx, self.timeline.value) catch {};
     ctx.retire.collect(ctx); // nothing queued may refer to this timeline after it's gone
+    if (self.ring) |*r| r.deinit(ctx, self.gpa);
     self.timeline.deinit(ctx);
     ctx.device.destroyCommandPool(self.pool, null);
 }
 
 pub fn begin(self: *Recorder, ctx: *const Context) !vk.CommandBufferProxy {
+    std.debug.assert(self.open == null); // one open command buffer at a time
     ctx.retire.collect(ctx);
     self.current = try self.pick(ctx);
     const cmd = vk.CommandBufferProxy.init(self.cmds[self.current], ctx.device.wrapper);
     try cmd.resetCommandBuffer(.{});
     try cmd.beginCommandBuffer(&.{ .flags = .{ .one_time_submit = true } });
+    self.open = self.timeline.value + 1;
     return cmd;
 }
 
@@ -74,7 +87,17 @@ pub fn submit(
     }}, .null);
 
     self.pending[self.current] = value;
+    std.debug.assert(self.open.? == value);
+    self.open = null;
     return value;
+}
+
+/// Per-frame memory read by the open command buffer (mapped + device address),
+/// reclaimed once its submission completes.
+pub fn upload(self: *Recorder, ctx: *const Context, n: u64, alignment: u64) !Upload.Chunk {
+    const value = self.open orelse unreachable; // only while recording
+    if (self.ring == null) self.ring = try Upload.init(ctx);
+    return self.ring.?.alloc(ctx, self.gpa, &self.timeline, value, n, alignment);
 }
 
 /// A command buffer whose last submission completed (allocating up to max_slots).
@@ -96,4 +119,26 @@ fn pick(self: *Recorder, ctx: *const Context) !usize {
 
 pub fn wait(self: *const Recorder, ctx: *const Context, value: u64) !void {
     try self.timeline.wait(ctx, value);
+}
+
+test "upload ring: tagged with the open submission, wraps once the GPU passes it" {
+    const gpa = std.testing.allocator;
+    var single: @import("root.zig").Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var rec = try init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    // 2 MB per frame for 12 frames = 24 MB through an 8 MB ring: only works if each
+    // frame's memory is reclaimed after its submission completes.
+    var addresses: [12]vk.DeviceAddress = undefined;
+    for (&addresses) |*a| {
+        _ = try rec.begin(ctx);
+        const c = try rec.upload(ctx, 2 << 20, 256);
+        @memset(c.mapped, 0xAB);
+        a.* = c.address;
+        _ = try rec.submit(ctx, &.{}, &.{});
+    }
+    try rec.wait(ctx, rec.timeline.value);
+    try std.testing.expectEqual(addresses[0], addresses[4]); // wrapped to the same place
 }

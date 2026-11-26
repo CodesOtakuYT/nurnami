@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+// Modes: 0 solid, 1 image (premultiplied texture × color), 2 coverage (color × r).
+// Rounded corners by a signed-distance box with a one-pixel antialiased edge.
+// Output is premultiplied (blend: one, one-minus-src-alpha).
+layout(descriptor_heap) uniform texture2D textures[];
+layout(descriptor_heap) uniform sampler samplers[];
+layout(location = 0) in vec2 uv;
+layout(location = 1) in vec4 color;
+layout(location = 2) in vec2 local;
+layout(location = 3) flat in vec2 half_size;
+layout(location = 4) flat in float radius;
+layout(location = 5) flat in uvec3 tex;
+layout(location = 0) out vec4 out_color;
+void main() {
+    vec4 c = color;
+    if (tex.z == 1u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv);
+    else if (tex.z == 2u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv).r;
+    if (radius > 0.0) {
+        vec2 d = abs(local) - (half_size - radius);
+        float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
+        c *= clamp(0.5 - dist, 0.0, 1.0);
+    }
+    out_color = c;
+}

@@ -97,7 +97,7 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
         .codec = codec,
         .out = .{ .codec = codec },
         .frames_ref = c.av_hwframe_ctx_alloc(device.hw) orelse return error.OutOfMemory,
-        .rec = try gpu.Recorder.init(device.ctx, device.ctx.main),
+        .rec = try gpu.Recorder.init(device.ctx, gpa, device.ctx.main),
         .params = c.avcodec_parameters_alloc() orelse return error.OutOfMemory,
         .heap = o.heap,
     };

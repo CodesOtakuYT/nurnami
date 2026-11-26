@@ -38,7 +38,7 @@ const libs = [_]Lib{
     .{ .name = "portal", .deps = &.{ "sys", "dbus" } },
     .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample" } },
     // L1 — device/platform libraries, independent of each other
-    .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{"test_gradient.comp"} },
+    .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{ "test_gradient.comp", "quad.vert", "quad.frag" } },
     .{
         .name = "wl",
         .deps = &.{"sys"},
@@ -66,7 +66,7 @@ const libs = [_]Lib{
     .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats" }, .c_from = "pipewire" },
     .{ .name = "audio", .deps = &.{ "sys", "formats", "pipewire" }, .c_from = "pipewire" },
     // L2 — GPU-backed subsystems
-    .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" }, .shaders = &.{ "glyph.vert", "glyph.frag" } },
+    .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "yuv_to_rgba.comp", "mix.comp", "rgb_to_nv12.comp" } },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },

@@ -45,9 +45,9 @@ pub const Rect = struct {
 pub const ViewTarget = struct {
     ctx: *const gpu.Context,
     heap: *gpu.Heap,
-    /// The command buffer is submitted with this timeline's next value: per-frame
-    /// resources reused across frames wait on the value they were last used at.
-    timeline: *const gpu.Timeline,
+    /// The recorder whose open command buffer this is: per-frame data (quads, …)
+    /// comes from its upload ring (`rec.upload`).
+    rec: *gpu.Recorder,
     /// Whole render target (pixels).
     extent: vk.Extent2D,
     /// This view's area (pixels); viewport and scissor are already set to it.
@@ -98,7 +98,7 @@ pub const View = struct {
 pub const Frame = struct {
     ctx: *const gpu.Context,
     heap: *gpu.Heap,
-    timeline: *const gpu.Timeline,
+    rec: *gpu.Recorder,
     cmd: vk.CommandBufferProxy,
     target: *const gpu.Image,
     scale120: u32,
@@ -128,32 +128,28 @@ pub fn compose(f: Frame, views: []const View) void {
 }
 
 fn viewTarget(f: Frame, v: View) ViewTarget {
-    return .{ .ctx = f.ctx, .heap = f.heap, .timeline = f.timeline, .extent = f.target.extent, .area = v.rect.toPixels(f.scale120, f.target.extent), .scale120 = f.scale120 };
+    return .{ .ctx = f.ctx, .heap = f.heap, .rec = f.rec, .extent = f.target.extent, .area = v.rect.toPixels(f.scale120, f.target.extent), .scale120 = f.scale120 };
 }
 
-/// Solid rectangles inside a view (debug panels, bars, gauges), in view-local logical
-/// units. Each is a clear of its pixel rect, clipped to the view: no pipeline, no
-/// vertex data, any count per frame. Opaque (overwrites, no blending).
+/// Shapes inside a view in view-local logical units, emitted into a `gpu.Quads`
+/// (rects, rounded rects, outlines; blended, interleaving in order with anything
+/// else the view adds — e.g. text). The view draws the quads once at its end.
 pub const Painter = struct {
-    cmd: vk.CommandBufferProxy,
-    area: vk.Rect2D,
+    quads: *gpu.Quads,
+    /// Logical → pixel scale.
     k: f32,
 
-    pub fn init(cmd: vk.CommandBufferProxy, t: ViewTarget) Painter {
-        return .{ .cmd = cmd, .area = t.area, .k = @as(f32, @floatFromInt(t.scale120)) / 120.0 };
+    pub fn init(quads: *gpu.Quads, t: ViewTarget) Painter {
+        return .{ .quads = quads, .k = @as(f32, @floatFromInt(t.scale120)) / 120.0 };
     }
 
+    /// `color`: premultiplied, sRGB-encoded.
     pub fn rect(p: Painter, x: f32, y: f32, w: f32, h: f32, color: [4]f32) void {
-        const ax: f32 = @floatFromInt(p.area.offset.x);
-        const ay: f32 = @floatFromInt(p.area.offset.y);
-        const x1 = std.math.clamp(@round(ax + x * p.k), ax, ax + @as(f32, @floatFromInt(p.area.extent.width)));
-        const y1 = std.math.clamp(@round(ay + y * p.k), ay, ay + @as(f32, @floatFromInt(p.area.extent.height)));
-        const x2 = std.math.clamp(@round(ax + (x + w) * p.k), x1, ax + @as(f32, @floatFromInt(p.area.extent.width)));
-        const y2 = std.math.clamp(@round(ay + (y + h) * p.k), y1, ay + @as(f32, @floatFromInt(p.area.extent.height)));
-        if (x2 - x1 < 1 or y2 - y1 < 1) return;
-        const att: vk.ClearAttachment = .{ .aspect_mask = .{ .color = true }, .color_attachment = 0, .clear_value = .{ .color = .{ .float_32 = gpu.color.srgbToLinear(color) } } };
-        const r: vk.ClearRect = .{ .rect = .{ .offset = .{ .x = @intFromFloat(x1), .y = @intFromFloat(y1) }, .extent = .{ .width = @intFromFloat(x2 - x1), .height = @intFromFloat(y2 - y1) } }, .base_array_layer = 0, .layer_count = 1 };
-        p.cmd.clearAttachments(&.{att}, &.{r});
+        p.quads.rect(x * p.k, y * p.k, w * p.k, h * p.k, color, 0) catch {};
+    }
+
+    pub fn rounded(p: Painter, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [4]f32) void {
+        p.quads.rect(x * p.k, y * p.k, w * p.k, h * p.k, color, radius * p.k) catch {};
     }
 
     /// 1-unit outline.

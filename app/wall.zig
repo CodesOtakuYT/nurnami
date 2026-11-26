@@ -26,7 +26,7 @@ const Labels = struct {
     lib: text.Font.Library,
     font: text.Font,
     atlas: text.Atlas,
-    renderer: text.Renderer,
+    quads: gpu.Quads,
     gpa: std.mem.Allocator,
     /// The label each layer shows (indexed by the view's handler ctx).
     items: std.ArrayList(Item) = .empty,
@@ -35,7 +35,8 @@ const Labels = struct {
 
     fn prepare(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
         const it: *Item = @ptrCast(@alignCast(ctx));
-        it.labels.renderer.begin(vt.timeline) catch |e| std.log.err("label: {t}", .{e});
+        _ = it;
+        _ = vt;
     }
 
     fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
@@ -44,8 +45,8 @@ const Labels = struct {
         const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
         const run = l.font.shape(l.gpa, it.s) catch return;
         defer run.deinit(l.gpa);
-        l.renderer.run(&l.atlas, &l.font, run, 8 * k, 4 * k + l.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
-        l.renderer.draw(cmd, &l.atlas, vt.area) catch |e| std.log.err("label: {t}", .{e});
+        text.draw.run(&l.quads, &l.atlas, &l.font, run, 8 * k, 4 * k + l.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
+        l.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("label: {t}", .{e});
     }
 };
 
@@ -62,14 +63,14 @@ pub fn main(init: std.process.Init) !u8 {
     defer rt.destroy();
     const dev = rt.preferredDevice();
 
-    var labels: Labels = .{ .lib = text.Font.Library.init(), .font = undefined, .atlas = undefined, .renderer = undefined, .gpa = gpa };
+    var labels: Labels = .{ .lib = text.Font.Library.init(), .font = undefined, .atlas = undefined, .quads = undefined, .gpa = gpa };
     defer labels.lib.deinit();
     labels.font = text.Font.init(&labels.lib, fonts.inter_regular, 15);
     defer labels.font.deinit();
     labels.atlas = try text.Atlas.init(gpa);
     defer labels.atlas.deinit();
-    labels.renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
-    defer labels.renderer.deinit(&dev.ctx);
+    labels.quads = try gpu.Quads.init(&dev.ctx, &dev.heap);
+    defer labels.quads.deinit();
     try labels.items.ensureTotalCapacity(gpa, 16); // stable addresses (handler ctx)
     defer labels.items.deinit(gpa);
 

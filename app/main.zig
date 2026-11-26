@@ -22,19 +22,20 @@ const Text = struct {
     font: text.Font,
     font_scale: u32 = 120,
     atlas: text.Atlas,
-    renderer: text.Renderer,
+    quads: rtm.gpu.Quads,
     gpa: std.mem.Allocator,
 
     fn init(t: *Text, gpa: std.mem.Allocator, dev: *rtm.Device) !void {
         t.lib = text.Font.Library.init();
         t.font = text.Font.init(&t.lib, fonts.inter_regular, 15);
         t.atlas = try text.Atlas.init(gpa);
-        t.renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
+        t.quads = try rtm.gpu.Quads.init(&dev.ctx, &dev.heap);
         t.gpa = gpa;
     }
 
     fn deinit(t: *Text, dev: *rtm.Device) void {
-        t.renderer.deinit(&dev.ctx);
+        _ = dev;
+        t.quads.deinit();
         t.atlas.deinit();
         t.font.deinit();
         t.lib.deinit();
@@ -54,7 +55,7 @@ const Text = struct {
         const tx = t.text;
         const r = tx.font.shape(tx.gpa, s) catch return;
         defer r.deinit(tx.gpa);
-        tx.renderer.run(&tx.atlas, &tx.font, r, 12 * t.k, t.y + tx.font.ascent(), t.color) catch return;
+        text.draw.run(&tx.quads, &tx.atlas, &tx.font, r, 12 * t.k, t.y + tx.font.ascent(), t.color) catch return;
         t.y += tx.font.lineHeight();
     }
 
@@ -76,10 +77,9 @@ const App = struct {
     frames: u64 = 0,
 
     // Left viewport: animated fill (a cleared view whose color changes each frame).
-    fn animPrepare(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
+    fn animPrepare(ctx: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         a.t += 0.02;
-        a.text.renderer.begin(vt.timeline) catch |e| std.log.err("text: {t}", .{e}); // one renderer, several views per frame
         const s = 0.5 + 0.5 * @sin(a.t);
         a.win.root.views.items[0].clear = .{ 0.25 * s, 0.05, 0.3 * (1 - s), 1 };
     }
@@ -100,19 +100,18 @@ const App = struct {
         t.color = .{ 0.55, 0.65, 0.75, 1 };
         Text.line(&t, "drag panel · Space restack · H hide", .{});
         Text.line(&t, "S sync/desync · Esc quit", .{});
-        a.text.renderer.draw(cmd, &a.text.atlas, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
+        a.text.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
     }
 
     fn panelRender(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
         const a: *App = @ptrCast(@alignCast(ctx));
-        a.text.renderer.begin(vt.timeline) catch |e| std.log.err("text: {t}", .{e}); // the panel is its own surface/command buffer
         a.text.atScale(vt.scale120);
         const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
         var t: Text.Target = .{ .text = &a.text, .vt = vt, .k = k, .y = 10 * k, .color = .{ 1, 1, 1, 1 } };
         Text.line(&t, "subsurface panel", .{});
         Text.line(&t, "mode {s}", .{if (a.panel_sync) "sync" else "desync"});
         Text.line(&t, "pointer {d:.0}, {d:.0}", .{ a.pointer[0], a.pointer[1] });
-        a.text.renderer.draw(cmd, &a.text.atlas, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
+        a.text.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
     }
 
     fn input(ctx: *anyopaque, e: scene.Event) void {

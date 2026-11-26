@@ -55,6 +55,7 @@ pub const Scope = struct {
 /// With unified image layouts, a barrier is only ever an execution+memory dependency.
 pub const color = @import("color.zig");
 pub const Retire = @import("Retire.zig");
+pub const Quads = @import("Quads.zig");
 
 pub fn barrier(cmd: vk.CommandBufferProxy, src: Scope, dst: Scope) void {
     const mb: vk.MemoryBarrier2 = .{ .src_stage_mask = src.stage, .src_access_mask = src.access, .dst_stage_mask = dst.stage, .dst_access_mask = dst.access };
@@ -79,7 +80,7 @@ test "clear on gpu, read back via host image copy" {
     try single.init(gpa, .{});
     defer single.deinit(gpa);
     const ctx = &single.ctx;
-    var rec = try Recorder.init(ctx, ctx.main);
+    var rec = try Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
     var img = try Image.init(ctx, .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 16, .height = 16 }, .usage = .{ .transfer_dst = true, .storage = true, .color_attachment = true } });
     defer img.deinit(ctx);
@@ -106,7 +107,7 @@ test "export a dmabuf image and a sync_file" {
     defer img.deinit(ctx);
     try std.testing.expect(img.dmabuf.?.fd >= 0 and img.dmabuf.?.stride >= 256 * 4);
     try std.testing.expectEqual(@as(u32, 1), ctx.memory.stats.get(.dmabuf).count);
-    var rec = try Recorder.init(ctx, ctx.main);
+    var rec = try Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
     var sem = try SyncFileSemaphore.init(ctx);
     defer sem.deinit(ctx);
@@ -126,7 +127,7 @@ test "compute shader writes a heap-indexed storage image" {
     try single.init(gpa, .{});
     defer single.deinit(gpa);
     const ctx = &single.ctx;
-    var rec = try Recorder.init(ctx, ctx.main);
+    var rec = try Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
     var heap = try Heap.init(ctx, gpa);
     defer heap.deinit(ctx, gpa);

@@ -23,7 +23,7 @@ const Env = struct {
 
     fn init(self: *Env, gpa: std.mem.Allocator) !void {
         try self.single.init(gpa, .{});
-        self.rec = try gpu.Recorder.init(&self.single.ctx, self.single.ctx.main);
+        self.rec = try gpu.Recorder.init(&self.single.ctx, gpa, self.single.ctx.main);
         self.loop = sys.Loop.init(64);
         try self.d.init(gpa);
         self.d.attach(&self.loop);

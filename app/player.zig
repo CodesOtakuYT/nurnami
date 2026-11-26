@@ -204,9 +204,9 @@ const App = struct {
     font: text.Font,
     font_scale: u32 = 120,
     atlas: text.Atlas,
-    renderer: text.Renderer,
-    /// Debug overlay text has its own renderer (one begin/draw per view).
-    dbg_renderer: text.Renderer,
+    /// The bar's text, and the debug panel's shapes + text (one batch per view).
+    quads: gpu.Quads,
+    dbg_quads: gpu.Quads,
     debug: bool = false,
     dbg: Dbg = .{},
     // state
@@ -268,7 +268,7 @@ const App = struct {
         _ = try a.osd.addView(.{ .node = a.n_track, .handler = a.handler(noop, inputBar), .clear = .{ 0.3, 0.3, 0.3, 0.9 }, .cursor = .pointer });
         _ = try a.osd.addView(.{ .node = a.n_fill, .handler = a.handler(noop, inputBar), .clear = .{ 0.95, 0.55, 0.1, 1 }, .cursor = .pointer });
         _ = try a.osd.addView(.{ .node = n_text, .handler = .{ .ctx = a, .prepare = prepareText, .render = renderText } });
-        _ = try a.osd.addView(.{ .node = dbg, .handler = .{ .ctx = a, .prepare = prepareDebug, .render = renderDebug }, .clear = .{ 0.11, 0.115, 0.13, 0.94 } });
+        _ = try a.osd.addView(.{ .node = dbg, .handler = .{ .ctx = a, .render = renderDebug }, .clear = .{ 0.11, 0.115, 0.13, 0.94 } });
         a.update();
     }
 
@@ -388,17 +388,11 @@ const App = struct {
 
     fn prepareText(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
         const a: *App = @ptrCast(@alignCast(ctx));
-        a.renderer.begin(vt.timeline) catch |e| std.log.err("text: {t}", .{e});
         if (a.font_scale != vt.scale120) {
             a.font.deinit();
             a.font = text.Font.init(&a.lib, fonts.inter_regular, 16 * vt.scale120 / 120);
             a.font_scale = vt.scale120;
         }
-    }
-
-    fn prepareDebug(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
-        const a: *App = @ptrCast(@alignCast(ctx));
-        a.dbg_renderer.begin(vt.timeline) catch |e| std.log.err("text: {t}", .{e});
     }
 
     /// Visual debugger: the Player state machine, the pipeline stages colored by
@@ -409,7 +403,7 @@ const App = struct {
         const p = a.player;
         const v = p.view;
         const vs = p.video;
-        const g = scene.Painter.init(cmd, vt);
+        const g = scene.Painter.init(&a.dbg_quads, vt);
         const k = g.k;
         const ms = std.time.ns_per_ms;
         const now = sys.time.monotonicNs();
@@ -423,7 +417,7 @@ const App = struct {
                 const s = std.fmt.bufPrint(&buf, f, args) catch return;
                 const r = d.a.font.shape(d.a.rt.gpa, s) catch return;
                 defer r.deinit(d.a.rt.gpa);
-                d.a.dbg_renderer.run(&d.a.atlas, &d.a.font, r, x * d.k, y * d.k + d.a.font.ascent(), color) catch {};
+                text.draw.run(&d.a.dbg_quads, &d.a.atlas, &d.a.font, r, x * d.k, y * d.k + d.a.font.ascent(), color) catch {};
             }
         };
         const d: D = .{ .a = a, .vt = vt, .k = k };
@@ -584,7 +578,7 @@ const App = struct {
             d.label(100, y, if (ago < 3) white else dim, "{s}", .{e.text[0..e.len]});
             y += 18;
         }
-        a.dbg_renderer.draw(cmd, &a.atlas, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
+        a.dbg_quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("debug draw: {t}", .{e});
     }
 
     fn planColor(p: rtm.Video.Plan, green: [4]f32, amber: [4]f32, red: [4]f32, blue: [4]f32, off: [4]f32) [4]f32 {
@@ -609,8 +603,8 @@ const App = struct {
         }) catch return;
         const r = a.font.shape(a.rt.gpa, s) catch return;
         defer r.deinit(a.rt.gpa);
-        a.renderer.run(&a.atlas, &a.font, r, 0, a.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
-        a.renderer.draw(cmd, &a.atlas, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
+        text.draw.run(&a.quads, &a.atlas, &a.font, r, 0, a.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
+        a.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
     }
 };
 
@@ -632,16 +626,16 @@ pub fn main(init: std.process.Init) !u8 {
     const dev = rt.preferredDevice();
 
     var a: App = undefined;
-    a = .{ .rt = rt, .win = undefined, .player = undefined, .osd = undefined, .lib = text.Font.Library.init(), .font = undefined, .atlas = undefined, .renderer = undefined, .dbg_renderer = undefined };
+    a = .{ .rt = rt, .win = undefined, .player = undefined, .osd = undefined, .lib = text.Font.Library.init(), .font = undefined, .atlas = undefined, .quads = undefined, .dbg_quads = undefined };
     defer a.lib.deinit();
     a.font = text.Font.init(&a.lib, fonts.inter_regular, 16);
     defer a.font.deinit();
     a.atlas = try text.Atlas.init(gpa);
     defer a.atlas.deinit();
-    a.renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
-    defer a.renderer.deinit(&dev.ctx);
-    a.dbg_renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
-    defer a.dbg_renderer.deinit(&dev.ctx);
+    a.quads = try gpu.Quads.init(&dev.ctx, &dev.heap);
+    defer a.quads.deinit();
+    a.dbg_quads = try gpu.Quads.init(&dev.ctx, &dev.heap);
+    defer a.dbg_quads.deinit();
 
     // Layout trees outlive the layers bound to them (freed after the window's tree).
     // The window centers its flex items (the letterboxed video).

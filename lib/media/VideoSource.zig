@@ -106,7 +106,7 @@ pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converte
         .ready_ev = try sys.EventFd.init(),
         .wake_ev = try sys.EventFd.init(),
     };
-    s.rec = try gpu.Recorder.init(s.ctx, s.ctx.main);
+    s.rec = try gpu.Recorder.init(s.ctx, s.gpa, s.ctx.main);
     // All slots start free.
     for (0..slots) |i| _ = s.free.push(.{ .slot = @intCast(i), .after = 0 });
     s.thread = try sys.thread.spawn("decode", run, .{s});

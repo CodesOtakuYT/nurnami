@@ -118,7 +118,7 @@ pub fn main(init: std.process.Init) !u8 {
     try single.init(gpa, .{});
     defer single.deinit(gpa);
     const ctx = &single.ctx;
-    var rec = try gpu.Recorder.init(ctx, ctx.main);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
     var heap = try gpu.Heap.init(ctx, gpa);
     defer heap.deinit(ctx, gpa);

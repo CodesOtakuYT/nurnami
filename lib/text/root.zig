@@ -1,9 +1,9 @@
-//! L2 — text: FreeType rasterization into a GPU atlas, HarfBuzz shaping,
-//! instanced glyph rendering through the descriptor heap.
+//! L2 — text: FreeType rasterization into a GPU atlas, HarfBuzz shaping, layout;
+//! drawn as coverage quads into a gpu.Quads (`draw`).
 pub const c = @import("c");
 pub const Font = @import("Font.zig");
 pub const Atlas = @import("Atlas.zig");
-pub const Renderer = @import("Renderer.zig");
+pub const draw = @import("draw.zig");
 pub const Layout = @import("Layout.zig");
 
 test {
