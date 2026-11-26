@@ -25,6 +25,7 @@ main: Queue,
 /// async compute, distinct family from `main`
 compute: Queue,
 video_decode: Queue,
+video_encode: Queue,
 optical_flow: Queue,
 /// DRM nodes of this GPU as dev_t, to match against compositor dmabuf feedback.
 drm_primary: u64,
@@ -85,7 +86,8 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
     self.main = self.queue(fams[0]);
     self.compute = self.queue(fams[1]);
     self.video_decode = self.queue(fams[2]);
-    self.optical_flow = self.queue(fams[3]);
+    self.video_encode = self.queue(fams[3]);
+    self.optical_flow = self.queue(fams[4]);
     return self;
 }
 

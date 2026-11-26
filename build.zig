@@ -8,8 +8,9 @@ const Lib = struct {
     deps: []const []const u8,
     /// C libraries with a lib/<name>/c.h translated and imported as "c".
     c_libs: []const []const u8 = &.{},
-    /// Header-only C dependencies: pkg-config names whose include paths the c.h
-    /// translation needs (nothing is linked).
+    /// Header-only C dependencies: system include directories the c.h translation
+    /// needs. Nothing is linked (pkg-config would add -l flags that leak into every
+    /// executable using the lib).
     c_headers: []const []const u8 = &.{},
     /// Use this lib's translated C binding as "c" (shared C types across libraries:
     /// one FFmpeg AVPacket type, not one per library).
@@ -31,7 +32,7 @@ const Lib = struct {
 const libs = [_]Lib{
     // L0 — OS
     .{ .name = "sys", .deps = &.{} },
-    .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{ "libpipewire-0.3", "libavutil" } },
+    .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{"/usr/include/spa-0.2"} },
     .{ .name = "flex", .deps = &.{}, .vendored = &.{"yoga"} },
     .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample" } },
     // L1 — device/platform libraries, independent of each other
@@ -162,7 +163,7 @@ pub fn build(b: *std.Build) void {
                 tc.linkSystemLibrary(c, .{});
                 m.linkSystemLibrary(c, .{});
             }
-            for (l.c_headers) |c| tc.linkSystemLibrary(c, .{}); // include paths only
+            for (l.c_headers) |dir| tc.addSystemIncludePath(.{ .cwd_relative = dir }); // headers only
             for (l.vendored) |v| {
                 const vl = vendoredLib(b, v, target, optimize);
                 tc.addIncludePath(vl.include);
@@ -202,6 +203,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "nur-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text" } },
         .{ .name = "nurctl", .path = "tools/nurctl/main.zig", .step = "nurctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats" } },
         .{ .name = "nurprobe", .path = "tools/probe/main.zig", .step = "probe", .desc = "What's in a media file (container only): zig build probe -- <file>", .deps = &.{ "container", "sys" } },
+        .{ .name = "nurtranscode", .path = "tools/transcode/main.zig", .step = "transcode", .desc = "GPU transcode (Vulkan decode→encode): zig build transcode -- <in> <out>", .deps = &.{ "container", "media", "gpu", "sys" } },
         .{ .name = "nurremux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
     };
     const pix = b.createModule(.{ .root_source_file = b.path("tools/common/pix.zig"), .target = target, .optimize = optimize });

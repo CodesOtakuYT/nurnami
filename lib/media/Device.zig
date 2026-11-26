@@ -37,6 +37,7 @@ pub fn init(ctx: *const gpu.Context) !Device {
         .{ .q = ctx.main, .flags = c.VK_QUEUE_GRAPHICS_BIT | c.VK_QUEUE_COMPUTE_BIT | c.VK_QUEUE_TRANSFER_BIT, .video = 0 },
         .{ .q = ctx.compute, .flags = c.VK_QUEUE_COMPUTE_BIT | c.VK_QUEUE_TRANSFER_BIT, .video = 0 },
         .{ .q = ctx.video_decode, .flags = c.VK_QUEUE_VIDEO_DECODE_BIT_KHR, .video = decode_ops },
+        .{ .q = ctx.video_encode, .flags = c.VK_QUEUE_VIDEO_ENCODE_BIT_KHR, .video = c.VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR | c.VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR },
     };
     for (fams, 0..) |f, i| vkdev.qf[i] = .{ .idx = @intCast(f.q.family), .num = 1, .flags = @intCast(f.flags), .video_caps = @intCast(f.video) };
     vkdev.nb_qf = fams.len;

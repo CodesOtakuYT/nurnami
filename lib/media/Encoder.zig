@@ -1,0 +1,190 @@
+//! Hardware video encode on our Vulkan device (FFmpeg's h264_vulkan / hevc_vulkan:
+//! Vulkan Video encode, NVENC on NVIDIA). Zero copy to the CPU: decoded frames are
+//! copied GPU→GPU (vkCmdCopyImage per plane) into the encoder's source frames —
+//! our images, from `Frames` — and only the compressed packets come back.
+//!
+//! Frame sync follows FFmpeg's AVVkFrame protocol on both frames: lock, wait at
+//! `sem_value`, signal `sem_value + 1`, unlock.
+const Encoder = @This();
+const std = @import("std");
+const gpu = @import("gpu");
+const c = @import("c");
+const Device = @import("Device.zig");
+const Decoder = @import("Decoder.zig");
+const Frames = @import("Frames.zig");
+const averr = @import("container").averr;
+const vk = gpu.vk;
+
+pub const Codec = enum { h264, hevc };
+
+pub const Options = struct {
+    codec: Codec,
+    width: u32,
+    height: u32,
+    /// 10-bit (P010) instead of 8-bit (NV12) source frames.
+    deep: bool = false,
+    /// Time base of the pts the frames carry (the decoder's stream time base).
+    time_base: c.AVRational,
+    framerate: c.AVRational,
+    /// Constant QP (lower = better/larger); null = the encoder's default rate control.
+    qp: ?u8 = null,
+    /// Output container wants codec headers out of band (MP4, MKV).
+    global_header: bool = true,
+};
+
+gpa: std.mem.Allocator,
+ctx: *const gpu.Context,
+codec: *c.AVCodecContext,
+frames_ref: [*c]c.AVBufferRef,
+pools: std.ArrayList(*c.AVBufferPool) = .empty,
+/// Copies run on the main queue (transfer) with their own recorder.
+rec: gpu.Recorder,
+params: *c.AVCodecParameters,
+frames_in: u64 = 0,
+
+pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
+    const self = try gpa.create(Encoder);
+    errdefer gpa.destroy(self);
+    const name: [*:0]const u8 = switch (o.codec) {
+        .h264 => "h264_vulkan",
+        .hevc => "hevc_vulkan",
+    };
+    const enc = c.avcodec_find_encoder_by_name(name) orelse return error.Unsupported;
+    var codec: [*c]c.AVCodecContext = c.avcodec_alloc_context3(enc);
+    errdefer c.avcodec_free_context(&codec);
+    codec.*.width = @intCast(o.width);
+    codec.*.height = @intCast(o.height);
+    codec.*.time_base = o.time_base;
+    codec.*.framerate = o.framerate;
+    codec.*.pix_fmt = c.AV_PIX_FMT_VULKAN;
+    codec.*.hw_device_ctx = c.av_buffer_ref(device.hw);
+    if (o.global_header) codec.*.flags |= c.AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (o.qp) |qp| {
+        _ = c.av_opt_set_int(codec.*.priv_data, "qp", qp, 0);
+        _ = c.av_opt_set(codec.*.priv_data, "rc_mode", "cqp", 0);
+    }
+
+    self.* = .{
+        .gpa = gpa,
+        .ctx = device.ctx,
+        .codec = codec,
+        .frames_ref = c.av_hwframe_ctx_alloc(device.hw) orelse return error.OutOfMemory,
+        .rec = try gpu.Recorder.init(device.ctx, device.ctx.main),
+        .params = c.avcodec_parameters_alloc() orelse return error.OutOfMemory,
+    };
+    // Source frames: ours (Frames), usable by any encode profile (video
+    // maintenance 1), filled by transfer copies.
+    const hwfc: *c.AVHWFramesContext = @ptrCast(@alignCast(self.frames_ref.*.data));
+    hwfc.format = c.AV_PIX_FMT_VULKAN;
+    hwfc.sw_format = if (o.deep) c.AV_PIX_FMT_P010LE else c.AV_PIX_FMT_NV12;
+    hwfc.width = @intCast(o.width);
+    hwfc.height = @intCast(o.height);
+    const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(hwfc.hwctx));
+    vkfc.usage = c.VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | c.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    vkfc.img_flags = c.VK_IMAGE_CREATE_VIDEO_PROFILE_INDEPENDENT_BIT_KHR;
+    try Frames.usePool(gpa, device.ctx, hwfc, &self.pools);
+    var r = c.av_hwframe_ctx_init(self.frames_ref);
+    if (r < 0) return averr("av_hwframe_ctx_init (encoder)", r);
+    codec.*.hw_frames_ctx = c.av_buffer_ref(self.frames_ref);
+    r = c.avcodec_open2(codec, enc, null);
+    if (r < 0) return averr("avcodec_open2 (encoder)", r);
+    r = c.avcodec_parameters_from_context(self.params, codec);
+    if (r < 0) return averr("avcodec_parameters_from_context", r);
+    return self;
+}
+
+pub fn close(self: *Encoder) void {
+    self.rec.deinit(self.ctx); // waits for our copies
+    var codec: [*c]c.AVCodecContext = self.codec;
+    c.avcodec_free_context(&codec);
+    c.av_buffer_unref(&self.frames_ref);
+    for (self.pools.items) |p| {
+        var pool: ?*c.AVBufferPool = p;
+        c.av_buffer_pool_uninit(&pool);
+    }
+    self.pools.deinit(self.gpa);
+    var params: [*c]c.AVCodecParameters = self.params;
+    c.avcodec_parameters_free(&params);
+    self.gpa.destroy(self);
+}
+
+/// Encode a decoded frame: GPU copy into a source frame, then hand it to the
+/// encoder (its pts is the decoded frame's, in the decoder's time base).
+pub fn encode(self: *Encoder, src: Decoder.Frame) !void {
+    const dst: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
+    defer {
+        var f: [*c]c.AVFrame = dst;
+        c.av_frame_free(&f);
+    }
+    var r = c.av_hwframe_get_buffer(self.frames_ref, dst, 0);
+    if (r < 0) return averr("av_hwframe_get_buffer", r);
+    try self.copy(src, dst);
+    dst.pts = src.av.pts;
+    r = c.avcodec_send_frame(self.codec, dst);
+    if (r < 0) return averr("avcodec_send_frame", r);
+    self.frames_in += 1;
+}
+
+/// No more frames: the encoder drains what it holds.
+pub fn flush(self: *Encoder) !void {
+    const r = c.avcodec_send_frame(self.codec, null);
+    if (r < 0) return averr("avcodec_send_frame (flush)", r);
+}
+
+/// Next encoded packet into `pkt`; false when the encoder needs more input (or is
+/// drained after `flush`).
+pub fn receive(self: *Encoder, pkt: *c.AVPacket) !bool {
+    const r = c.avcodec_receive_packet(self.codec, pkt);
+    if (r == 0) return true;
+    if (r == c.AVERROR(c.EAGAIN) or r == c.AVERROR_EOF) return false;
+    return averr("avcodec_receive_packet", r);
+}
+
+fn copy(self: *Encoder, src: Decoder.Frame, dst_av: *c.AVFrame) !void {
+    const s = src.surface;
+    const d = Frames.surfaceOf(dst_av);
+    const src_fc = src.frames_ctx;
+    const dst_fc: *c.AVHWFramesContext = @ptrCast(@alignCast(dst_av.hw_frames_ctx.*.data));
+    const src_vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(src_fc.hwctx));
+    const dst_vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(dst_fc.hwctx));
+    src_vkfc.lock_frame.?(src_fc, s.vkf);
+    defer src_vkfc.unlock_frame.?(src_fc, s.vkf);
+    dst_vkfc.lock_frame.?(dst_fc, d.vkf);
+    defer dst_vkfc.unlock_frame.?(dst_fc, d.vkf);
+
+    const cmd = try self.rec.begin(self.ctx);
+    // Whatever layouts FFmpeg left → GENERAL (unified layouts); ordered after the
+    // semaphore waits at the copy stage.
+    const range: vk.ImageSubresourceRange = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 };
+    const bars = [_]vk.ImageMemoryBarrier2{
+        .{ .src_stage_mask = .{ .copy = true }, .src_access_mask = .{}, .dst_stage_mask = .{ .copy = true }, .dst_access_mask = .{ .transfer_read = true }, .old_layout = @enumFromInt(s.vkf.layout[0]), .new_layout = gpu.Image.layout, .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED, .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED, .image = s.image.handle, .subresource_range = range },
+        .{ .src_stage_mask = .{ .copy = true }, .src_access_mask = .{}, .dst_stage_mask = .{ .copy = true }, .dst_access_mask = .{ .transfer_write = true }, .old_layout = @enumFromInt(d.vkf.layout[0]), .new_layout = gpu.Image.layout, .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED, .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED, .image = d.image.handle, .subresource_range = range },
+    };
+    cmd.pipelineBarrier2(&.{ .image_memory_barrier_count = bars.len, .p_image_memory_barriers = &bars });
+    // Luma, then the interleaved chroma plane at half size (4:2:0).
+    const w: u32 = @intCast(dst_av.width);
+    const h: u32 = @intCast(dst_av.height);
+    const regions = [_]vk.ImageCopy{
+        .{ .src_subresource = plane(.{ .plane_0 = true }), .src_offset = .{ .x = 0, .y = 0, .z = 0 }, .dst_subresource = plane(.{ .plane_0 = true }), .dst_offset = .{ .x = 0, .y = 0, .z = 0 }, .extent = .{ .width = w, .height = h, .depth = 1 } },
+        .{ .src_subresource = plane(.{ .plane_1 = true }), .src_offset = .{ .x = 0, .y = 0, .z = 0 }, .dst_subresource = plane(.{ .plane_1 = true }), .dst_offset = .{ .x = 0, .y = 0, .z = 0 }, .extent = .{ .width = w / 2, .height = h / 2, .depth = 1 } },
+    };
+    cmd.copyImage(s.image.handle, gpu.Image.layout, d.image.handle, gpu.Image.layout, &regions);
+    const waits = [_]vk.SemaphoreSubmitInfo{
+        .{ .semaphore = s.sem.semaphore, .value = s.vkf.sem_value[0], .stage_mask = .{ .copy = true }, .device_index = 0 },
+        .{ .semaphore = d.sem.semaphore, .value = d.vkf.sem_value[0], .stage_mask = .{ .copy = true }, .device_index = 0 },
+    };
+    const signals = [_]vk.SemaphoreSubmitInfo{
+        .{ .semaphore = s.sem.semaphore, .value = s.vkf.sem_value[0] + 1, .stage_mask = .{ .copy = true }, .device_index = 0 },
+        .{ .semaphore = d.sem.semaphore, .value = d.vkf.sem_value[0] + 1, .stage_mask = .{ .copy = true }, .device_index = 0 },
+    };
+    _ = try self.rec.submit(self.ctx, &waits, &signals);
+    for ([_]*c.AVVkFrame{ s.vkf, d.vkf }, [_]c_uint{ c.VK_ACCESS_2_TRANSFER_READ_BIT, c.VK_ACCESS_2_TRANSFER_WRITE_BIT }) |f, acc| {
+        f.sem_value[0] += 1;
+        f.layout[0] = c.VK_IMAGE_LAYOUT_GENERAL;
+        f.access[0] = acc;
+    }
+}
+
+fn plane(aspect: vk.ImageAspectFlags) vk.ImageSubresourceLayers {
+    return .{ .aspect_mask = aspect, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
+}

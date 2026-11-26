@@ -24,6 +24,10 @@ pub const extensions = [_][*:0]const u8{
     vk.device_extensions.khr_video_decode_h_265.name,
     vk.device_extensions.khr_video_decode_av_1.name,
     vk.device_extensions.khr_video_maintenance_1.name,
+    // Encode (Ampere: H.264/HEVC; AV1 encode is Ada+).
+    vk.device_extensions.khr_video_encode_queue.name,
+    vk.device_extensions.khr_video_encode_h_264.name,
+    vk.device_extensions.khr_video_encode_h_265.name,
 };
 
 /// Every feature struct we enable. Field order is the pNext chain order.
@@ -140,6 +144,7 @@ pub const queue_roles = [_]QueueRole{
     .{ .name = "main (graphics+compute) queue", .want = .{ .graphics = true, .compute = true } },
     .{ .name = "async compute queue", .want = .{ .compute = true }, .avoid = .{ .graphics = true } },
     .{ .name = "video decode queue", .want = .{ .video_decode_khr = true } },
+    .{ .name = "video encode queue", .want = .{ .video_encode_khr = true } },
     .{ .name = "optical flow queue", .want = .{ .optical_flow_nv = true } },
 };
 

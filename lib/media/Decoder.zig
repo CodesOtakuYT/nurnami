@@ -14,23 +14,13 @@ const log = std.log.scoped(.media);
 const gpu = @import("gpu");
 const c = @import("c");
 const Demux = @import("container").Demux;
+const Frames = @import("Frames.zig");
 const Device = @import("Device.zig");
 const averr = Device.averr;
 const vk = gpu.vk;
 
 /// One pooled output image (owned by the pool buffer; freed with it).
-pub const Surface = struct {
-    ctx: *const gpu.Context,
-    image: gpu.Image,
-    image_usage: vk.ImageUsageFlags,
-    image_flags: vk.ImageCreateFlags,
-    sem: gpu.Timeline,
-    vkf: *c.AVVkFrame,
-    /// YCbCr heap descriptor, written by the first consumer (Converter) and cached
-    /// with the pooled image.
-    ycbcr: ?struct { heap: *gpu.Heap, index: gpu.Heap.Index, slots: u32, conversion: *const gpu.Ycbcr } = null,
-    gpa: std.mem.Allocator,
-};
+pub const Surface = Frames.Surface;
 
 pub const Color = struct {
     matrix: enum { bt601, bt709, bt2020 },
@@ -215,8 +205,8 @@ fn wrap(self: *Decoder, frame: *c.AVFrame) Frame {
     std.debug.assert(frame.format == c.AV_PIX_FMT_VULKAN);
     const vkf: *c.AVVkFrame = @ptrCast(@alignCast(frame.data[0]));
     const hwfc: *c.AVHWFramesContext = @ptrCast(@alignCast(frame.hw_frames_ctx.*.data));
-    const surface: *Surface = @ptrCast(@alignCast(c.av_buffer_pool_buffer_get_opaque(frame.buf[0])));
-    std.debug.assert(surface.vkf == vkf);
+    const surface = Frames.surfaceOf(frame);
+    _ = vkf;
     const desc = c.av_pix_fmt_desc_get(hwfc.sw_format);
     const pts = if (frame.pts == c.AV_NOPTS_VALUE) frame.best_effort_timestamp else frame.pts;
     return .{
@@ -281,82 +271,12 @@ fn setupFrames(self: *Decoder, avctx: [*c]c.AVCodecContext) !void {
     const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(hwfc.hwctx));
     vkfc.usage |= c.VK_IMAGE_USAGE_SAMPLED_BIT;
     vkfc.img_flags |= c.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | c.VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
-    // `user_opaque` belongs to FFmpeg here (its video profile data); the pool gets
-    // its own context instead.
-    const pc = try self.gpa.create(PoolCtx);
-    pc.* = .{ .decoder = self, .hwfc = hwfc };
-    hwfc.pool = c.av_buffer_pool_init2(@sizeOf(c.AVVkFrame), pc, allocSurface, freePool);
-    try self.pools.append(self.gpa, hwfc.pool.?);
+    vkfc.usage |= c.VK_IMAGE_USAGE_TRANSFER_SRC_BIT; // transcode: copied into encoder frames
+    try Frames.usePool(self.gpa, self.ctx, hwfc, &self.pools);
     r = c.av_hwframe_ctx_init(frames_ref);
     if (r < 0) return averr("av_hwframe_ctx_init", r);
     c.av_buffer_unref(&avctx.*.hw_frames_ctx);
     avctx.*.hw_frames_ctx = frames_ref;
-}
-
-const PoolCtx = struct { decoder: *Decoder, hwfc: *c.AVHWFramesContext };
-
-fn freePool(opaque_: ?*anyopaque) callconv(.c) void {
-    const pc: *PoolCtx = @ptrCast(@alignCast(opaque_));
-    pc.decoder.gpa.destroy(pc);
-}
-
-fn allocSurface(opaque_: ?*anyopaque, _: usize) callconv(.c) [*c]c.AVBufferRef {
-    const pc: *PoolCtx = @ptrCast(@alignCast(opaque_));
-    return pc.decoder.newSurface(pc.hwfc) catch |e| {
-        log.err("frame alloc failed: {t}", .{e});
-        return null;
-    };
-}
-
-fn newSurface(self: *Decoder, hwfc: *c.AVHWFramesContext) ![*c]c.AVBufferRef {
-    const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(hwfc.hwctx));
-    const ctx = self.ctx;
-    const s = try self.gpa.create(Surface);
-    errdefer self.gpa.destroy(s);
-    const families = [_]u32{ ctx.main.family, ctx.video_decode.family, ctx.compute.family };
-    const usage: vk.ImageUsageFlags = @bitCast(@as(u32, @intCast(vkfc.usage)));
-    const flags: vk.ImageCreateFlags = @bitCast(@as(u32, @intCast(vkfc.img_flags)));
-    s.* = .{
-        .ctx = ctx,
-        .gpa = self.gpa,
-        .image_usage = usage,
-        .image_flags = flags,
-        .image = try gpu.Image.init(ctx, .{
-            .format = @enumFromInt(vkfc.format[0]),
-            .extent = .{ .width = @intCast(hwfc.width), .height = @intCast(hwfc.height) },
-            .usage = usage,
-            .flags = flags,
-            .tiling = .device,
-            .p_next = vkfc.create_pnext,
-            .queue_families = &families,
-        }),
-        .sem = undefined,
-        .vkf = c.av_vk_frame_alloc() orelse return error.OutOfMemory,
-    };
-    s.sem = try gpu.Timeline.init(ctx);
-    const f = s.vkf;
-    f.img[0] = Device.raw(c.VkImage, s.image.handle);
-    f.tiling = c.VK_IMAGE_TILING_OPTIMAL;
-    f.mem[0] = Device.raw(c.VkDeviceMemory, s.image.allocation.memory);
-    f.size[0] = @intCast(s.image.allocation.size);
-    f.flags = c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    f.access[0] = 0;
-    f.layout[0] = c.VK_IMAGE_LAYOUT_UNDEFINED;
-    f.sem[0] = Device.raw(c.VkSemaphore, s.sem.semaphore);
-    f.sem_value[0] = 0;
-    f.queue_family[0] = c.VK_QUEUE_FAMILY_IGNORED;
-    s.image.needs_init = false; // FFmpeg transitions from f.layout itself
-    return c.av_buffer_create(@ptrCast(f), @sizeOf(c.AVVkFrame), freeSurface, s, 0);
-}
-
-fn freeSurface(opaque_: ?*anyopaque, _: [*c]u8) callconv(.c) void {
-    const s: *Surface = @ptrCast(@alignCast(opaque_));
-    s.sem.wait(s.ctx, s.vkf.sem_value[0]) catch {};
-    if (s.ycbcr) |y| y.heap.releaseRun(s.gpa, y.index, y.slots);
-    s.sem.deinit(s.ctx);
-    s.image.deinit(s.ctx);
-    c.av_free(s.vkf);
-    s.gpa.destroy(s);
 }
 
 /// Color space of a decoded frame; unspecified fields follow the height convention

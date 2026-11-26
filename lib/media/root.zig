@@ -8,6 +8,10 @@ pub const AudioDecoder = @import("AudioDecoder.zig");
 pub const FrameQueue = @import("FrameQueue.zig");
 pub const Mixer = @import("Mixer.zig");
 pub const VideoSource = @import("VideoSource.zig");
+pub const Frames = @import("Frames.zig");
+pub const Encoder = @import("Encoder.zig");
+pub const transcode = @import("transcode.zig").transcode;
+pub const TranscodeOptions = @import("transcode.zig").Options;
 
 const std = @import("std");
 const gpu = @import("gpu");
@@ -255,4 +259,29 @@ test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference
             try std.testing.expectApproxEqAbs(want, got, @abs(want) * 2e-3 + 2e-5);
         }
     }
+}
+
+test "transcode on the GPU: H.264 → HEVC, every frame, decodable" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    var dev = try Device.init(&single.ctx);
+    defer dev.deinit();
+    var buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrintSentinel(&buf, "/tmp/nurnami-transcode-test-{d}.mkv", .{std.os.linux.getpid()}, 0);
+    defer _ = std.os.linux.unlink(out.ptr);
+    const st = try transcode(gpa, &dev, @import("test_media").av, out, .{ .codec = .hevc, .qp = 24 });
+    try std.testing.expectEqual(@as(u64, 60), st.frames);
+    try std.testing.expect(st.copied > 0); // the audio came along
+    // Decode the result: HEVC now, same frame count.
+    const d = try Decoder.open(gpa, &dev, out);
+    defer d.close();
+    try std.testing.expectEqualStrings("hevc", d.demux.stream(@intCast(d.stream)).codec);
+    var n: u32 = 0;
+    while (try d.next()) |f| {
+        d.release(f);
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 60), n);
 }

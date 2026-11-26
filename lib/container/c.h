@@ -6,3 +6,4 @@
 #include <libavutil/channel_layout.h>
 #include <libswresample/swresample.h>
 #include <libavutil/mastering_display_metadata.h>
+#include <libavutil/opt.h>
