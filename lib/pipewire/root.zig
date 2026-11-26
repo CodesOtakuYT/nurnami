@@ -5,6 +5,7 @@ const std = @import("std");
 pub const c = @import("c");
 pub const Context = @import("Context.zig");
 pub const Core = Context.Core;
+pub const pod = @import("pod.zig");
 
 test {
     std.testing.refAllDecls(@This());

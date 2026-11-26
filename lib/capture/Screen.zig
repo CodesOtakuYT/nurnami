@@ -17,6 +17,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 const sys = @import("sys");
 const pipewire = @import("pipewire");
+const pod = pipewire.pod;
 const formats = @import("formats");
 const c = @import("c");
 const vk = gpu.vk;
@@ -76,9 +77,9 @@ pub fn init(self: *Screen, gpa: std.mem.Allocator, ctx: *const gpu.Context, core
     c.pw_stream_add_listener(self.stream, &self.hook, &events, self);
 
     var buf: [8192]u8 align(8) = undefined;
-    var b: c.struct_spa_pod_builder = .{ .data = &buf, .size = buf.len };
+    var b = pod.Builder.init(&buf);
     var params: [4][*c]const c.struct_spa_pod = undefined;
-    const n = self.offer(&b, &params, null);
+    const n = try self.offer(&b, &params, null);
     if (c.pw_stream_connect(self.stream, c.SPA_DIRECTION_INPUT, node, c.PW_STREAM_FLAG_AUTOCONNECT, &params, @intCast(n)) < 0) return error.PipeWireConnect;
 }
 
@@ -92,7 +93,7 @@ pub fn deinit(self: *Screen) void {
 
 /// EnumFormat params: each 8-bit RGB layout we can sample, with our modifiers (or
 /// exactly `fixed` once the producer left the choice to us).
-fn offer(self: *Screen, b: *c.struct_spa_pod_builder, out: *[4][*c]const c.struct_spa_pod, fixed: ?struct { spa: u32, modifier: u64 }) usize {
+fn offer(self: *Screen, b: *pod.Builder, out: *[4][*c]const c.struct_spa_pod, fixed: ?struct { spa: u32, modifier: u64 }) !usize {
     const layouts = [_]struct { spa: u32, mods: []const u64 }{
         .{ .spa = formats.byDrm(formats.c.DRM_FORMAT_XRGB8888).?.spa.?, .mods = self.mods_bgra },
         .{ .spa = formats.byDrm(formats.c.DRM_FORMAT_ARGB8888).?.spa.?, .mods = self.mods_bgra },
@@ -100,41 +101,25 @@ fn offer(self: *Screen, b: *c.struct_spa_pod_builder, out: *[4][*c]const c.struc
         .{ .spa = formats.byDrm(formats.c.DRM_FORMAT_ABGR8888).?.spa.?, .mods = self.mods_rgba },
     };
     var n: usize = 0;
+    var choices: [64]pod.Scalar = undefined;
     for (layouts) |l| {
         if (fixed) |f| if (f.spa != l.spa) continue;
-        var frame: c.struct_spa_pod_frame = undefined;
-        var choice: c.struct_spa_pod_frame = undefined;
-        _ = c.spa_pod_builder_push_object(b, &frame, c.SPA_TYPE_OBJECT_Format, c.SPA_PARAM_EnumFormat);
-        _ = c.spa_pod_builder_prop(b, c.SPA_FORMAT_mediaType, 0);
-        _ = c.spa_pod_builder_id(b, c.SPA_MEDIA_TYPE_video);
-        _ = c.spa_pod_builder_prop(b, c.SPA_FORMAT_mediaSubtype, 0);
-        _ = c.spa_pod_builder_id(b, c.SPA_MEDIA_SUBTYPE_raw);
-        _ = c.spa_pod_builder_prop(b, c.SPA_FORMAT_VIDEO_format, 0);
-        _ = c.spa_pod_builder_id(b, l.spa);
         // Modifiers: a choice the producer may leave open (DONT_FIXATE) until we fix it.
-        if (fixed) |f| {
-            _ = c.spa_pod_builder_prop(b, c.SPA_FORMAT_VIDEO_modifier, c.SPA_POD_PROP_FLAG_MANDATORY);
-            _ = c.spa_pod_builder_long(b, @bitCast(f.modifier));
-        } else {
-            _ = c.spa_pod_builder_prop(b, c.SPA_FORMAT_VIDEO_modifier, c.SPA_POD_PROP_FLAG_MANDATORY | c.SPA_POD_PROP_FLAG_DONT_FIXATE);
-            _ = c.spa_pod_builder_push_choice(b, &choice, c.SPA_CHOICE_Enum, 0);
-            _ = c.spa_pod_builder_long(b, @bitCast(l.mods[0])); // default
-            for (l.mods) |m| _ = c.spa_pod_builder_long(b, @bitCast(m));
-            _ = c.spa_pod_builder_pop(b, &choice);
-        }
-        _ = c.spa_pod_builder_prop(b, c.SPA_FORMAT_VIDEO_size, 0);
-        _ = c.spa_pod_builder_push_choice(b, &choice, c.SPA_CHOICE_Range, 0);
-        _ = c.spa_pod_builder_rectangle(b, 1920, 1080);
-        _ = c.spa_pod_builder_rectangle(b, 1, 1);
-        _ = c.spa_pod_builder_rectangle(b, 16384, 16384);
-        _ = c.spa_pod_builder_pop(b, &choice);
-        _ = c.spa_pod_builder_prop(b, c.SPA_FORMAT_VIDEO_framerate, 0);
-        _ = c.spa_pod_builder_push_choice(b, &choice, c.SPA_CHOICE_Range, 0);
-        _ = c.spa_pod_builder_fraction(b, 60, 1);
-        _ = c.spa_pod_builder_fraction(b, 0, 1);
-        _ = c.spa_pod_builder_fraction(b, 1000, 1);
-        _ = c.spa_pod_builder_pop(b, &choice);
-        out[n] = @ptrCast(@alignCast(c.spa_pod_builder_pop(b, &frame)));
+        const modifier: pod.Prop = if (fixed) |f|
+            .{ .key = c.SPA_FORMAT_VIDEO_modifier, .flags = .{ .mandatory = true }, .value = .long(@bitCast(f.modifier)) }
+        else blk: {
+            const m = choices[0..@min(l.mods.len, choices.len)];
+            for (m, l.mods[0..m.len]) |*x, v| x.* = .{ .long = @bitCast(v) };
+            break :blk .{ .key = c.SPA_FORMAT_VIDEO_modifier, .flags = .{ .mandatory = true, .dont_fixate = true }, .value = .{ .choice = .{ .enum_ = .{ .default = m[0], .values = m } } } };
+        };
+        out[n] = try b.object(.{ .type = c.SPA_TYPE_OBJECT_Format, .id = c.SPA_PARAM_EnumFormat, .props = &.{
+            .{ .key = c.SPA_FORMAT_mediaType, .value = .id(c.SPA_MEDIA_TYPE_video) },
+            .{ .key = c.SPA_FORMAT_mediaSubtype, .value = .id(c.SPA_MEDIA_SUBTYPE_raw) },
+            .{ .key = c.SPA_FORMAT_VIDEO_format, .value = .id(l.spa) },
+            modifier,
+            .{ .key = c.SPA_FORMAT_VIDEO_size, .value = .{ .choice = .{ .range = .{ .{ .rectangle = .{ .width = 1920, .height = 1080 } }, .{ .rectangle = .{ .width = 1, .height = 1 } }, .{ .rectangle = .{ .width = 16384, .height = 16384 } } } } } },
+            .{ .key = c.SPA_FORMAT_VIDEO_framerate, .value = .{ .choice = .{ .range = .{ .{ .fraction = .{ .num = 60, .denom = 1 } }, .{ .fraction = .{ .num = 0, .denom = 1 } }, .{ .fraction = .{ .num = 1000, .denom = 1 } } } } } },
+        } });
         n += 1;
     }
     return n;
@@ -165,45 +150,37 @@ fn onState(data: ?*anyopaque, _: c.enum_pw_stream_state, state: c.enum_pw_stream
 fn onParam(data: ?*anyopaque, id: u32, param: [*c]const c.struct_spa_pod) callconv(.c) void {
     const self = from(data);
     if (id != c.SPA_PARAM_Format or param == null) return;
-    const obj: *const c.struct_spa_pod_object = @ptrCast(@alignCast(param));
+    self.negotiated(pod.Reader.of(param)) catch |e| self.fail(@errorName(e));
+}
 
-    const fmt_prop = c.spa_pod_object_find_prop(obj, null, c.SPA_FORMAT_VIDEO_format) orelse return self.fail("no format");
-    var spa_fmt: u32 = 0;
-    _ = c.spa_pod_get_id(&fmt_prop.*.value, &spa_fmt);
-    const row = formats.bySpa(spa_fmt) orelse return self.fail("unknown format");
-    const size_prop = c.spa_pod_object_find_prop(obj, null, c.SPA_FORMAT_VIDEO_size) orelse return self.fail("no size");
-    var size: c.struct_spa_rectangle = .{ .width = 0, .height = 0 };
-    _ = c.spa_pod_get_rectangle(&size_prop.*.value, &size);
-    const mod_prop = c.spa_pod_object_find_prop(obj, null, c.SPA_FORMAT_VIDEO_modifier) orelse return self.fail("no modifier: not a dma-buf format");
+fn negotiated(self: *Screen, r: pod.Reader) !void {
+    const spa_fmt = try (r.prop(c.SPA_FORMAT_VIDEO_format) orelse return error.NoFormat).value.get(u32);
+    const row = formats.bySpa(spa_fmt) orelse return error.UnknownFormat;
+    const size = try (r.prop(c.SPA_FORMAT_VIDEO_size) orelse return error.NoSize).value.get(pod.Rectangle);
+    const mod = r.prop(c.SPA_FORMAT_VIDEO_modifier) orelse return error.NotDmabuf;
 
     var buf: [8192]u8 align(8) = undefined;
-    var b: c.struct_spa_pod_builder = .{ .data = &buf, .size = buf.len };
-    if (mod_prop.*.flags & c.SPA_POD_PROP_FLAG_DONT_FIXATE != 0) {
-        // The producer left the modifier to us: fix the first candidate and re-offer.
-        var n_vals: u32 = 0;
-        var choice: u32 = 0;
-        const vals: [*]const i64 = @ptrCast(@alignCast(c.spa_pod_get_values(&mod_prop.*.value, &n_vals, &choice)));
-        const m: u64 = @bitCast(vals[0]);
-        log.debug("fixating {s} modifier 0x{x} (of {d})", .{ row.name, m, n_vals });
+    var b = pod.Builder.init(&buf);
+    if (mod.dontFixate()) {
+        // The producer left the modifier to us: fix the first candidate, re-offer.
+        const candidates = mod.value.values(i64);
+        const m: u64 = @bitCast(candidates[0]);
+        log.debug("fixating {s} modifier 0x{x} (of {d})", .{ row.name, m, candidates.len });
         var params: [4][*c]const c.struct_spa_pod = undefined;
-        const n = self.offer(&b, &params, .{ .spa = spa_fmt, .modifier = m });
+        const n = try self.offer(&b, &params, .{ .spa = spa_fmt, .modifier = m });
         _ = c.pw_stream_update_params(self.stream, &params, @intCast(n));
         self.state = .fixating;
         return;
     }
-    var modifier: i64 = 0;
-    _ = c.spa_pod_get_long(&mod_prop.*.value, &modifier);
     self.format = row.vk;
     self.extent = .{ .width = size.width, .height = size.height };
-    self.modifier = @bitCast(modifier);
+    self.modifier = @bitCast(try mod.value.get(i64));
     log.info("negotiated {s} {d}x{d} modifier 0x{x}", .{ row.name, size.width, size.height, self.modifier });
 
     // Buffers: dma-buf only.
-    var frame: c.struct_spa_pod_frame = undefined;
-    _ = c.spa_pod_builder_push_object(&b, &frame, c.SPA_TYPE_OBJECT_ParamBuffers, c.SPA_PARAM_Buffers);
-    _ = c.spa_pod_builder_prop(&b, c.SPA_PARAM_BUFFERS_dataType, 0);
-    _ = c.spa_pod_builder_int(&b, 1 << c.SPA_DATA_DmaBuf);
-    const bufs: [*c]const c.struct_spa_pod = @ptrCast(@alignCast(c.spa_pod_builder_pop(&b, &frame)));
+    const bufs = try b.object(.{ .type = c.SPA_TYPE_OBJECT_ParamBuffers, .id = c.SPA_PARAM_Buffers, .props = &.{
+        .{ .key = c.SPA_PARAM_BUFFERS_dataType, .value = .int(1 << c.SPA_DATA_DmaBuf) },
+    } });
     var params = [_][*c]const c.struct_spa_pod{bufs};
     _ = c.pw_stream_update_params(self.stream, &params, 1);
     self.state = .streaming;

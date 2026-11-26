@@ -79,24 +79,16 @@ pub fn init(self: *Stream, gpa: std.mem.Allocator, core: pipewire.Core, name: [:
     };
     c.pw_stream_add_listener(s, &self.hook, &events, self);
 
-    var buf: [1024]u8 align(8) = undefined;
-    var b: c.struct_spa_pod_builder = .{ .data = &buf, .size = buf.len };
-    // EnumFormat object built with the non-variadic builder primitives (the
-    // variadic spa_format_audio_raw_build helper doesn't translate). Channel
-    // positions are left to PipeWire's default map for the channel count.
-    var frame: c.struct_spa_pod_frame = undefined;
-    _ = c.spa_pod_builder_push_object(&b, &frame, c.SPA_TYPE_OBJECT_Format, c.SPA_PARAM_EnumFormat);
-    _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_mediaType, 0);
-    _ = c.spa_pod_builder_id(&b, c.SPA_MEDIA_TYPE_audio);
-    _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_mediaSubtype, 0);
-    _ = c.spa_pod_builder_id(&b, c.SPA_MEDIA_SUBTYPE_raw);
-    _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_AUDIO_format, 0);
-    _ = c.spa_pod_builder_id(&b, @import("formats").f32_interleaved.spa);
-    _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_AUDIO_rate, 0);
-    _ = c.spa_pod_builder_int(&b, @intCast(format.rate));
-    _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_AUDIO_channels, 0);
-    _ = c.spa_pod_builder_int(&b, @intCast(format.channels));
-    const pod: [*c]const c.struct_spa_pod = @ptrCast(@alignCast(c.spa_pod_builder_pop(&b, &frame)));
+    // Channel positions are left to PipeWire's default map for the channel count.
+    var buf: [256]u8 align(8) = undefined;
+    var b = pipewire.pod.Builder.init(&buf);
+    const pod = try b.object(.{ .type = c.SPA_TYPE_OBJECT_Format, .id = c.SPA_PARAM_EnumFormat, .props = &.{
+        .{ .key = c.SPA_FORMAT_mediaType, .value = .id(c.SPA_MEDIA_TYPE_audio) },
+        .{ .key = c.SPA_FORMAT_mediaSubtype, .value = .id(c.SPA_MEDIA_SUBTYPE_raw) },
+        .{ .key = c.SPA_FORMAT_AUDIO_format, .value = .id(@import("formats").f32_interleaved.spa) },
+        .{ .key = c.SPA_FORMAT_AUDIO_rate, .value = .int(@intCast(format.rate)) },
+        .{ .key = c.SPA_FORMAT_AUDIO_channels, .value = .int(@intCast(format.channels)) },
+    } });
     var params = [_][*c]const c.struct_spa_pod{pod};
     const r = c.pw_stream_connect(s, c.SPA_DIRECTION_OUTPUT, c.PW_ID_ANY, c.PW_STREAM_FLAG_AUTOCONNECT | c.PW_STREAM_FLAG_MAP_BUFFERS | c.PW_STREAM_FLAG_INACTIVE, &params, 1);
     if (r < 0) return error.PipeWireConnect;
