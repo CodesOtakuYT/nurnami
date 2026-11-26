@@ -36,7 +36,7 @@ const libs = [_]Lib{
     .{ .name = "flex", .deps = &.{}, .vendored = &.{"yoga"} },
     .{ .name = "dbus", .deps = &.{"sys"}, .c_libs = &.{"libsystemd"} },
     .{ .name = "portal", .deps = &.{ "sys", "dbus" } },
-    .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample", "libavfilter" } },
+    .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample", "libavfilter", "libswscale" } },
     // L1 — device/platform libraries, independent of each other
     .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{ "test_gradient.comp", "quad.vert", "quad.frag", "yuv_to_rgba.comp", "rgb_to_yuv.comp" } },
     .{

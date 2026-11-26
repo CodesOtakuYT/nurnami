@@ -8,6 +8,7 @@ pub const AudioDecoder = @import("AudioDecoder.zig");
 pub const Tempo = @import("Tempo.zig");
 pub const tracks = @import("tracks.zig");
 pub const Subtitles = @import("Subtitles.zig");
+pub const still = @import("still.zig");
 pub const AudioEncoder = @import("AudioEncoder.zig");
 pub const FrameQueue = @import("FrameQueue.zig");
 pub const Mixer = @import("Mixer.zig");

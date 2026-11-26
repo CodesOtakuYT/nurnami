@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !u8 {
         defer gpa.free(bytes);
         const img = try pix.decodePam(gpa, bytes);
         defer img.free(gpa);
-        const png = try pix.encodePng(gpa, img);
+        const png = try media.still.encode(gpa, .{ .width = img.width, .height = img.height, .depth = 8, .data = img.data }, .png);
         defer gpa.free(png);
         try dir.writeFile(io, .{ .sub_path = a.out, .data = png });
         },
@@ -96,7 +96,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
         };
         std.debug.print("{d} px over tolerance {d}; bbox ({d},{d})-({d},{d})\n", .{ bad, tol, box[0], box[1], box[2], box[3] });
-        const png = try pix.encodePng(gpa, heat);
+        const png = try media.still.encode(gpa, .{ .width = heat.width, .height = heat.height, .depth = 8, .data = heat.data }, .png);
         defer gpa.free(png);
         try dir.writeFile(io, .{ .sub_path = args.out, .data = png });
         },
@@ -212,7 +212,7 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_p
         const img = try pix.Rgba8.alloc(gpa, f.width, f.height);
         defer img.free(gpa);
         try target.readback(ctx, img.data);
-        const png = try pix.encodePng(gpa, img);
+        const png = try media.still.encode(gpa, .{ .width = img.width, .height = img.height, .depth = 8, .data = img.data }, .png);
         defer gpa.free(png);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = png });
         return;

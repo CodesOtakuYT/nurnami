@@ -11,9 +11,12 @@
 //!   };
 //!   const a = sys.cli.parse(Args, argv) orelse return 2; // usage/--help already printed
 //!
-//! Field types: [:0]const u8 (text), integers, enums (by name), bool (a flag:
-//! `--name`), and optionals of those. Fields with a default are optional; others are
-//! required. Option `foo_bar` is spelled `--foo-bar`.
+//! Field types: [:0]const u8 (text), integers, floats, enums (by name), bool (a
+//! flag: `--name`), and optionals of those. Fields with a default are optional;
+//! others are required. Option `foo_bar` is spelled `--foo-bar`.
+//!
+//! The last positional may be `[]const [:0]const u8`: it takes every remaining
+//! argument (at least one), so options go before it.
 const std = @import("std");
 
 fn print(comptime f: []const u8, args: anytype) void {
@@ -51,6 +54,7 @@ fn valueHint(comptime T: type) []const u8 {
     const B = Base(T);
     return switch (@typeInfo(B)) {
         .int => "N",
+        .float => "X",
         .@"enum" => |e| comptime blk: {
             var txt: []const u8 = "";
             for (e.field_names, 0..) |n, i| txt = txt ++ (if (i > 0) "|" else "") ++ n;
@@ -66,7 +70,7 @@ pub fn usage(comptime S: type, program: []const u8) void {
     print("usage: {s}", .{std.fs.path.basename(program)});
     if (@hasDecl(S, "positional")) inline for (S.positional) |p| {
         const T = @FieldType(S, p);
-        if (@typeInfo(T) == .optional) print(" [{s}]", .{p}) else print(" <{s}>", .{p});
+        if (comptime isRest(T)) print(" <{s}>...", .{p}) else if (@typeInfo(T) == .optional) print(" [{s}]", .{p}) else print(" <{s}>", .{p});
     };
     print(" [options]\n", .{});
     if (@hasDecl(S, "positional")) inline for (S.positional) |p| print("  {s:<22} {s}\n", .{ p, helpOf(S, p) });
@@ -90,6 +94,7 @@ fn parseValue(comptime T: type, text: [:0]const u8) !T {
     const B = Base(T);
     const v: B = switch (@typeInfo(B)) {
         .int => try std.fmt.parseInt(B, text, 10),
+        .float => try std.fmt.parseFloat(B, text),
         .@"enum" => std.meta.stringToEnum(B, text) orelse return error.InvalidChoice,
         .pointer => text,
         else => @compileError("cli: unsupported field type " ++ @typeName(T)),
@@ -121,6 +126,10 @@ pub fn wasHelp() bool {
 /// The exit code for a `parse` that returned null.
 pub fn exitCode() u8 {
     return if (last_was_help) 0 else 2;
+}
+
+fn isRest(comptime T: type) bool {
+    return T == []const [:0]const u8;
 }
 
 pub fn parseOrError(comptime S: type, argv: []const [:0]const u8) (Error || error{ InvalidCharacter, Overflow, InvalidChoice })!S {
@@ -167,7 +176,10 @@ pub fn parseOrError(comptime S: type, argv: []const [:0]const u8) (Error || erro
         if (@hasDecl(S, "positional")) inline for (S.positional, 0..) |p, pi| {
             if (!placed and pi == next_positional) {
                 inline for (info.field_names, info.field_types, 0..) |fname, T, fi| if (comptime std.mem.eql(u8, fname, p)) {
-                    @field(out, fname) = parseValue(T, a) catch {
+                    if (comptime isRest(T)) {
+                        @field(out, fname) = argv[i..];
+                        i = argv.len; // everything after is part of it
+                    } else @field(out, fname) = parseValue(T, a) catch {
                         print("error: <{s}>: bad value '{s}'\n", .{ p, a });
                         return error.Usage;
                     };
@@ -240,6 +252,19 @@ test "subcommands" {
     try std.testing.expectEqualStrings("b.png", c.png.out);
     try std.testing.expect(parseCommand(Cmd, &.{ "x", "device" }).? == .device);
     try std.testing.expect(parseCommand(Cmd, &.{ "x", "nope" }) == null);
+}
+
+test "trailing list positional" {
+    const Args = struct {
+        pub const positional = .{"files"};
+        files: []const [:0]const u8,
+        speed: f32 = 1,
+    };
+    const a = try parseOrError(Args, &.{ "x", "--speed", "1.5", "a.mkv", "b.mp4" });
+    try std.testing.expectEqual(@as(usize, 2), a.files.len);
+    try std.testing.expectEqualStrings("b.mp4", a.files[1]);
+    try std.testing.expectEqual(@as(f32, 1.5), a.speed);
+    try std.testing.expectError(error.Usage, parseOrError(Args, &.{"x"})); // at least one
 }
 
 test "positionals, typed options, flags, defaults, errors" {
