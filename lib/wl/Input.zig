@@ -1,0 +1,208 @@
+//! One seat's input → a flat event queue the runtime drains each frame. Seats are
+//! globals that come and go (multi-seat, remote desktop); Display keeps the live
+//! list, like outputs. A removed seat is marked `gone` and stays until the runtime
+//! has dropped its references (`Display.reapSeats`).
+//! Keyboard goes through xkbcommon (keymap from the compositor's fd). Key repeat is
+//! the client's job on Wayland: the compositor sends rate/delay (repeat_info); a held
+//! key that repeats (per keymap) produces `repeat` key events from `tick`, and the
+//! runtime wakes its loop at `nextRepeat`.
+const Input = @This();
+const std = @import("std");
+const c = @import("c");
+const listener = @import("listener.zig");
+const sys = @import("sys");
+
+pub const Event = union(enum) {
+    key: struct { keysym: u32, codepoint: u21, pressed: bool, repeat: bool = false },
+    pointer_motion: struct { surface: *c.struct_wl_surface, x: f32, y: f32 },
+    pointer_button: struct { button: u32, pressed: bool },
+    pointer_axis: struct { axis: u32, value: f32 },
+    pointer_relative: struct { dx: f32, dy: f32 },
+    focus: struct { surface: *c.struct_wl_surface, keyboard: bool, entered: bool },
+};
+
+gpa: std.mem.Allocator,
+/// Registry name, for global_remove.
+global: u32,
+seat: *c.struct_wl_seat,
+/// The compositor removed this seat; freed by `Display.reapSeats`.
+gone: bool = false,
+keyboard: ?*c.struct_wl_keyboard = null,
+pointer: ?*c.struct_wl_pointer = null,
+pointer_surface: ?*c.struct_wl_surface = null,
+pointer_serial: u32 = 0,
+xkb: *c.struct_xkb_context,
+keymap: ?*c.struct_xkb_keymap = null,
+state: ?*c.struct_xkb_state = null,
+events: std.ArrayList(Event) = .empty,
+/// Repeat parameters from the compositor (rate 0 = no repeat).
+repeat_rate: i32 = 25,
+repeat_delay_ms: i32 = 600,
+/// wp_cursor_shape device for this seat's pointer (created on first use) and the
+/// shape last set since the pointer entered a surface.
+cursor_device: ?*c.struct_wp_cursor_shape_device_v1 = null,
+cursor_shape: u32 = 0,
+/// The held key that repeats, and when it next fires (monotonic ns).
+held: ?struct { code: u32, next_ns: i64 } = null,
+
+pub fn create(gpa: std.mem.Allocator, reg: *c.struct_wl_registry, global: u32) !*Input {
+    const self = try gpa.create(Input);
+    self.* = .{
+        .gpa = gpa,
+        .global = global,
+        .seat = @ptrCast(c.wl_registry_bind(reg, global, &c.wl_seat_interface, 9).?),
+        .xkb = c.xkb_context_new(c.XKB_CONTEXT_NO_FLAGS).?,
+    };
+    _ = c.wl_seat_add_listener(self.seat, &seat_l, self);
+    return self;
+}
+
+pub fn destroy(self: *Input, gpa: std.mem.Allocator) void {
+    self.events.deinit(gpa);
+    if (self.cursor_device) |d| c.wp_cursor_shape_device_v1_destroy(d);
+    if (self.keyboard) |k| c.wl_keyboard_release(k);
+    if (self.pointer) |p| c.wl_pointer_release(p);
+    c.wl_seat_release(self.seat);
+    if (self.state) |s| c.xkb_state_unref(s);
+    if (self.keymap) |k| c.xkb_keymap_unref(k);
+    c.xkb_context_unref(self.xkb);
+    gpa.destroy(self);
+}
+
+/// Show cursor `shape` (WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_*) on the surface the pointer
+/// is over. Cheap when unchanged.
+pub fn setCursor(self: *Input, mgr: *c.struct_wp_cursor_shape_manager_v1, shape: u32) void {
+    const p = self.pointer orelse return;
+    if (self.pointer_surface == null or shape == self.cursor_shape) return;
+    const dev = self.cursor_device orelse blk: {
+        const d = c.wp_cursor_shape_manager_v1_get_pointer(mgr, p).?;
+        self.cursor_device = d;
+        break :blk d;
+    };
+    c.wp_cursor_shape_device_v1_set_shape(dev, self.pointer_serial, shape);
+    self.cursor_shape = shape;
+}
+
+/// Queue repeat events that are due. Call before `drain`.
+pub fn tick(self: *Input, now: i64) void {
+    const h = &(self.held orelse return);
+    const st = self.state orelse return;
+    const period: i64 = @divTrunc(std.time.ns_per_s, @max(1, self.repeat_rate));
+    while (h.next_ns <= now) : (h.next_ns += period) self.push(.{ .key = .{
+        .keysym = c.xkb_state_key_get_one_sym(st, h.code),
+        .codepoint = @intCast(c.xkb_state_key_get_utf32(st, h.code)),
+        .pressed = true,
+        .repeat = true,
+    } });
+}
+
+/// When the next repeat fires, if a key is held.
+pub fn nextRepeat(self: *const Input) ?i64 {
+    return if (self.held) |h| h.next_ns else null;
+}
+
+/// Take all events queued since the last drain. Valid until the next event is queued.
+pub fn drain(self: *Input) []const Event {
+    const items = self.events.items;
+    self.events.items.len = 0;
+    return items;
+}
+
+fn push(self: *Input, e: Event) void {
+    self.events.append(self.gpa, e) catch @panic("oom");
+}
+
+fn from(data: ?*anyopaque) *Input {
+    return @ptrCast(@alignCast(data));
+}
+
+const seat_l = listener.fill(c.struct_wl_seat_listener, struct {
+    pub fn capabilities(data: ?*anyopaque, seat: ?*c.struct_wl_seat, caps: u32) callconv(.c) void {
+        const self = from(data);
+        if (caps & c.WL_SEAT_CAPABILITY_KEYBOARD != 0 and self.keyboard == null) {
+            self.keyboard = c.wl_seat_get_keyboard(seat);
+            _ = c.wl_keyboard_add_listener(self.keyboard, &keyboard_l, self);
+        }
+        if (caps & c.WL_SEAT_CAPABILITY_POINTER != 0 and self.pointer == null) {
+            self.pointer = c.wl_seat_get_pointer(seat);
+            _ = c.wl_pointer_add_listener(self.pointer, &pointer_l, self);
+        }
+    }
+});
+
+const keyboard_l = listener.fill(c.struct_wl_keyboard_listener, struct {
+    pub fn keymap(data: ?*anyopaque, _: ?*c.struct_wl_keyboard, format: u32, fd: i32, size: u32) callconv(.c) void {
+        const self = from(data);
+        defer _ = std.os.linux.close(fd);
+        if (format != c.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) return;
+        const map = std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch @panic("wl: keymap mmap");
+        defer std.posix.munmap(map);
+        if (self.state) |s| c.xkb_state_unref(s);
+        if (self.keymap) |k| c.xkb_keymap_unref(k);
+        self.keymap = c.xkb_keymap_new_from_string(self.xkb, map.ptr, c.XKB_KEYMAP_FORMAT_TEXT_V1, c.XKB_KEYMAP_COMPILE_NO_FLAGS).?;
+        self.state = c.xkb_state_new(self.keymap).?;
+    }
+    pub fn enter(data: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, surface: ?*c.struct_wl_surface, _: [*c]c.struct_wl_array) callconv(.c) void {
+        if (surface) |s| from(data).push(.{ .focus = .{ .surface = s, .keyboard = true, .entered = true } });
+    }
+    pub fn leave(data: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, surface: ?*c.struct_wl_surface) callconv(.c) void {
+        from(data).held = null;
+        if (surface) |s| from(data).push(.{ .focus = .{ .surface = s, .keyboard = true, .entered = false } });
+    }
+    pub fn repeat_info(data: ?*anyopaque, _: ?*c.struct_wl_keyboard, rate: i32, delay: i32) callconv(.c) void {
+        const self = from(data);
+        self.repeat_rate = rate;
+        self.repeat_delay_ms = delay;
+        if (rate == 0) self.held = null;
+    }
+    pub fn key(data: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, _: u32, k: u32, state: u32) callconv(.c) void {
+        const self = from(data);
+        const st = self.state orelse return;
+        const code = k + 8; // evdev → xkb
+        const pressed = state == c.WL_KEYBOARD_KEY_STATE_PRESSED;
+        self.push(.{ .key = .{
+            .keysym = c.xkb_state_key_get_one_sym(st, code),
+            .codepoint = @intCast(c.xkb_state_key_get_utf32(st, code)),
+            .pressed = pressed,
+        } });
+        if (pressed and self.repeat_rate > 0 and c.xkb_keymap_key_repeats(self.keymap, code) != 0) {
+            self.held = .{ .code = code, .next_ns = sys.time.monotonicNs() + @as(i64, self.repeat_delay_ms) * std.time.ns_per_ms };
+        } else if (!pressed) if (self.held) |h| if (h.code == code) {
+            self.held = null;
+        };
+    }
+    pub fn modifiers(data: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, dep: u32, lat: u32, lock: u32, group: u32) callconv(.c) void {
+        if (from(data).state) |st| _ = c.xkb_state_update_mask(st, dep, lat, lock, 0, 0, group);
+    }
+});
+
+const pointer_l = listener.fill(c.struct_wl_pointer_listener, struct {
+    pub fn enter(data: ?*anyopaque, _: ?*c.struct_wl_pointer, serial: u32, surface: ?*c.struct_wl_surface, x: c.wl_fixed_t, y: c.wl_fixed_t) callconv(.c) void {
+        const self = from(data);
+        const s = surface orelse return;
+        self.pointer_surface = s;
+        self.pointer_serial = serial;
+        self.cursor_shape = 0; // a new enter needs the shape set again
+        self.push(.{ .focus = .{ .surface = s, .keyboard = false, .entered = true } });
+        self.push(.{ .pointer_motion = .{ .surface = s, .x = fixed(x), .y = fixed(y) } });
+    }
+    pub fn leave(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, surface: ?*c.struct_wl_surface) callconv(.c) void {
+        const self = from(data);
+        self.pointer_surface = null;
+        if (surface) |s| self.push(.{ .focus = .{ .surface = s, .keyboard = false, .entered = false } });
+    }
+    pub fn motion(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, x: c.wl_fixed_t, y: c.wl_fixed_t) callconv(.c) void {
+        const self = from(data);
+        if (self.pointer_surface) |s| self.push(.{ .pointer_motion = .{ .surface = s, .x = fixed(x), .y = fixed(y) } });
+    }
+    pub fn button(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: u32, b: u32, state: u32) callconv(.c) void {
+        from(data).push(.{ .pointer_button = .{ .button = b, .pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED } });
+    }
+    pub fn axis(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, a: u32, v: c.wl_fixed_t) callconv(.c) void {
+        from(data).push(.{ .pointer_axis = .{ .axis = a, .value = fixed(v) } });
+    }
+});
+
+fn fixed(v: c.wl_fixed_t) f32 {
+    return @as(f32, @floatFromInt(v)) / 256.0;
+}

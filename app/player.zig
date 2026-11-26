@@ -1,0 +1,640 @@
+//! nurplay — a video player on the nurnami runtime.
+//!
+//!   nurplay [--debug] <file>      (--debug: start with the debug overlay)
+//!
+//!   Space / click      pause / resume        ← →   seek 5 s     ↑ ↓   seek 60 s
+//!   F / double-click   fullscreen            + −   volume       Q / Esc   quit
+//!   click/drag the bar seek / scrub         hold ← → ↑ ↓   scrub            D   debug overlay (state machine, clocks, queue)
+//!
+//! Layers: the window root is black; the video (runtime.Player: hardware decode on a
+//! decode thread, frame queue on vsync, audio-master A/V sync) is letterboxed in it;
+//! on top, a transparent full-window views layer is the OSD and the input surface.
+const std = @import("std");
+const rtm = @import("runtime");
+const gpu = rtm.gpu;
+const text = rtm.text;
+const scene = rtm.scene;
+const sys = rtm.sys;
+const vk = gpu.vk;
+const fonts = @import("test_fonts");
+
+const osd_hide_ns = 2 * std.time.ns_per_s;
+const bar_h: f32 = 64;
+const double_click_ns = 350 * std.time.ns_per_ms;
+
+/// Debug-overlay model. Everything shown is aggregated so it reads at human speed:
+///   * graphs: 100 ms buckets (min/max band + mean) over the last 15 s;
+///   * counters: rates per second over a 1 s window, refreshed twice a second;
+///   * the plan box: what share of the last second's vsyncs each outcome took;
+///   * stage health: a stall turns a box red and keeps it red for 2 s (so a short
+///     hiccup is visible after the fact).
+const Dbg = struct {
+    const Plan = rtm.Video.Plan;
+    const Event = struct { at: i64, len: u8, text: [72]u8 };
+    const hold_red = 2 * std.time.ns_per_s;
+    const stall = 250 * std.time.ns_per_ms;
+    const n_plans = @typeInfo(Plan).@"enum".field_names.len;
+    const bucket_ns = 100 * std.time.ns_per_ms;
+    const n_buckets = 150;
+    const Stat = struct {
+        min: f32 = std.math.inf(f32),
+        max: f32 = -std.math.inf(f32),
+        sum: f32 = 0,
+        n: u32 = 0,
+        fn add(s: *Stat, x: f32) void {
+            s.min = @min(s.min, x);
+            s.max = @max(s.max, x);
+            s.sum += x;
+            s.n += 1;
+        }
+        fn mean(s: Stat) ?f32 {
+            return if (s.n == 0) null else s.sum / @as(f32, @floatFromInt(s.n));
+        }
+    };
+    const Bucket = struct { stats: [4]Stat = @splat(.{}), plans: [n_plans]u16 = @splat(0), clock_down: bool = false };
+
+    hist: [n_buckets]Bucket = @splat(.{}),
+    count: usize = 0,
+    cur: Bucket = .{},
+    bucket_start: i64 = 0,
+
+    // rates (per second), refreshed every 500 ms
+    rate_at: i64 = 0,
+    rate_base: [3]u64 = @splat(0),
+    rates: [3]f32 = @splat(0),
+
+    // stage health
+    last_decoded: u64 = 0,
+    decoded_at: i64 = 0,
+    last_presented: u64 = 0,
+    presented_at: i64 = 0,
+    decode_red_until: i64 = 0,
+    present_red_until: i64 = 0,
+
+    // event log: what happened, when, and how long the previous condition lasted
+    events: [7]Event = undefined,
+    n_events: usize = 0,
+    last_state: ?std.meta.Tag(rtm.Player.State) = null,
+    state_since: i64 = 0,
+    clock_ok: bool = true,
+    clock_since: i64 = 0,
+    decode_ok: bool = true,
+    decode_since: i64 = 0,
+
+    fn event(d: *Dbg, now: i64, comptime f: []const u8, args: anytype) void {
+        var e: Event = .{ .at = now, .len = 0, .text = undefined };
+        const t = std.fmt.bufPrint(&e.text, f, args) catch e.text[0..0];
+        e.len = @intCast(t.len);
+        d.events[d.n_events % d.events.len] = e;
+        d.n_events += 1;
+    }
+
+    fn eventsTick(d: *Dbg, p: *rtm.Player, now: i64, clock_ok: bool) void {
+        const ms = std.time.ns_per_ms;
+        const tag = std.meta.activeTag(p.state);
+        if (d.last_state != tag) {
+            if (d.last_state) |old| {
+                d.event(now, "{t} → {t}  (after {d} ms)", .{ old, tag, @divTrunc(now - d.state_since, ms) });
+            } else d.event(now, "start: {t}", .{tag});
+            d.last_state = tag;
+            d.state_since = now;
+        }
+        const c_ok = clock_ok or p.state != .playing;
+        if (c_ok != d.clock_ok) {
+            if (!c_ok) d.event(now, "audio clock stopped", .{}) else d.event(now, "audio clock back  ({d} ms without)", .{@divTrunc(now - d.clock_since, ms)});
+            d.clock_ok = c_ok;
+            d.clock_since = now;
+        }
+        const dec_ok = d.decoded_at == 0 or now - d.decoded_at <= stall;
+        if (dec_ok != d.decode_ok) {
+            if (!dec_ok) d.event(now, "decode stalled", .{}) else d.event(now, "decode resumed  (stalled {d} ms)", .{@divTrunc(now - d.decode_since, ms)});
+            d.decode_ok = dec_ok;
+            d.decode_since = now;
+        }
+    }
+
+
+    fn sample(d: *Dbg, p: *rtm.Player) void {
+        const v = p.view;
+        const vs = p.video;
+        const st = &p.stream;
+        const now = sys.time.monotonicNs();
+        if (d.bucket_start == 0) d.bucket_start = now;
+
+        const clock_now = if (vs.clock) |c| c.at(c.ctx, now) else null;
+        if (clock_now != null and v.last_drawn != null)
+            d.cur.stats[0].add(@as(f32, @floatFromInt(v.last_drawn.? - clock_now.?)) / 1e6);
+        if (p.state == .playing and clock_now == null) d.cur.clock_down = true;
+        d.cur.stats[1].add(@as(f32, @floatFromInt(st.write - st.read)) * 1000 / @as(f32, @floatFromInt(st.format.rate)));
+        d.cur.stats[2].add(@floatFromInt(v.queue.len));
+        d.cur.plans[@intFromEnum(v.last_plan)] += 1;
+        if (clock_now) |c| if (v.queue.len > 0) d.cur.stats[3].add(@as(f32, @floatFromInt(v.queue.entries[v.queue.len - 1].pts - c)) / 1e6);
+        d.eventsTick(p, now, clock_now != null);
+        while (now - d.bucket_start >= bucket_ns) {
+            d.hist[d.count % n_buckets] = d.cur;
+            d.count += 1;
+            d.cur = .{};
+            d.bucket_start += bucket_ns;
+            if (now - d.bucket_start > 10 * bucket_ns) d.bucket_start = now; // paused UI: no catch-up
+        }
+
+        const counters = [3]u64{ vs.source.decoded.load(.monotonic), v.shown, v.layer.tracker.presented };
+        if (now - d.rate_at >= 500 * std.time.ns_per_ms) {
+            const dt = @as(f32, @floatFromInt(now - d.rate_at)) / 1e9;
+            if (d.rate_at != 0) for (&d.rates, counters, d.rate_base) |*r, c, b0| {
+                r.* = @as(f32, @floatFromInt(c - b0)) / dt;
+            };
+            d.rate_base = counters;
+            d.rate_at = now;
+        }
+
+        // health
+        if (counters[0] != d.last_decoded or v.queue.full() or v.queue.finished or vs.awaiting != null) {
+            d.last_decoded = counters[0];
+            d.decoded_at = now;
+        } else if (now - d.decoded_at > stall) d.decode_red_until = now + hold_red;
+        if (counters[2] != d.last_presented or p.state != .playing) {
+            d.last_presented = counters[2];
+            d.presented_at = now;
+        } else if (now - d.presented_at > stall) d.present_red_until = now + hold_red;
+    }
+
+    /// Bucket i back from the newest (0 = newest complete one).
+    fn back(d: *const Dbg, i: usize) ?*const Bucket {
+        if (i >= @min(d.count, n_buckets)) return null;
+        return &d.hist[(d.count - 1 - i) % n_buckets];
+    }
+
+    /// Plan shares over the last second.
+    fn planShares(d: *const Dbg) [n_plans]f32 {
+        var c: [n_plans]f32 = @splat(0);
+        var total: f32 = 0;
+        for (0..10) |i| if (d.back(i)) |b| for (&c, b.plans) |*x, y| {
+            x.* += @floatFromInt(y);
+            total += @floatFromInt(y);
+        };
+        if (total > 0) for (&c) |*x| {
+            x.* /= total;
+        };
+        return c;
+    }
+
+    /// Mean of a stat over the last second.
+    fn recent(d: *const Dbg, which: usize) ?f32 {
+        var sum: f32 = 0;
+        var n: u32 = 0;
+        for (0..10) |i| if (d.back(i)) |b| {
+            sum += b.stats[which].sum;
+            n += b.stats[which].n;
+        };
+        return if (n == 0) null else sum / @as(f32, @floatFromInt(n));
+    }
+};
+
+const App = struct {
+    rt: *rtm.Runtime,
+    win: *rtm.Window,
+    player: *rtm.Player,
+    osd: *rtm.Layer,
+    // text
+    lib: text.Font.Library,
+    font: text.Font,
+    font_scale: u32 = 120,
+    atlas: text.Atlas,
+    renderer: text.Renderer,
+    /// Debug overlay text has its own renderer (one begin/draw per view).
+    dbg_renderer: text.Renderer,
+    debug: bool = false,
+    dbg: Dbg = .{},
+    // state
+    volume: f32 = 1,
+    fullscreen: bool = false,
+    osd_until: i64 = 0,
+    last_click: i64 = 0,
+    pointer: [2]f32 = .{ 0, 0 },
+    /// Dragging the seek bar (scrubbing).
+    dragging: bool = false,
+    quit: bool = false,
+
+    // OSD view indices (see setupOsd)
+    const v_input = 0;
+    const v_bar = 1;
+    const v_track = 2;
+    const v_fill = 3;
+    const v_text = 4;
+    const v_debug = 5;
+    const dbg_w: f32 = 560;
+    const dbg_h: f32 = 600;
+    const media_slots = 8;
+
+    fn handler(a: *App, render: *const fn (*anyopaque, vk.CommandBufferProxy, scene.ViewTarget) void, input: ?*const fn (*anyopaque, scene.Event) void) scene.Handler {
+        return .{ .ctx = a, .render = render, .input = input };
+    }
+
+    fn setupOsd(a: *App) !void {
+        const noop = struct {
+            fn f(_: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {}
+        }.f;
+        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = a.handler(noop, inputAll) });
+        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = a.handler(noop, inputBar), .clear = .{ 0, 0, 0, 0.6 }, .cursor = .pointer });
+        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = a.handler(noop, inputBar), .clear = .{ 0.3, 0.3, 0.3, 0.9 }, .cursor = .pointer });
+        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = a.handler(noop, inputBar), .clear = .{ 0.95, 0.55, 0.1, 1 }, .cursor = .pointer });
+        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = .{ .ctx = a, .prepare = prepareText, .render = renderText } });
+        _ = try a.osd.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .handler = .{ .ctx = a, .prepare = prepareDebug, .render = renderDebug }, .clear = .{ 0.11, 0.115, 0.13, 0.94 } });
+        a.layout();
+    }
+
+    /// Lay the OSD out for the current window size and progress.
+    fn layout(a: *App) void {
+        const w = a.osd.logical[0];
+        const h = a.osd.logical[1];
+        const views = a.osd.views.items;
+        const shown = sys.time.monotonicNs() < a.osd_until or a.player.paused() or a.dragging;
+        views[v_input].rect = .{ .x = 0, .y = 0, .w = w, .h = h };
+        views[v_input].cursor = if (a.dragging) .grabbing else .default;
+        for (views[v_bar .. v_fill + 1]) |*v| v.cursor = if (a.dragging) .grabbing else .pointer;
+        views[v_bar].rect = .{ .x = 0, .y = h - bar_h, .w = w, .h = bar_h };
+        const track: scene.Rect = .{ .x = 16, .y = h - bar_h + 12, .w = @max(1, w - 32), .h = 6 };
+        views[v_track].rect = track;
+        const dur = a.player.duration();
+        const frac: f32 = if (dur > 0) std.math.clamp(@as(f32, @floatFromInt(a.player.position())) / @as(f32, @floatFromInt(dur)), 0, 1) else 0;
+        views[v_fill].rect = .{ .x = track.x, .y = track.y, .w = @max(1, track.w * frac), .h = track.h };
+        views[v_text].rect = .{ .x = 16, .y = h - bar_h + 24, .w = @max(1, w - 32), .h = bar_h - 24 };
+        for (views[v_bar..v_debug]) |*v| v.visible = shown;
+        views[v_debug].rect = .{ .x = 8, .y = 8, .w = @min(dbg_w, @max(1, w - 16)), .h = dbg_h };
+        views[v_debug].visible = a.debug;
+    }
+
+    fn poke(a: *App) void {
+        a.osd_until = sys.time.monotonicNs() + osd_hide_ns;
+    }
+
+    fn seekBy(a: *App, delta_s: i64, mode: rtm.Player.SeekMode) void {
+        a.player.seek(a.player.position() + delta_s * std.time.ns_per_s, mode) catch |e| std.log.err("seek: {t}", .{e});
+        a.poke();
+    }
+
+    /// Seek to the media time under the pointer's x on the bar's track.
+    fn seekToPointer(a: *App, mode: rtm.Player.SeekMode) void {
+        const track = a.osd.views.items[v_track].rect;
+        const frac = std.math.clamp((a.pointer[0] - track.x) / track.w, 0, 1);
+        const dur: f32 = @floatFromInt(a.player.duration());
+        a.player.seek(@intFromFloat(frac * dur), mode) catch |e| std.log.err("seek: {t}", .{e});
+        a.poke();
+    }
+
+    /// Pointer moved (any OSD view; layer-logical position): scrub while dragging.
+    fn moved(a: *App, x: f32, y: f32) void {
+        a.pointer = .{ x, y };
+        if (a.dragging) a.seekToPointer(.scrub);
+        a.poke();
+    }
+
+    /// Button released anywhere: a drag ends with an exact seek where it let go.
+    fn released(a: *App) void {
+        if (!a.dragging) return;
+        a.dragging = false;
+        a.seekToPointer(.exact);
+    }
+
+    fn toggleFullscreen(a: *App) void {
+        a.fullscreen = !a.fullscreen;
+        a.win.wl_window.setFullscreen(a.fullscreen);
+    }
+
+    fn inputAll(ctx: *anyopaque, e: scene.Event) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        switch (e) {
+            .pointer_motion => |m| a.moved(m.tx, m.ty),
+            .pointer_button => |b| if (b.button == 272 and !b.pressed) a.released() else if (b.button == 272 and !a.dragging) {
+                const t = sys.time.monotonicNs();
+                if (t - a.last_click < double_click_ns) {
+                    a.toggleFullscreen();
+                    a.player.setPaused(!a.player.paused()); // undo the first click's toggle
+                } else {
+                    a.player.setPaused(!a.player.paused());
+                }
+                a.last_click = t;
+                a.poke();
+            },
+            .key => |k| if (k.pressed) {
+                switch (k.keysym) {
+                    ' ' => if (!k.repeat) a.player.setPaused(!a.player.paused()),
+                    // Held keys repeat: repeats scrub (keyframe landings, coalesced).
+                    0xff51 => a.seekBy(-5, if (k.repeat) .scrub else .auto), // Left
+                    0xff53 => a.seekBy(5, if (k.repeat) .scrub else .auto), // Right
+                    0xff52 => a.seekBy(60, if (k.repeat) .scrub else .auto), // Up
+                    0xff54 => a.seekBy(-60, if (k.repeat) .scrub else .auto), // Down
+                    'f' => if (!k.repeat) a.toggleFullscreen(),
+                    'd' => if (!k.repeat) {
+                        a.debug = !a.debug;
+                    },
+                    '+', '=' => {
+                        a.volume = @min(2, a.volume + 0.1);
+                        a.player.setVolume(a.volume);
+                    },
+                    '-' => {
+                        a.volume = @max(0, a.volume - 0.1);
+                        a.player.setVolume(a.volume);
+                    },
+                    'q', 0xff1b => if (!k.repeat) {
+                        a.quit = true;
+                    },
+                    else => {},
+                }
+                a.poke();
+            },
+            else => {},
+        }
+    }
+
+    /// Press on the bar seeks there and starts a drag: moving scrubs (anywhere in
+    /// the window), releasing lands exactly where it let go.
+    fn inputBar(ctx: *anyopaque, e: scene.Event) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        switch (e) {
+            .pointer_motion => |m| a.moved(m.tx, m.ty),
+            .pointer_button => |b| if (b.button == 272) {
+                if (b.pressed) {
+                    a.dragging = true;
+                    a.seekToPointer(.scrub);
+                } else a.released();
+            },
+            .key => inputAll(ctx, e),
+            else => {},
+        }
+    }
+
+    fn prepareText(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        a.renderer.begin();
+        if (a.font_scale != vt.scale120) {
+            a.font.deinit();
+            a.font = text.Font.init(&a.lib, fonts.inter_regular, 16 * vt.scale120 / 120);
+            a.font_scale = vt.scale120;
+        }
+    }
+
+    fn prepareDebug(ctx: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        a.dbg_renderer.begin();
+    }
+
+    /// Visual debugger: the Player state machine, the pipeline stages colored by
+    /// health, a media-time timeline around the audio clock, and rolling graphs. When
+    /// the picture freezes, the red box / flat line shows which stage stopped.
+    fn renderDebug(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        const p = a.player;
+        const v = p.view;
+        const vs = p.video;
+        const g = scene.Painter.init(cmd, vt);
+        const k = g.k;
+        const ms = std.time.ns_per_ms;
+        const now = sys.time.monotonicNs();
+        const W = dbg_w - 16;
+        const D = struct {
+            a: *App,
+            vt: scene.ViewTarget,
+            k: f32,
+            fn label(d: @This(), x: f32, y: f32, color: [4]f32, comptime f: []const u8, args: anytype) void {
+                var buf: [96]u8 = undefined;
+                const s = std.fmt.bufPrint(&buf, f, args) catch return;
+                const r = d.a.font.shape(d.a.rt.gpa, s) catch return;
+                defer r.deinit(d.a.rt.gpa);
+                d.a.dbg_renderer.run(d.vt.ctx, d.a.rt.gpa, &d.a.atlas, &d.a.font, r, x * d.k, y * d.k + d.a.font.ascent(), color) catch {};
+            }
+        };
+        const d: D = .{ .a = a, .vt = vt, .k = k };
+        const white = [4]f32{ 0.92, 0.92, 0.95, 1 };
+        const dim = [4]f32{ 0.55, 0.57, 0.62, 1 };
+        const dark = [4]f32{ 0.07, 0.07, 0.09, 1 };
+        const green = [4]f32{ 0.25, 0.75, 0.4, 1 };
+        const amber = [4]f32{ 0.95, 0.7, 0.15, 1 };
+        const red = [4]f32{ 0.9, 0.25, 0.25, 1 };
+        const blue = [4]f32{ 0.3, 0.55, 0.95, 1 };
+        const off = [4]f32{ 0.18, 0.19, 0.22, 1 };
+
+        // ── state machine ─────────────────────────────────────────
+        var y: f32 = 8;
+        d.label(8, y, dim, "player", .{});
+        const states = [_][]const u8{ "landing", "playing", "paused", "ended" };
+        const cur = @intFromEnum(p.state);
+        for (states, 0..) |name, i| {
+            const x = 70 + @as(f32, @floatFromInt(i)) * 118;
+            const on = i == cur;
+            g.rect(x, y - 2, 108, 22, if (on) (if (i == 0) amber else if (i == 1) green else blue) else off);
+            d.label(x + 8, y, if (on) dark else dim, "{s}", .{name});
+        }
+        y += 34;
+
+        // ── pipeline stages ───────────────────────────────────────
+        const db = &a.dbg;
+        const box_w: f32 = 108;
+        const col_x = struct {
+            fn f(i: usize) f32 {
+                return 70 + @as(f32, @floatFromInt(i)) * 118;
+            }
+        }.f;
+        d.label(8, y, dim, "pipe", .{});
+        const decode_col = if (now < db.decode_red_until) red else if (vs.awaiting != null) amber else if (v.queue.full()) off else green;
+        const queue_col = if (v.queue.len == 0) red else if (v.queue.len < 3) amber else green;
+        const present_col = if (now < db.present_red_until) red else green;
+        const boxes = [_]struct { name: []const u8, col: [4]f32, rate: f32 }{
+            .{ .name = "decode", .col = decode_col, .rate = db.rates[0] },
+            .{ .name = "queue", .col = queue_col, .rate = -1 },
+            .{ .name = "draw", .col = off, .rate = db.rates[1] },
+            .{ .name = "present", .col = present_col, .rate = db.rates[2] },
+        };
+        const fps: f32 = if (v.queue.fps_ns > 0) 1e9 / @as(f32, @floatFromInt(v.queue.fps_ns)) else 60;
+        for (boxes, 0..) |bx, i| {
+            const x = col_x(i);
+            g.rect(x, y - 2, box_w, 22, off);
+            if (i == 1) {
+                // queue: its 8 slots fill the box
+                for (0..media_slots) |si| g.rect(x + 2 + @as(f32, @floatFromInt(si)) * 13, y + 1, 11, 16, if (si < v.queue.len) blue else .{ 0.25, 0.26, 0.3, 1 });
+            } else if (bx.col[0] == red[0] and bx.col[1] == red[1]) {
+                g.rect(x, y - 2, box_w, 22, red);
+            } else if (p.state == .playing) {
+                // throughput vs the source frame rate: a full box keeps up
+                const frac = std.math.clamp(bx.rate / fps, 0, 1);
+                g.rect(x, y - 2, box_w * frac, 22, if (frac > 0.95) .{ 0.2, 0.5, 0.3, 1 } else if (frac > 0.7) amber else red);
+            }
+            if (i < boxes.len - 1) g.rect(x + box_w, y + 8, 10, 2, dim);
+            if (i != 1) d.label(x + 6, y, white, "{s}", .{bx.name});
+            if (i == 1) d.label(x + 2, y + 24, dim, "{d}/8 slots", .{v.queue.len}) else d.label(x + 2, y + 24, dim, "{d:.0} / {d:.0} fps", .{ bx.rate, fps });
+        }
+        y += 48;
+        // vsync outcomes over the last second (why a vsync did or didn't draw)
+        {
+            d.label(8, y, dim, "vsync", .{});
+            const shares = db.planShares();
+            var px: f32 = 70;
+            const total_w: f32 = 4 * 118 - 10;
+            for (shares, 0..) |sh, pi| if (sh > 0.005) {
+                const w = sh * total_w;
+                g.rect(px, y - 2, w, 20, planColor(@enumFromInt(pi), green, amber, red, blue, off));
+                if (w > 70) d.label(px + 4, y, dark, "{s} {d:.0}%", .{ @tagName(@as(rtm.Video.Plan, @enumFromInt(pi))), sh * 100 });
+                px += w;
+            };
+        }
+        y += 30;
+
+        // ── timeline: where the queued frames sit relative to the audio clock ──
+        const clock_now = if (vs.clock) |c| c.at(c.ctx, now) else null;
+        const span: i64 = 1000 * ms; // −500 … +500 ms
+        const tx: f32 = 8;
+        const th: f32 = 26;
+        d.label(8, y, dim, "frames vs audio clock  (−500 … +500 ms)", .{});
+        y += 20;
+        g.rect(tx, y, W, th, off);
+        g.rect(tx + W / 2 - 1, y - 3, 2, th + 6, if (clock_now != null) white else red);
+        if (clock_now) |c| {
+            const X = struct {
+                fn at(t: i64, c0: i64, sp: i64, x0: f32, w: f32) f32 {
+                    return x0 + w * std.math.clamp(0.5 + @as(f32, @floatFromInt(t - c0)) / @as(f32, @floatFromInt(sp)), 0, 1);
+                }
+            };
+            if (v.queue.len > 0) {
+                // Queue as one band (stable to read), drawn frame as a marker.
+                const x0 = X.at(v.queue.entries[0].pts, c, span, tx, W);
+                const x1 = X.at(v.queue.entries[v.queue.len - 1].pts, c, span, tx, W);
+                g.rect(x0, y + 5, @max(3, x1 - x0), th - 10, blue);
+            }
+            if (v.last_drawn) |t| g.rect(X.at(t, c, span, tx, W) - 2, y, 4, th, green);
+            const lead = db.recent(3) orelse 0;
+            y += th + 4;
+            d.label(8, y, blue, "queued  ~{d:.0} ms ahead", .{@round(lead / 10) * 10});
+            d.label(200, y, green, "on screen", .{});
+            d.label(300, y, white, "audio clock  {d}:{d:0>2}", .{ @divTrunc(c, std.time.ns_per_s * 60), @mod(@divTrunc(c, std.time.ns_per_s), 60) });
+        } else {
+            y += th + 4;
+            d.label(8, y, red, "audio clock not running", .{});
+        }
+        y += 26;
+
+        // ── graphs: 15 s, 100 ms buckets (band = min…max, line = mean) ──
+        const Graph = struct { title: []const u8, height: f32, signed: bool, scale: f32, unit: []const u8, warn: f32 };
+        const graphs = [_]Graph{
+            .{ .title = "video − audio", .height = 50, .signed = true, .scale = 50, .unit = "ms", .warn = 17 },
+            .{ .title = "audio queued", .height = 30, .signed = false, .scale = 600, .unit = "ms", .warn = -1 },
+            .{ .title = "frame queue", .height = 30, .signed = false, .scale = 8, .unit = "", .warn = -1 },
+        };
+        const bw = W / @as(f32, Dbg.n_buckets);
+        for (graphs, 0..) |gr, gi| {
+            d.label(8, y, dim, "{s}", .{gr.title});
+            if (db.recent(gi)) |m| d.label(W - 80, y, white, "{d:.0} {s}", .{ m, gr.unit });
+            d.label(W / 2 - 20, y, dim, "15 s", .{});
+            y += 20;
+            g.rect(tx, y, W, gr.height, off);
+            const full = if (gr.signed) gr.height / 2 else gr.height;
+            const base = y + full;
+            const Y = struct {
+                fn at(val: f32, b0: f32, f: f32, sc: f32) f32 {
+                    return b0 - std.math.clamp(val / sc, -1, 1) * f;
+                }
+            };
+            if (gr.signed) g.rect(tx, base, W, 1, dim);
+            for (0..Dbg.n_buckets) |i| {
+                const bk = db.back(Dbg.n_buckets - 1 - i) orelse continue;
+                const x = tx + @as(f32, @floatFromInt(i)) * bw;
+                if (gi == 0 and bk.clock_down) {
+                    g.rect(x, y, bw, gr.height, .{ 0.4, 0.12, 0.12, 1 });
+                    continue;
+                }
+                const stt = bk.stats[gi];
+                const m = stt.mean() orelse continue;
+                const hi = Y.at(stt.max, base, full, gr.scale);
+                const lo = Y.at(stt.min, base, full, gr.scale);
+                const bad = gr.warn > 0 and @abs(m) > gr.warn;
+                g.rect(x, hi, @max(1, bw), @max(1, lo - hi), if (bad) .{ 0.45, 0.33, 0.1, 1 } else .{ 0.2, 0.3, 0.48, 1 });
+                g.rect(x, Y.at(m, base, full, gr.scale) - 1, @max(1, bw), 2, if (bad) amber else blue);
+            }
+            y += gr.height + 8;
+        }
+        // ── events ───────────────────────────────────────────────
+        d.label(8, y, dim, "events", .{});
+        y += 20;
+        const ne = @min(db.n_events, db.events.len);
+        for (0..ne) |i| {
+            const e = &db.events[(db.n_events - 1 - i) % db.events.len];
+            const ago = @as(f32, @floatFromInt(now - e.at)) / 1e9;
+            d.label(8, y, dim, "{d:>5.1} s ago", .{ago});
+            d.label(100, y, if (ago < 3) white else dim, "{s}", .{e.text[0..e.len]});
+            y += 18;
+        }
+        a.dbg_renderer.draw(cmd, &a.atlas, vt.area);
+    }
+
+    fn planColor(p: rtm.Video.Plan, green: [4]f32, amber: [4]f32, red: [4]f32, blue: [4]f32, off: [4]f32) [4]f32 {
+        return switch (p) {
+            .drew => green,
+            .not_due_yet, .same_target, .holding => .{ off[0] + 0.12, off[1] + 0.12, off[2] + 0.14, 1 },
+            .seeking => amber,
+            .clock_not_running, .waiting_frames => red,
+            .finished => blue,
+        };
+    }
+
+    fn renderText(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        var buf: [128]u8 = undefined;
+        const pos = @divTrunc(a.player.position(), std.time.ns_per_s);
+        const dur = @divTrunc(a.player.duration(), std.time.ns_per_s);
+        const s = std.fmt.bufPrint(&buf, "{s}  {d}:{d:0>2} / {d}:{d:0>2}    vol {d}%", .{
+            if (a.player.paused()) "paused" else "",
+            @divTrunc(pos, 60), @mod(pos, 60), @divTrunc(dur, 60), @mod(dur, 60),
+            @as(u32, @intFromFloat(@round(a.volume * 100))),
+        }) catch return;
+        const r = a.font.shape(a.rt.gpa, s) catch return;
+        defer r.deinit(a.rt.gpa);
+        a.renderer.run(vt.ctx, a.rt.gpa, &a.atlas, &a.font, r, 0, a.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
+        a.renderer.draw(cmd, &a.atlas, vt.area);
+    }
+};
+
+pub const std_options = sys.log.options;
+
+pub fn main(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const debug = args.len == 3 and std.mem.eql(u8, args[1], "--debug");
+    if (args.len != 2 and !debug) {
+        std.debug.print("usage: nurplay [--debug] <file>\n", .{});
+        return 2;
+    }
+    const rt = try rtm.Runtime.create(gpa);
+    defer rt.destroy();
+    const dev = rt.devices[0];
+
+    var a: App = undefined;
+    a = .{ .rt = rt, .win = undefined, .player = undefined, .osd = undefined, .lib = text.Font.Library.init(), .font = undefined, .atlas = undefined, .renderer = undefined, .dbg_renderer = undefined };
+    defer a.lib.deinit();
+    a.font = text.Font.init(&a.lib, fonts.inter_regular, 16);
+    defer a.font.deinit();
+    a.atlas = try text.Atlas.init(&dev.ctx, &dev.heap);
+    defer a.atlas.deinit(&dev.ctx, gpa, &dev.heap);
+    a.renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
+    defer a.renderer.deinit(&dev.ctx);
+    a.dbg_renderer = try text.Renderer.init(&dev.ctx, &dev.heap);
+    defer a.dbg_renderer.deinit(&dev.ctx);
+
+    a.win = try rtm.Window.create(rt, "nurplay", .{ .width = 1280, .height = 720, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
+    defer a.win.destroy(); // also destroys the player and the OSD (they live in its tree)
+    a.win.wl_window.setTitle(try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}", .{std.fs.path.basename(args[args.len - 1])}, 0));
+    a.player = try rtm.Player.create(rt, a.win.root, .{ .path = args[args.len - 1], .width = 1280, .height = 720, .looping = false, .fit_parent = true });
+    a.osd = try a.win.root.addChild(.{ .width = 1280, .height = 720, .content = .{ .views = .{ .background = .{ 0, 0, 0, 0 } } } });
+    a.debug = debug;
+    try a.setupOsd();
+    a.poke();
+
+    while (!a.win.shouldClose() and !a.quit and !rt.quit and !a.player.finished()) {
+        // The OSD covers the window: follow its size, then lay out for this frame.
+        a.osd.resize(a.win.root.logical[0], a.win.root.logical[1]);
+        a.layout();
+        if (a.debug) a.dbg.sample(a.player);
+        try rt.tick();
+    }
+    dev.ctx.device.deviceWaitIdle() catch {}; // text resources outlive the frames using them
+    return 0;
+}

@@ -1,0 +1,217 @@
+//! Wayland connection, required globals, io_uring-driven event pump.
+//! Every global listed in `Globals` is required; init panics naming the missing one.
+const Display = @This();
+const std = @import("std");
+const sys = @import("sys");
+const c = @import("c");
+const Input = @import("Input.zig");
+const Dmabuf = @import("Dmabuf.zig");
+const Output = @import("Output.zig");
+
+pub const Globals = struct {
+    wl_compositor: *c.struct_wl_compositor,
+    wl_subcompositor: *c.struct_wl_subcompositor,
+    xdg_wm_base: *c.struct_xdg_wm_base,
+    wp_viewporter: *c.struct_wp_viewporter,
+    zwp_linux_dmabuf_v1: *c.struct_zwp_linux_dmabuf_v1,
+    wp_linux_drm_syncobj_manager_v1: *c.struct_wp_linux_drm_syncobj_manager_v1,
+    wp_presentation: *c.struct_wp_presentation,
+    wp_fifo_manager_v1: *c.struct_wp_fifo_manager_v1,
+    wp_fractional_scale_manager_v1: *c.struct_wp_fractional_scale_manager_v1,
+    wp_cursor_shape_manager_v1: *c.struct_wp_cursor_shape_manager_v1,
+    wp_tearing_control_manager_v1: *c.struct_wp_tearing_control_manager_v1,
+    wp_color_manager_v1: *c.struct_wp_color_manager_v1,
+    wp_single_pixel_buffer_manager_v1: *c.struct_wp_single_pixel_buffer_manager_v1,
+    zxdg_decoration_manager_v1: *c.struct_zxdg_decoration_manager_v1,
+    zwp_relative_pointer_manager_v1: *c.struct_zwp_relative_pointer_manager_v1,
+    zwp_pointer_constraints_v1: *c.struct_zwp_pointer_constraints_v1,
+    zwp_text_input_manager_v3: *c.struct_zwp_text_input_manager_v3,
+};
+
+/// Bound version per global. Capped at what our pinned XML knows and what we use.
+const versions = .{
+    .wl_compositor = 6,
+    .wl_subcompositor = 1,
+    .xdg_wm_base = 6,
+    .wp_viewporter = 1,
+    .zwp_linux_dmabuf_v1 = 5,
+    .wp_linux_drm_syncobj_manager_v1 = 1,
+    .wp_presentation = 2,
+    .wp_fifo_manager_v1 = 1,
+    .wp_fractional_scale_manager_v1 = 1,
+    .wp_cursor_shape_manager_v1 = 1,
+    .wp_tearing_control_manager_v1 = 1,
+    .wp_color_manager_v1 = 1,
+    .wp_single_pixel_buffer_manager_v1 = 1,
+    .zxdg_decoration_manager_v1 = 1,
+    .zwp_relative_pointer_manager_v1 = 1,
+    .zwp_pointer_constraints_v1 = 1,
+    .zwp_text_input_manager_v3 = 1,
+};
+
+display: *c.struct_wl_display,
+registry: *c.struct_wl_registry,
+globals: Globals,
+/// Live seats (hotplug-aware; zero is a valid session).
+seats: std.ArrayList(*Input) = .empty,
+dmabuf: Dmabuf,
+gpa: std.mem.Allocator,
+/// Live outputs (hotplug-aware).
+outputs: std.ArrayList(*Output) = .empty,
+/// Clock of wp_presentation timestamps (CLOCK_MONOTONIC on KDE).
+presentation_clock: u32 = 0,
+seen: [global_names.len]bool = @splat(false),
+poll_op: sys.Op = .{ .callback = onReadable },
+loop: ?*sys.Loop = null,
+/// We hold libwayland's read intent (prepare_read) between `flush` and the fd
+/// becoming readable. Never across user code: roundtrips would deadlock on it.
+prepared: bool = false,
+polling: bool = false,
+
+/// In place: listeners keep a pointer to `self`.
+pub fn init(self: *Display, gpa: std.mem.Allocator) !void {
+    self.* = .{
+        .display = c.wl_display_connect(null) orelse return error.NoWaylandDisplay,
+        .registry = undefined,
+        .globals = undefined,
+        .dmabuf = undefined,
+        .gpa = gpa,
+    };
+    self.registry = c.wl_display_get_registry(self.display).?;
+    // The registry stays live for hotplug, so its data is `self`, never a stack value.
+    _ = c.wl_registry_add_listener(self.registry, &registry_listener, self);
+    roundtrip(self);
+    inline for (global_names, self.seen) |name, seen| {
+        if (!seen) std.debug.panic("wl: compositor lacks required global {s}", .{name});
+    }
+    _ = c.xdg_wm_base_add_listener(self.globals.xdg_wm_base, &wm_base_listener, null);
+    _ = c.wp_presentation_add_listener(self.globals.wp_presentation, &presentation_l, self);
+    try self.dmabuf.init(gpa, self.globals.zwp_linux_dmabuf_v1);
+    roundtrip(self); // seat capabilities, keymap, dmabuf default feedback, outputs
+    roundtrip(self);
+}
+
+pub fn deinit(self: *Display, gpa: std.mem.Allocator) void {
+    for (self.outputs.items) |o| o.destroy(gpa);
+    self.outputs.deinit(gpa);
+    self.dmabuf.deinit(gpa);
+    for (self.seats.items) |i| i.destroy(gpa);
+    self.seats.deinit(gpa);
+    c.wl_display_disconnect(self.display);
+}
+
+pub fn roundtrip(self: *Display) void {
+    if (self.prepared) {
+        c.wl_display_cancel_read(self.display);
+        self.prepared = false;
+    }
+    if (c.wl_display_roundtrip(self.display) < 0) std.debug.panic("wl: roundtrip failed (protocol error?)", .{});
+}
+
+/// Hook the display fd into the io_uring loop. Call `flush` right before each `loop.run`.
+pub fn attach(self: *Display, loop: *sys.Loop) void {
+    self.loop = loop;
+}
+
+/// Dispatch queued events, take the read intent, flush requests, ensure the fd poll is armed.
+pub fn flush(self: *Display) void {
+    if (!self.prepared) {
+        while (c.wl_display_prepare_read(self.display) != 0) {
+            if (c.wl_display_dispatch_pending(self.display) < 0) std.debug.panic("wl: dispatch failed (protocol error?)", .{});
+        }
+        self.prepared = true;
+    }
+    if (c.wl_display_flush(self.display) < 0) std.debug.panic("wl: flush failed", .{});
+    if (!self.polling) {
+        self.loop.?.poll(&self.poll_op, c.wl_display_get_fd(self.display), std.os.linux.POLL.IN);
+        self.polling = true;
+    }
+}
+
+fn onReadable(op: *sys.Op, res: i32) void {
+    const self: *Display = @fieldParentPtr("poll_op", op);
+    self.polling = false;
+    if (res < 0) std.debug.panic("wl: poll errno {d}", .{-res});
+    if (self.prepared) {
+        self.prepared = false;
+        if (c.wl_display_read_events(self.display) < 0) std.debug.panic("wl: read_events failed", .{});
+    }
+    if (c.wl_display_dispatch_pending(self.display) < 0) std.debug.panic("wl: dispatch failed (protocol error?)", .{});
+}
+
+// ---- registry -------------------------------------------------------------
+
+const global_names = @typeInfo(Globals).@"struct".field_names;
+
+const registry_listener: c.struct_wl_registry_listener = .{ .global = onGlobal, .global_remove = onGlobalRemove };
+
+fn onGlobal(data: ?*anyopaque, reg: ?*c.struct_wl_registry, name: u32, iface: [*c]const u8, version: u32) callconv(.c) void {
+    const self: *Display = @ptrCast(@alignCast(data));
+    const iname = std.mem.span(iface);
+    if (std.mem.eql(u8, iname, "wl_output")) {
+        const o = Output.create(self.gpa, reg.?, name) catch @panic("oom");
+        self.outputs.append(self.gpa, o) catch @panic("oom");
+        return;
+    }
+    if (std.mem.eql(u8, iname, "wl_seat")) {
+        if (version < 9) std.debug.panic("wl: wl_seat v{d} < required v9", .{version});
+        const i = Input.create(self.gpa, reg.?, name) catch @panic("oom");
+        self.seats.append(self.gpa, i) catch @panic("oom");
+        return;
+    }
+    inline for (global_names, 0..) |field, i| {
+        if (std.mem.eql(u8, iname, field)) {
+            const want: u32 = @field(versions, field);
+            if (version < want) std.debug.panic("wl: {s} v{d} < required v{d}", .{ field, version, want });
+            const interface = &@field(c, field ++ "_interface");
+            @field(self.globals, field) = @ptrCast(c.wl_registry_bind(reg, name, interface, want).?);
+            self.seen[i] = true;
+        }
+    }
+}
+
+fn onGlobalRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callconv(.c) void {
+    const self: *Display = @ptrCast(@alignCast(data));
+    for (self.outputs.items, 0..) |o, i| if (o.global == name) {
+        o.destroy(self.gpa);
+        _ = self.outputs.swapRemove(i);
+        return;
+    };
+    for (self.seats.items) |i| if (i.global == name) {
+        i.gone = true; // the runtime drops its references, then reapSeats frees it
+        return;
+    };
+    // Required globals never go away on a live session; if one did, every surface
+    // using it is invalid — that is a crash, not a recoverable state.
+}
+
+const presentation_l: c.struct_wp_presentation_listener = .{ .clock_id = onClockId };
+
+fn onClockId(data: ?*anyopaque, _: ?*c.struct_wp_presentation, clk: u32) callconv(.c) void {
+    const self: *Display = @ptrCast(@alignCast(data));
+    self.presentation_clock = clk;
+}
+
+/// Free seats marked gone (after their users dropped references to them).
+pub fn reapSeats(self: *Display) void {
+    var i: usize = 0;
+    while (i < self.seats.items.len) {
+        const s = self.seats.items[i];
+        if (s.gone) {
+            s.destroy(self.gpa);
+            _ = self.seats.swapRemove(i);
+        } else i += 1;
+    }
+}
+
+/// The Output for a wl_output proxy, if still live.
+pub fn output(self: *const Display, o: *c.struct_wl_output) ?*Output {
+    for (self.outputs.items) |x| if (x.output == o) return x;
+    return null;
+}
+
+const wm_base_listener: c.struct_xdg_wm_base_listener = .{ .ping = onPing };
+
+fn onPing(_: ?*anyopaque, base: ?*c.struct_xdg_wm_base, serial: u32) callconv(.c) void {
+    c.xdg_wm_base_pong(base, serial);
+}

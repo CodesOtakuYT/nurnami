@@ -1,0 +1,25 @@
+.{
+    .name = .nurnami,
+    .version = "0.0.0",
+    .fingerprint = 0xe8c92a2ace4d6b36,
+    .minimum_zig_version = "0.18.0-dev.1298+4a0817482",
+    .dependencies = .{
+        .vulkan_headers = .{
+            .url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/7feeb71f59b8c1531ef5f7bb4b36e1aac46a0acb.tar.gz",
+            .hash = "N-V-__8AAGluhwIkfWs_S_i5ctSYH58cXuq_SYTNZ0nVUUlN",
+        },
+        .wayland_protocols = .{
+            .url = "https://gitlab.freedesktop.org/wayland/wayland-protocols/-/archive/cd14622888ca6f71f5162a1459681eb0bd58e6d0/wayland-protocols.tar.gz",
+            .hash = "N-V-__8AAOM9EQA8SyN285exZO9Ib8FLAhn4cDW7q55sCWMl",
+        },
+        .vulkan_zig = .{
+            .url = "https://github.com/Snektron/vulkan-zig/archive/400ca3cf2fc6cf4c968a2cb2333756fa2801e4b4.tar.gz",
+            .hash = "vulkan-0.0.0-r7YtxwKKAwCp6XYp6tVr0TNGRGxZKcA0S-u5yzBZOT0W",
+        },
+        .inter = .{
+            .url = "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
+            .hash = "N-V-__8AAAv-sAOXPycbcfSerQ5vsDx3k-PZC5fy2p9ScNi8",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "shaders" },
+}

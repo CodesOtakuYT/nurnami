@@ -1,0 +1,221 @@
+//! A video view: a `.custom` layer showing a VideoStream on its own output's vsync.
+//!
+//! The stream (decode thread, seek, play mode, clock) is shared; this is the per
+//! output part — a FrameQueue paced against this layer's predicted scanout, the
+//! mixer drawing into this layer's swapchain, and letterboxing. Presenting, mapping,
+//! hiding, sync/desync, feedback and latency are the Layer's job.
+//!
+//! The swapchain is at the source resolution; the compositor scales it to the layer
+//! (`fit_parent` letterboxes inside the parent on every resize). Destroying the layer
+//! — directly, or via an ancestor or the window — destroys the view (and the stream
+//! with its last view).
+const Video = @This();
+const std = @import("std");
+const rt_mod = @import("root.zig");
+const sys = @import("sys");
+const gpu = @import("gpu");
+const media = @import("media");
+const VideoStream = @import("VideoStream.zig");
+const vk = gpu.vk;
+const log = std.log.scoped(.video);
+
+/// What the latest vsync plan did (debug UI).
+pub const Plan = enum { drew, seeking, holding, waiting_frames, clock_not_running, not_due_yet, same_target, finished };
+
+stream: *VideoStream,
+layer: *rt_mod.Layer,
+queue: media.FrameQueue = .{},
+culled: std.ArrayList(u32) = .empty,
+mixer: media.Mixer,
+/// Our timeline value of the last mix that read each slot.
+slot_read: [media.VideoSource.slots]u64 = @splat(0),
+/// The mix `plan` chose for `record`, and what was last drawn.
+planned: media.FrameQueue.Mix = .{},
+last_drawn: ?i64 = null,
+/// End of stream shown out on this view.
+finished: bool = false,
+fit_parent: bool,
+fitted_to: [2]f32 = .{ 0, 0 },
+/// Debug: outcome and target of the latest plan.
+last_plan: Plan = .waiting_frames,
+last_target: ?i64 = null,
+/// Vsyncs drawn / blended.
+shown: u64 = 0,
+blended: u64 = 0,
+
+pub const Options = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32,
+    height: u32,
+    layer_mode: rt_mod.Mode = .desync,
+    /// Letterbox inside the parent at the video's aspect ratio, re-fitting whenever
+    /// the parent's size changes (e.g. window maximize).
+    fit_parent: bool = false,
+};
+
+/// A free-running stream with one view: the simple "play this file here" case.
+pub fn open(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, path: []const u8, looping: bool, o: Options) !*Video {
+    const s = try VideoStream.create(rt, parent.device, .{ .path = path, .looping = looping });
+    errdefer s.destroy();
+    return s.addView(parent, o);
+}
+
+/// Use `VideoStream.addView`.
+pub fn create(s: *VideoStream, parent: *rt_mod.Layer, o: Options) !*Video {
+    const rt = s.rt;
+    const v = try rt.gpa.create(Video);
+    errdefer rt.gpa.destroy(v);
+    var mixer = try media.Mixer.init(&s.device.ctx);
+    errdefer mixer.deinit(&s.device.ctx);
+    v.* = .{ .stream = s, .layer = undefined, .mixer = mixer, .fit_parent = o.fit_parent };
+    try s.attach(v);
+    errdefer s.detach(v);
+    v.layer = try parent.addChild(.{ .x = o.x, .y = o.y, .width = o.width, .height = o.height, .mode = o.layer_mode, .content = .{ .custom = .{
+        .ctx = v,
+        .extent = extentFn,
+        .plan = planFn,
+        .record = recordFn,
+        .destroy = destroyFn,
+    } } });
+    return v;
+}
+
+/// Destroys the view's layer, which destroys the view.
+pub fn destroy(v: *Video) void {
+    v.layer.destroy();
+}
+
+/// Seek: drop everything queued (the stream recycles slots no view holds).
+pub fn flush(v: *Video) !void {
+    try v.queue.reset(&v.culled, v.stream.rt.gpa);
+    v.releaseCulled();
+    v.last_drawn = null;
+    v.finished = false;
+}
+
+fn releaseCulled(v: *Video) void {
+    for (v.culled.items) |id| v.stream.release(id, v.slot_read[id]);
+    v.culled.clearRetainingCapacity();
+}
+
+/// Mean and worst |media time shown − clock| at scanout over recent frames.
+pub fn syncStats(v: *const Video) ?struct { mean_ns: i64, worst_ns: i64, samples: usize } {
+    const m = v.stream.clock orelse return null;
+    var sum: i64 = 0;
+    var worst: i64 = 0;
+    var n: usize = 0;
+    for (v.layer.tracker.recent()) |s| {
+        const media_t = m.at(m.ctx, s.scanout_ns) orelse continue;
+        const o = s.tag - media_t;
+        sum += o;
+        worst = @max(worst, @as(i64, @intCast(@abs(o))));
+        n += 1;
+    }
+    if (n == 0) return null;
+    return .{ .mean_ns = @divTrunc(sum, @as(i64, @intCast(n))), .worst_ns = worst, .samples = n };
+}
+
+/// Per tick (from the stream): keep the letterbox fitted.
+pub fn update(v: *Video) void {
+    if (v.fit_parent and v.stream.extent != null) v.fit();
+}
+
+/// Letterbox the layer in its parent (compositor scales the buffer; no GPU work).
+fn fit(v: *Video) void {
+    const box = v.layer.parent.?.logical;
+    if (box[0] == v.fitted_to[0] and box[1] == v.fitted_to[1]) return;
+    v.fitted_to = box;
+    const e = v.stream.extent.?;
+    const aspect = @as(f32, @floatFromInt(e.width)) / @as(f32, @floatFromInt(e.height));
+    var w = box[0];
+    var h = w / aspect;
+    if (h > box[1]) {
+        h = box[1];
+        w = h * aspect;
+    }
+    w = @max(1, @round(w));
+    h = @max(1, @round(h));
+    v.layer.resize(w, h);
+    v.layer.move(@intFromFloat(@round((box[0] - w) / 2)), @intFromFloat(@round((box[1] - h) / 2)));
+}
+
+fn extentFn(ctx: *anyopaque) ?vk.Extent2D {
+    const v: *Video = @ptrCast(@alignCast(ctx));
+    return v.stream.extent;
+}
+
+fn planFn(ctx: *anyopaque, scanout_ns: i64) !?i64 {
+    const v: *Video = @ptrCast(@alignCast(ctx));
+    const s = v.stream;
+    if (v.finished) return v.say(.finished);
+    if (s.awaiting != null) return v.say(.seeking);
+    if (s.mode == .hold and s.landed != null and v.last_drawn != null) return v.say(.holding);
+    const first: ?i64 = if (v.queue.len > 0) v.queue.entries[0].pts else null;
+    const want = s.target(first, scanout_ns) orelse return v.say(if (s.mode == .hold) .waiting_frames else .clock_not_running);
+    v.last_target = want;
+    if (v.last_drawn) |prev| if (want == prev) return v.say(.same_target);
+    const status, const mix = try v.queue.update(want, &v.culled, s.rt.gpa);
+    v.releaseCulled();
+    switch (status) {
+        .eof => {
+            v.finished = true;
+            return v.say(.finished);
+        },
+        .more, .ok => if (mix.count == 0) {
+            // Following but the next frame isn't due yet: wake when it is (bounded,
+            // so a clock that speeds up is caught within a few ms).
+            if (s.mode == .follow and v.queue.len > 0) {
+                const lead = std.math.clamp(v.queue.entries[0].pts - want, 1 * std.time.ns_per_ms, 20 * std.time.ns_per_ms);
+                s.rt.loop.wakeAt(sys.time.monotonicNs() + lead);
+            }
+            return v.say(if (v.queue.len == 0) .waiting_frames else .not_due_yet);
+        },
+    }
+    v.planned = mix;
+    v.last_drawn = want;
+    if (s.mode == .hold and s.landed == null) s.landed = mix.pts;
+    if (v.last_plan != .drew) log.debug("{t} → drew {d} ms", .{ v.last_plan, @divTrunc(mix.pts, std.time.ns_per_ms) });
+    v.last_plan = .drew;
+    return want;
+}
+
+fn say(v: *Video, p: Plan) ?i64 {
+    if (p != v.last_plan) log.debug("{t} → {t} (mode {t}, queue {d}, target {?d} ms)", .{ v.last_plan, p, v.stream.mode, v.queue.len, if (v.last_target) |t| @divTrunc(t, std.time.ns_per_ms) else null });
+    v.last_plan = p;
+    return null;
+}
+
+fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
+    const v: *Video = @ptrCast(@alignCast(ctx));
+    const s = v.stream;
+    const mix = v.planned;
+    v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent);
+    // The submission carrying this is the recorder's next timeline value.
+    const value = d.device.rec.timeline.value + 1;
+    var conv_value = s.slot_ready[mix.ids[0]];
+    v.slot_read[mix.ids[0]] = value;
+    if (mix.count == 2) {
+        conv_value = @max(conv_value, s.slot_ready[mix.ids[1]]);
+        v.slot_read[mix.ids[1]] = value;
+        v.blended += 1;
+    }
+    v.shown += 1;
+    var w: rt_mod.Waits = .{};
+    w.items[0] = .{ .semaphore = s.source.timeline().semaphore, .value = conv_value, .stage_mask = .{ .compute_shader = true }, .device_index = 0 };
+    w.len = 1;
+    return w;
+}
+
+/// Layer teardown (GPU already idle): give back what we hold, leave the stream.
+fn destroyFn(ctx: *anyopaque) void {
+    const v: *Video = @ptrCast(@alignCast(ctx));
+    const s = v.stream;
+    const gpa = s.rt.gpa;
+    v.queue.reset(&v.culled, gpa) catch {};
+    v.releaseCulled();
+    v.culled.deinit(gpa);
+    v.mixer.deinit(&s.device.ctx);
+    gpa.destroy(v);
+    s.detach(v);
+}

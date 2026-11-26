@@ -1,0 +1,124 @@
+//! Shader objects (VK_EXT_shader_object) over the descriptor heap: no pipelines,
+//! no pipeline layouts. Graphics state is fully dynamic; `defaultGraphicsState`
+//! sets the baseline every draw starts from.
+const std = @import("std");
+const vk = @import("vulkan");
+const Context = @import("Context.zig");
+const Ycbcr = @import("Ycbcr.zig");
+
+pub const Stage = enum { compute, vertex, fragment };
+
+fn flags(stage: Stage) vk.ShaderStageFlags {
+    return switch (stage) {
+        .compute => .{ .compute = true },
+        .vertex => .{ .vertex = true },
+        .fragment => .{ .fragment = true },
+    };
+}
+
+pub const Options = struct {
+    /// Map the shader's combined sampler at (set 0, binding 0) to the resource-heap
+    /// slot whose index is the u32 at push-data offset 0, sampled with this embedded
+    /// YCbCr sampler. See Ycbcr.zig for why this is the only mapping we use.
+    ycbcr: ?*const Ycbcr = null,
+    /// Bytes per heap slot (Heap.stride) — required with `ycbcr`.
+    heap_stride: u32 = 0,
+};
+
+pub fn create(ctx: *const Context, stage: Stage, spirv: []align(4) const u8) !vk.ShaderEXT {
+    return createWith(ctx, stage, spirv, .{});
+}
+
+pub fn createWith(ctx: *const Context, stage: Stage, spirv: []align(4) const u8, opts: Options) !vk.ShaderEXT {
+    var mapping: vk.DescriptorSetAndBindingMappingEXT = undefined;
+    var mapping_info: vk.ShaderDescriptorSetAndBindingMappingInfoEXT = .{};
+    if (opts.ycbcr) |y| {
+        std.debug.assert(opts.heap_stride != 0);
+        mapping = .{
+            .descriptor_set = 0,
+            .first_binding = 0,
+            .binding_count = 1,
+            .resource_mask = .{ .combined_sampled_image_ext = true },
+            .source = .heap_with_push_index_ext,
+            .source_data = .{ .push_index = .{
+                .heap_offset = 0,
+                .push_offset = 0,
+                .heap_index_stride = opts.heap_stride,
+                .heap_array_stride = 0,
+                .p_embedded_sampler = &y.sampler,
+                .use_combined_image_sampler_index = .false,
+                .sampler_heap_offset = 0,
+                .sampler_push_offset = 0,
+                .sampler_heap_index_stride = 0,
+                .sampler_heap_array_stride = 0,
+            } },
+        };
+        mapping_info = .{ .mapping_count = 1, .p_mappings = @ptrCast(&mapping) };
+    }
+    var out: [1]vk.ShaderEXT = undefined;
+    _ = try ctx.device.createShadersEXT(&.{.{
+        .p_next = if (opts.ycbcr != null) &mapping_info else null,
+        .flags = .{ .descriptor_heap_ext = true },
+        .stage = flags(stage),
+        .next_stage = if (stage == .vertex) .{ .fragment = true } else .{},
+        .code_type = .spirv_ext,
+        .code_size = spirv.len,
+        .p_code = spirv.ptr,
+        .p_name = "main",
+    }}, null, &out);
+    return out[0];
+}
+
+pub fn destroy(ctx: *const Context, s: vk.ShaderEXT) void {
+    ctx.device.destroyShaderEXT(s, null);
+}
+
+pub fn bindCompute(cmd: vk.CommandBufferProxy, s: vk.ShaderEXT) void {
+    cmd.bindShadersEXT(&.{.{ .compute = true }}, &.{s});
+}
+
+pub fn bindGraphics(cmd: vk.CommandBufferProxy, vs: vk.ShaderEXT, fs: vk.ShaderEXT) void {
+    cmd.bindShadersEXT(&.{ .{ .vertex = true }, .{ .fragment = true } }, &.{ vs, fs });
+}
+
+/// Baseline dynamic state for drawing into `area` of the current render target
+/// (viewport = scissor = area): no vertex input (vertex pulling via device
+/// addresses), triangle list, no culling/depth/blend… set what differs after.
+pub fn defaultGraphicsState(cmd: vk.CommandBufferProxy, area: vk.Rect2D) void {
+    const vp: vk.Viewport = .{
+        .x = @floatFromInt(area.offset.x),
+        .y = @floatFromInt(area.offset.y),
+        .width = @floatFromInt(area.extent.width),
+        .height = @floatFromInt(area.extent.height),
+        .min_depth = 0,
+        .max_depth = 1,
+    };
+    const sc = area;
+    cmd.setViewportWithCount(&.{vp});
+    cmd.setScissorWithCount(&.{sc});
+    cmd.setVertexInputEXT(&.{}, &.{});
+    cmd.setPrimitiveTopology(.triangle_list);
+    cmd.setPrimitiveRestartEnable(.false);
+    cmd.setRasterizerDiscardEnable(.false);
+    cmd.setPolygonModeEXT(.fill);
+    cmd.setRasterizationSamplesEXT(.{ .@"1" = true });
+    const mask: [1]vk.SampleMask = .{0xffffffff};
+    cmd.setSampleMaskEXT(.{ .@"1" = true }, &mask);
+    cmd.setAlphaToCoverageEnableEXT(.false);
+    cmd.setCullMode(.{});
+    cmd.setFrontFace(.counter_clockwise);
+    cmd.setDepthTestEnable(.false);
+    cmd.setDepthWriteEnable(.false);
+    cmd.setDepthBiasEnable(.false);
+    cmd.setStencilTestEnable(.false);
+    cmd.setColorBlendEnableEXT(0, &.{.false});
+    cmd.setColorBlendEquationEXT(0, &.{.{
+        .src_color_blend_factor = .one,
+        .dst_color_blend_factor = .one_minus_src_alpha,
+        .color_blend_op = .add,
+        .src_alpha_blend_factor = .one,
+        .dst_alpha_blend_factor = .one_minus_src_alpha,
+        .alpha_blend_op = .add,
+    }});
+    cmd.setColorWriteMaskEXT(0, &.{.{ .r = true, .g = true, .b = true, .a = true }});
+}

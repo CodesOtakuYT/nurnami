@@ -1,0 +1,8 @@
+# Zig build outputs and caches (reproducible from build.zig.zon)
+.zig-cache/
+zig-out/
+zig-pkg/
+# Core dumps / perf
+/core
+/core.[0-9]*
+/perf.data*
