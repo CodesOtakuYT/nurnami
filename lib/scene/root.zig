@@ -193,12 +193,25 @@ pub fn toViewPixels(v: View, scale120: u32, x: f32, y: f32) [2]f32 {
 /// Routes one seat's pointer/keyboard events across a view list: tracks the view
 /// under its pointer (enter/leave), focuses the view clicked last for keys. A target
 /// keeps one Router per seat.
+///
+/// Implicit grab: the view that gets a button press receives all motion and the
+/// release until every button is up — wherever the pointer goes (other views,
+/// outside all views, outside the window: Wayland keeps delivering to the pressed
+/// surface). Drags never lose their release.
 pub const Router = struct {
     hover: ?usize = null,
     focus: ?usize = null,
+    grab: ?usize = null,
+    /// Buttons currently down (the grab ends when it reaches 0).
+    held: u32 = 0,
 
     /// `pos` is logical within the target. Returns nothing; delivers to handlers.
     pub fn motion(r: *Router, views: []const View, scale120: u32, x: f32, y: f32) void {
+        if (r.grab) |g| if (g < views.len) {
+            const p = toViewPixels(views[g], scale120, x, y);
+            deliver(views[g], .{ .pointer_motion = .{ .x = p[0], .y = p[1], .tx = x, .ty = y } });
+            return;
+        };
         const h = hit(views, x, y);
         if (h != r.hover) {
             if (r.hover) |old| if (old < views.len) deliver(views[old], .pointer_leave);
@@ -224,11 +237,23 @@ pub const Router = struct {
         if (r.focus) |f| if (f >= views.len) {
             r.focus = null;
         };
+        if (r.grab) |g| if (g >= views.len) {
+            r.grab = null;
+        };
     }
 
     pub fn button(r: *Router, views: []const View, b: u32, pressed: bool) void {
         r.clamp(views);
-        const i = r.hover orelse return;
+        if (!pressed) {
+            r.held -|= 1;
+            const g = r.grab orelse r.hover orelse return;
+            if (r.held == 0) r.grab = null;
+            deliver(views[g], .{ .pointer_button = .{ .button = b, .pressed = false } });
+            return;
+        }
+        r.held += 1;
+        const i = r.grab orelse r.hover orelse return;
+        r.grab = i;
         if (pressed and r.focus != i) {
             if (r.focus) |old| if (old < views.len) deliver(views[old], .keyboard_leave);
             deliver(views[i], .keyboard_enter);
@@ -276,4 +301,36 @@ test "hit testing picks the topmost view; pixels are view-local and scaled" {
     const px = views[1].rect.toPixels(180, .{ .width = 200, .height = 200 });
     try std.testing.expectEqual(@as(i32, 75), px.offset.x);
     try std.testing.expectEqual(@as(u32, 125), px.extent.width); // clamped at 200
+}
+
+test "implicit grab: the pressed view gets motion and release anywhere" {
+    const Rec = struct {
+        got: [8]Event = undefined,
+        n: usize = 0,
+        fn input(ctx: *anyopaque, e: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.got[self.n] = e;
+            self.n += 1;
+        }
+        fn render(_: *anyopaque, _: vk.CommandBufferProxy, _: ViewTarget) void {}
+    };
+    var a: Rec = .{};
+    var b: Rec = .{};
+    const views = [_]View{
+        .{ .rect = .{ .x = 0, .y = 0, .w = 100, .h = 10 }, .handler = .{ .ctx = &a, .render = Rec.render, .input = Rec.input } },
+        .{ .rect = .{ .x = 0, .y = 50, .w = 100, .h = 50 }, .handler = .{ .ctx = &b, .render = Rec.render, .input = Rec.input } },
+    };
+    var r: Router = .{};
+    r.motion(&views, 120, 10, 5); // over a
+    r.button(&views, 272, true); // press on a: grab
+    a.n = 0;
+    b.n = 0;
+    r.motion(&views, 120, 10, 70); // over b — still a's
+    r.motion(&views, 120, -40, 300); // outside every view — still a's
+    r.button(&views, 272, false); // release outside — a gets it
+    try std.testing.expectEqual(@as(usize, 0), b.n);
+    try std.testing.expectEqual(@as(usize, 3), a.n);
+    try std.testing.expectEqual(@as(f32, 300), a.got[1].pointer_motion.ty);
+    try std.testing.expect(!a.got[2].pointer_button.pressed);
+    try std.testing.expectEqual(@as(?usize, null), r.grab);
 }
