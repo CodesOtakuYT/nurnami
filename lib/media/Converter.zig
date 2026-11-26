@@ -91,9 +91,11 @@ pub fn record(self: *Converter, cmd: vk.CommandBufferProxy, heap: *gpu.Heap, f: 
     }
 
     // Whatever layout FFmpeg left it in → GENERAL (unified layouts cover decode too).
+    // The decode's writes are ordered by the semaphore wait below (at compute);
+    // this only chains the layout change after that wait.
     const b: vk.ImageMemoryBarrier2 = .{
-        .src_stage_mask = .{ .all_commands = true },
-        .src_access_mask = .{ .memory_write = true },
+        .src_stage_mask = .{ .compute_shader = true },
+        .src_access_mask = .{},
         .dst_stage_mask = .{ .compute_shader = true },
         .dst_access_mask = .{ .shader_sampled_read = true },
         .old_layout = @enumFromInt(s.vkf.layout[0]),
@@ -112,8 +114,10 @@ pub fn record(self: *Converter, cmd: vk.CommandBufferProxy, heap: *gpu.Heap, f: 
 
     const v = s.vkf.sem_value[0];
     return .{
-        .wait = .{ .semaphore = s.sem.semaphore, .value = v, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
-        .signal = .{ .semaphore = s.sem.semaphore, .value = v + 1, .stage_mask = .{ .all_commands = true }, .device_index = 0 },
+        // Decode done → before our compute reads it; FFmpeg's next use waits on our
+        // compute (the only stage that touched it).
+        .wait = .{ .semaphore = s.sem.semaphore, .value = v, .stage_mask = .{ .compute_shader = true }, .device_index = 0 },
+        .signal = .{ .semaphore = s.sem.semaphore, .value = v + 1, .stage_mask = .{ .compute_shader = true }, .device_index = 0 },
     };
 }
 

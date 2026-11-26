@@ -19,7 +19,8 @@ pub fn deinit(self: *Mixer, ctx: *const gpu.Context) void {
 /// `frames[id]` = sampled heap index of the queue payload `id`. Heap must be bound.
 pub fn record(self: *const Mixer, cmd: vk.CommandBufferProxy, mix: FrameQueue.Mix, frames: []const gpu.Heap.Index, dst: gpu.Heap.Index, size: vk.Extent2D) void {
     std.debug.assert(mix.count > 0); // callers skip empty mixes (nothing to show yet)
-    gpu.barrier(cmd, .{ .compute_shader = true }, .{ .compute_shader = true }); // conversions → mix
+    // No barrier: conversions are other submissions; the caller's semaphore wait on
+    // the decode timeline (at compute) is the dependency.
     gpu.Shader.bindCompute(cmd, self.shader);
     const Push = extern struct { size: [2]u32, a: u32, b: u32, dst: u32, wa: f32, wb: f32 };
     gpu.Heap.push(cmd, &Push{

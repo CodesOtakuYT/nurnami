@@ -152,15 +152,16 @@ pub fn deinit(self: *Image, ctx: *const Context) void {
     ctx.memory.free(self.allocation);
 }
 
-/// Record UNDEFINED → GENERAL if this image still needs it (dmabuf images, first use).
-pub fn initBarrier(self: *Image, cmd: vk.CommandBufferProxy) void {
+/// Record UNDEFINED → GENERAL if this image still needs it (dmabuf images, first use),
+/// ordered before `first_use` (the stages/accesses that will touch it next).
+pub fn initBarrier(self: *Image, cmd: vk.CommandBufferProxy, first_use: @import("root.zig").Scope) void {
     if (!self.needs_init) return;
     self.needs_init = false;
     const b: vk.ImageMemoryBarrier2 = .{
         .src_stage_mask = .{},
         .src_access_mask = .{},
-        .dst_stage_mask = .{ .all_commands = true },
-        .dst_access_mask = .{ .memory_read = true, .memory_write = true },
+        .dst_stage_mask = first_use.stage,
+        .dst_access_mask = first_use.access,
         .old_layout = .undefined,
         .new_layout = layout,
         .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,

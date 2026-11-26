@@ -27,8 +27,10 @@ pub fn exportSyncFile(self: *const SyncFileSemaphore, ctx: *const Context) !std.
     return ctx.device.getSemaphoreFdKHR(&.{ .semaphore = self.semaphore, .handle_type = .{ .sync_fd = true } });
 }
 
-pub fn wait(self: *const SyncFileSemaphore) vk.SemaphoreSubmitInfo {
-    return self.signal();
+/// Wait for the imported fence before `stage` (the first stage touching the guarded
+/// resource), not before everything.
+pub fn wait(self: *const SyncFileSemaphore, stage: vk.PipelineStageFlags2) vk.SemaphoreSubmitInfo {
+    return .{ .semaphore = self.semaphore, .value = 0, .stage_mask = stage, .device_index = 0 };
 }
 
 /// Temporarily import `fd`'s fence; the next submit waiting on this semaphore

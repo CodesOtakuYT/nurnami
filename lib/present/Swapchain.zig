@@ -111,7 +111,7 @@ pub fn next(self: *Swapchain, ctx: *const gpu.Context, cmd: vk.CommandBufferProx
         if (b.idle) break i;
     } else unreachable; // callers check ready()
     const b = &self.buffers[i];
-    self.images[i].initBarrier(cmd);
+    self.images[i].initBarrier(cmd, gpu.Scope.render_target);
     return .{ .slot = i, .image = &self.images[i], .wait = try b.writeWait(ctx), .signal = b.signal() };
 }
 

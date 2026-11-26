@@ -26,9 +26,17 @@ pub const Options = struct {
 pub fn init(gpa: std.mem.Allocator, opts: Options) !Instance {
     const vkb = vk.BaseWrapper.load(vkGetInstanceProcAddr);
     const layers: []const [*:0]const u8 = if (opts.validation) &.{"VK_LAYER_KHRONOS_validation"} else &.{};
-    const exts: []const [*:0]const u8 = if (opts.validation) &.{vk.instance_extensions.ext_debug_utils.name} else &.{};
+    const exts: []const [*:0]const u8 = if (opts.validation) &.{ vk.instance_extensions.ext_debug_utils.name, vk.instance_extensions.ext_validation_features.name } else &.{};
+    // Debug builds also run synchronization validation: barriers and semaphore waits
+    // name exact stages/accesses (gpu.Scope), so a too-narrow one must be caught.
+    const sync_validation = [_]vk.ValidationFeatureEnableEXT{.synchronization_validation_ext};
+    const validation_features: vk.ValidationFeaturesEXT = .{
+        .p_next = &messenger_info,
+        .enabled_validation_feature_count = sync_validation.len,
+        .p_enabled_validation_features = &sync_validation,
+    };
     const handle = try vkb.createInstance(&.{
-        .p_next = if (opts.validation) &messenger_info else null,
+        .p_next = if (opts.validation) &validation_features else null,
         .p_application_info = &.{
             .p_application_name = "nurnami",
             .application_version = 0,

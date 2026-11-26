@@ -97,7 +97,7 @@ pub fn writeWait(self: *Buffer, ctx: *const gpu.Context) !?vk.SemaphoreSubmitInf
     if (self.point == 0) return null;
     if (self.consumer) |cons| try cons.timeline.wait(ctx, cons.value);
     try self.free.importSyncFile(ctx, self.timeline.exportSyncFile(self.point));
-    return self.free.wait();
+    return self.free.wait(@import("gpu").Scope.render_target.stage);
 }
 
 pub fn consumed(self: *Buffer, timeline: *const gpu.Timeline, value: u64) void {

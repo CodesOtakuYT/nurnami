@@ -34,14 +34,27 @@ pub const Single = struct {
     }
 };
 
-/// With unified image layouts, a barrier is only ever an execution+memory dependency.
-pub fn barrier(cmd: vk.CommandBufferProxy, src: vk.PipelineStageFlags2, dst: vk.PipelineStageFlags2) void {
-    const mb: vk.MemoryBarrier2 = .{
-        .src_stage_mask = src,
-        .src_access_mask = .{ .memory_write = true },
-        .dst_stage_mask = dst,
-        .dst_access_mask = .{ .memory_read = true, .memory_write = true },
+/// One side of a dependency: which stages, doing which accesses. Barriers and
+/// semaphore waits name exactly the work they order — no ALL_COMMANDS/MEMORY_* blanket.
+pub const Scope = struct {
+    stage: vk.PipelineStageFlags2,
+    access: vk.AccessFlags2,
+
+    pub const compute_write: Scope = .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_storage_write = true } };
+    pub const compute_sample: Scope = .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_sampled_read = true } };
+    pub const fragment_sample: Scope = .{ .stage = .{ .fragment_shader = true }, .access = .{ .shader_sampled_read = true } };
+    pub const attachment_write: Scope = .{ .stage = .{ .color_attachment_output = true }, .access = .{ .color_attachment_write = true } };
+    pub const transfer_write: Scope = .{ .stage = .{ .clear = true, .copy = true }, .access = .{ .transfer_write = true } };
+    /// A presentable image: drawn either by rendering (views) or by compute (custom).
+    pub const render_target: Scope = .{
+        .stage = .{ .color_attachment_output = true, .compute_shader = true, .clear = true },
+        .access = .{ .color_attachment_write = true, .shader_storage_write = true, .transfer_write = true },
     };
+};
+
+/// With unified image layouts, a barrier is only ever an execution+memory dependency.
+pub fn barrier(cmd: vk.CommandBufferProxy, src: Scope, dst: Scope) void {
+    const mb: vk.MemoryBarrier2 = .{ .src_stage_mask = src.stage, .src_access_mask = src.access, .dst_stage_mask = dst.stage, .dst_access_mask = dst.access };
     cmd.pipelineBarrier2(&.{ .memory_barrier_count = 1, .p_memory_barriers = @ptrCast(&mb) });
 }
 
@@ -95,7 +108,7 @@ test "export a dmabuf image and a sync_file" {
     var sem = try SyncFileSemaphore.init(ctx);
     defer sem.deinit(ctx);
     const cmd = try rec.begin(ctx);
-    img.initBarrier(cmd);
+    img.initBarrier(cmd, Scope.transfer_write);
     const v = try rec.submit(ctx, &.{}, &.{sem.signal()});
     const fd = try sem.exportSyncFile(ctx);
     try rec.wait(ctx, v);

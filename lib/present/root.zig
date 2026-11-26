@@ -120,7 +120,7 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
         const k = i % 2;
         while (!bufs[k].idle) e.pump();
         const cmd = try e.rec.begin(ctx);
-        imgs[k].initBarrier(cmd);
+        imgs[k].initBarrier(cmd, gpu.Scope.transfer_write);
         cmd.clearColorImage(imgs[k].handle, gpu.Image.layout, &.{ .float_32 = .{ 0, @floatFromInt(k), 1, 1 } }, &.{gpu.Image.range()});
         // Producer protocol: wait the release sync_file, signal its own fence.
         const rel = bufs[k].releaseSyncFile();
@@ -128,7 +128,7 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
         if (rel >= 0) {
             try e.rec.wait(ctx, e.rec.timeline.value); // `free` from the previous use is consumed
             try free.importSyncFile(ctx, rel);
-            v = try e.rec.submit(ctx, &.{free.wait()}, &.{done.signal()});
+            v = try e.rec.submit(ctx, &.{free.wait(gpu.Scope.transfer_write.stage)}, &.{done.signal()});
         } else {
             v = try e.rec.submit(ctx, &.{}, &.{done.signal()});
         }

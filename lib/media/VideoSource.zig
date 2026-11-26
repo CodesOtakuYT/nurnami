@@ -232,13 +232,13 @@ fn loop(s: *VideoSource) !void {
 
         const p = &s.pool[fr.slot];
         const cmd = try s.rec.begin(s.ctx);
-        p.image.initBarrier(cmd);
+        p.image.initBarrier(cmd, gpu.Scope.compute_write);
         s.heap.bind(cmd);
         const sync = try s.converter.record(cmd, s.heap, f, p.storage);
         var waits: [2]vk.SemaphoreSubmitInfo = .{ sync.wait, undefined };
         var nw: usize = 1;
         if (fr.after > 0) {
-            waits[1] = .{ .semaphore = s.consumer_timeline.semaphore, .value = fr.after, .stage_mask = .{ .all_commands = true }, .device_index = 0 };
+            waits[1] = .{ .semaphore = s.consumer_timeline.semaphore, .value = fr.after, .stage_mask = gpu.Scope.compute_write.stage, .device_index = 0 }; // the conversion overwrites the slot
             nw = 2;
         }
         const value = try s.rec.submit(s.ctx, waits[0..nw], &.{sync.signal});
