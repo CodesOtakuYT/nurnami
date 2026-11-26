@@ -110,6 +110,46 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
     return self;
 }
 
+/// One snapshot of everything the context owns (debug overlay, logs).
+pub const Stats = struct {
+    memory: std.EnumArray(Memory.Kind, Memory.Stats),
+    /// Device-local VRAM: what this process uses vs what the driver budgets for it
+    /// (VK_EXT_memory_budget; other processes' use is in the budget).
+    vram_usage: u64,
+    vram_budget: u64,
+    vram_size: u64,
+    arena: std.EnumArray(Arena.Class, Arena.ClassStats),
+    resources: Resources.Counts,
+    retire_pending: usize,
+};
+
+pub fn stats(self: *const Context) Stats {
+    var budget: vk.PhysicalDeviceMemoryBudgetPropertiesEXT = .{ .heap_budget = @splat(0), .heap_usage = @splat(0) };
+    var props2: vk.PhysicalDeviceMemoryProperties2 = .{ .p_next = &budget, .memory_properties = undefined };
+    self.instance.getPhysicalDeviceMemoryProperties2(self.physical, &props2);
+    const mp = props2.memory_properties;
+    var usage: u64 = 0;
+    var bud: u64 = 0;
+    var size: u64 = 0;
+    for (mp.memory_heaps[0..mp.memory_heap_count], 0..) |h, i| if (h.flags.device_local) {
+        usage += budget.heap_usage[i];
+        bud += budget.heap_budget[i];
+        size += h.size;
+    };
+    self.memory.lock.lock();
+    const mem = self.memory.stats;
+    self.memory.lock.unlock();
+    return .{
+        .memory = mem,
+        .vram_usage = usage,
+        .vram_budget = bud,
+        .vram_size = size,
+        .arena = self.arena.stats(),
+        .resources = self.resources.counts(),
+        .retire_pending = self.retire.pending(),
+    };
+}
+
 pub fn deinit(self: *Context, gpa: std.mem.Allocator) void {
     self.retire.drain(self); // may free buffers (arena ranges)
     gpa.destroy(self.retire);

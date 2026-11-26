@@ -55,6 +55,9 @@ heads: [fl_count][sl_count]u32 = @splat(@splat(none)),
 fl_bitmap: u64 = 0,
 sl_bitmap: [fl_count]u32 = @splat(0),
 live: usize = 0,
+/// Units in live allocations, and free ranges (fragmentation).
+used: u64 = 0,
+free_ranges: u32 = 0,
 
 /// `max_allocations`: live allocations at most (bounds the node pool).
 pub fn init(gpa: std.mem.Allocator, capacity: u64, max_allocations: u32) !RangeAllocator {
@@ -109,6 +112,7 @@ fn insertFree(self: *RangeAllocator, i: u32) void {
     const n = &self.nodes[i];
     const fl, const sl = mapping(n.size);
     n.free = true;
+    self.free_ranges += 1;
     n.prev_free = none;
     n.next_free = self.heads[fl][sl];
     if (n.next_free != none) self.nodes[n.next_free].prev_free = i;
@@ -127,6 +131,7 @@ fn removeFree(self: *RangeAllocator, i: u32) void {
         if (self.sl_bitmap[fl] == 0) self.fl_bitmap &= ~(@as(u64, 1) << fl);
     }
     n.free = false;
+    self.free_ranges -= 1;
 }
 
 /// A free range of at least `size` (O(1): two find-first-set).
@@ -175,6 +180,7 @@ pub fn alloc(self: *RangeAllocator, size: u64, alignment: u64) ?Allocation {
     }
     self.nodes[i].free = false;
     self.live += 1;
+    self.used += size;
     return .{ .offset = self.nodes[i].offset, .node = i };
 }
 
@@ -183,6 +189,7 @@ pub fn release(self: *RangeAllocator, a: Allocation) void {
     var i = a.node;
     std.debug.assert(!self.nodes[i].free and self.nodes[i].offset == a.offset); // live, ours
     self.live -= 1;
+    self.used -= self.nodes[i].size;
     // Merge with the next range if free.
     const next = self.nodes[i].next_phys;
     if (next != none and self.nodes[next].free) {
@@ -207,6 +214,27 @@ fn absorbNext(self: *RangeAllocator, a: u32, b: u32) void {
     self.nodes[a].size += nb.size;
     self.nodes[a].next_phys = nb.next_phys;
     if (nb.next_phys != none) self.nodes[nb.next_phys].prev_phys = a;
+}
+
+pub const Stats = struct {
+    capacity: u64,
+    used: u64,
+    live: usize,
+    free_ranges: u32,
+    /// The largest single allocation that would succeed (alignment 1).
+    largest_free: u64,
+};
+
+/// O(1) except the walk of the top size class's free list (short by construction).
+pub fn stats(self: *const RangeAllocator) Stats {
+    var largest: u64 = 0;
+    if (self.fl_bitmap != 0) {
+        const fl = 63 - @clz(self.fl_bitmap);
+        const sl = 31 - @clz(self.sl_bitmap[fl]);
+        var i = self.heads[fl][sl];
+        while (i != none) : (i = self.nodes[i].next_free) largest = @max(largest, self.nodes[i].size);
+    }
+    return .{ .capacity = self.capacity, .used = self.used, .live = self.live, .free_ranges = self.free_ranges, .largest_free = largest };
 }
 
 /// Everything free again (all ranges released): one free range spanning it all.
@@ -239,6 +267,10 @@ test "alignment padding is reused; everything coalesces back" {
     ra.release(b);
     ra.release(a);
     try std.testing.expect(ra.empty());
+    const st = ra.stats();
+    try std.testing.expectEqual(@as(u64, 0), st.used);
+    try std.testing.expectEqual(@as(u32, 1), st.free_ranges);
+    try std.testing.expectEqual(@as(u64, 1024), st.largest_free);
     try std.testing.expectEqual(@as(u64, 0), ra.alloc(1024, 1).?.offset); // one range again
 }
 
@@ -270,6 +302,10 @@ test "randomized: no overlap, in bounds, aligned, fully coalesced at the end" {
             model.setRangeValue(.{ .start = off, .end = off + size }, true);
             try live.append(gpa, .{ .a = a, .size = size });
         }
+        // Stats agree with the model.
+        const st = ra.stats();
+        try std.testing.expectEqual(@as(u64, model.count()), st.used);
+        try std.testing.expectEqual(live.items.len, st.live);
     }
     for (live.items) |x| ra.release(x.a);
     try std.testing.expect(ra.empty());

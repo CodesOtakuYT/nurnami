@@ -52,6 +52,12 @@ const Dbg = struct {
             return if (s.n == 0) null else s.sum / @as(f32, @floatFromInt(s.n));
         }
     };
+    const Gpu = struct {
+        ctx: gpu.Context.Stats,
+        heap: gpu.Heap.Stats,
+        ring: gpu.Recorder.RingStats,
+        decode_ring: gpu.Recorder.RingStats,
+    };
     const Bucket = struct { stats: [4]Stat = @splat(.{}), plans: [n_plans]u16 = @splat(0), clock_down: bool = false };
 
     hist: [n_buckets]Bucket = @splat(.{}),
@@ -63,6 +69,9 @@ const Dbg = struct {
     rate_at: i64 = 0,
     rate_base: [3]u64 = @splat(0),
     rates: [3]f32 = @splat(0),
+
+    // GPU-side snapshot (every owner's stats), refreshed with the rates
+    gpu: ?Gpu = null,
 
     // stage health
     last_decoded: u64 = 0,
@@ -149,6 +158,8 @@ const Dbg = struct {
             };
             d.rate_base = counters;
             d.rate_at = now;
+            const dev = vs.device;
+            d.gpu = .{ .ctx = dev.ctx.stats(), .heap = dev.heap.stats(), .ring = dev.rec.ringStats(), .decode_ring = vs.source.rec.ringStats() };
         }
 
         // health
@@ -236,7 +247,7 @@ const App = struct {
     const v_text = 4;
     const v_debug = 5;
     const dbg_w: f32 = 560;
-    const dbg_h: f32 = 600;
+    const dbg_h: f32 = 790;
     const media_slots = 8;
 
     fn handler(a: *App, render: *const fn (*anyopaque, vk.CommandBufferProxy, scene.ViewTarget) void, input: ?*const fn (*anyopaque, scene.Event) void) scene.Handler {
@@ -567,6 +578,78 @@ const App = struct {
             }
             y += gr.height + 8;
         }
+        // ── gpu: every owner's numbers (memory, arenas, registry, heap, rings) ──
+        if (db.gpu) |gs| {
+            const mib = 1024.0 * 1024.0;
+            const MiB = struct {
+                fn f(b: u64) f32 {
+                    return @as(f32, @floatFromInt(b)) / mib;
+                }
+            }.f;
+            const Bar = struct {
+                fn draw(gg: scene.Painter, x: f32, yy: f32, w: f32, frac: f32, col: [4]f32, bg: [4]f32) void {
+                    gg.rect(x, yy, w, 14, bg);
+                    gg.rect(x, yy, w * std.math.clamp(frac, 0, 1), 14, col);
+                }
+            };
+            const bar_x: f32 = 120;
+            const bar_w: f32 = 100;
+            const fill = struct {
+                fn col(f: f32, ok: [4]f32, warn: [4]f32, bad: [4]f32) [4]f32 {
+                    return if (f > 0.9) bad else if (f > 0.7) warn else ok;
+                }
+            }.col;
+            d.label(8, y, dim, "gpu", .{});
+            y += 20;
+            const c = gs.ctx;
+            // VRAM: ours vs the driver's budget for us, on the card's total
+            const vf = @as(f32, @floatFromInt(c.vram_usage)) / @as(f32, @floatFromInt(@max(1, c.vram_budget)));
+            d.label(8, y, white, "vram", .{});
+            Bar.draw(g, bar_x, y + 2, bar_w, vf, fill(vf, green, amber, red), off);
+            d.label(bar_x + bar_w + 8, y, white, "{d:.0} / {d:.0} MiB  (card {d:.0})", .{ MiB(c.vram_usage), MiB(c.vram_budget), MiB(c.vram_size) });
+            y += 18;
+            // allocations by memory kind
+            {
+                var x: f32 = 8;
+                inline for (.{ "device", "mapped", "dmabuf", "imported" }) |name| {
+                    const s = c.memory.get(@field(gpu.Memory.Kind, name));
+                    d.label(x, y, if (s.count > 0) white else dim, "{s} {d}×{d:.0}M", .{ name, s.count, MiB(s.bytes) });
+                    x += 136;
+                }
+            }
+            y += 20;
+            // megabuffer classes: used of reserved, fragmentation
+            inline for (.{ "storage", "device", "descriptor_heap" }) |name| {
+                const a_ = c.arena.get(@field(gpu.Arena.Class, name));
+                const f = @as(f32, @floatFromInt(a_.used)) / @as(f32, @floatFromInt(@max(1, a_.reserved)));
+                d.label(8, y, if (a_.blocks > 0) white else dim, "arena {s}", .{if (comptime std.mem.eql(u8, name, "descriptor_heap")) "heap" else name});
+                Bar.draw(g, bar_x, y + 2, bar_w, f, blue, off);
+                d.label(bar_x + bar_w + 8, y, if (a_.blocks > 0) white else dim, "{d:.1}/{d:.0}M  {d} live  {d} holes  max {d:.0}M", .{ MiB(a_.used), MiB(a_.reserved), a_.slices, a_.free_ranges, MiB(a_.largest_free) });
+                y += 18;
+            }
+            // descriptor heap slots
+            {
+                const f = @as(f32, @floatFromInt(gs.heap.slots)) / @as(f32, @floatFromInt(gs.heap.capacity));
+                d.label(8, y, white, "descriptors", .{});
+                Bar.draw(g, bar_x, y + 2, bar_w, f, fill(f, green, amber, red), off);
+                d.label(bar_x + bar_w + 8, y, white, "{d} slots / {d}  ({d} descriptors)", .{ gs.heap.slots, gs.heap.capacity, gs.heap.descriptors });
+                y += 18;
+            }
+            // upload rings: bytes the GPU hasn't passed yet; stalls = waited for space
+            inline for (.{ .{ "upload (draw)", gs.ring }, .{ "upload (decode)", gs.decode_ring } }) |r| {
+                const st = r[1];
+                const f = if (st.capacity == 0) 0 else @as(f32, @floatFromInt(st.in_flight)) / @as(f32, @floatFromInt(st.capacity));
+                d.label(8, y, if (st.capacity > 0) white else dim, r[0], .{});
+                Bar.draw(g, bar_x, y + 2, bar_w, f, fill(f, green, amber, red), off);
+                d.label(bar_x + bar_w + 8, y, if (st.stalls > 0) amber else white, "{d:.0} KiB in flight / {d:.0}M  {d} stalls", .{ @as(f32, @floatFromInt(st.in_flight)) / 1024, MiB(st.capacity), st.stalls });
+                y += 18;
+            }
+            // the registry and the removal queue
+            d.label(8, y, white, "resources", .{});
+            d.label(bar_x, y, white, "{d} images {d:.0}M   {d} buffers {d:.1}M   {d} retiring", .{ c.resources.images, MiB(c.resources.image_bytes), c.resources.buffers, MiB(c.resources.buffer_bytes), c.retire_pending });
+            y += 26;
+        }
+
         // ── events ───────────────────────────────────────────────
         d.label(8, y, dim, "events", .{});
         y += 20;

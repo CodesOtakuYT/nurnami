@@ -5,6 +5,7 @@ const vk = @import("vulkan");
 
 pub const extensions = [_][*:0]const u8{
     vk.device_extensions.khr_unified_image_layouts.name,
+    vk.device_extensions.ext_memory_budget.name,
     vk.device_extensions.khr_internally_synchronized_queues.name,
     vk.device_extensions.ext_descriptor_heap.name,
     vk.device_extensions.khr_shader_untyped_pointers.name,

@@ -30,6 +30,13 @@ current: usize = 0,
 open: ?u64 = null,
 /// Per-frame data ring (created on first `upload`).
 ring: ?Upload = null,
+/// The ring's numbers, published after every upload for readers on other threads
+/// (a decode thread's recorder, read by the UI).
+published: struct {
+    capacity: std.atomic.Value(u64) = .init(0),
+    in_flight: std.atomic.Value(u64) = .init(0),
+    stalls: std.atomic.Value(u64) = .init(0),
+} = .{},
 gpa: std.mem.Allocator,
 
 pub fn init(ctx: *const Context, gpa: std.mem.Allocator, queue: Context.Queue) !Recorder {
@@ -97,7 +104,19 @@ pub fn submit(
 pub fn upload(self: *Recorder, ctx: *const Context, n: u64, alignment: u64) !Upload.Chunk {
     const value = self.open orelse unreachable; // only while recording
     if (self.ring == null) self.ring = try Upload.init(ctx);
-    return self.ring.?.alloc(ctx, self.gpa, &self.timeline, value, n, alignment);
+    const r = &self.ring.?;
+    const chunk = try r.alloc(ctx, self.gpa, &self.timeline, value, n, alignment);
+    self.published.capacity.store(Upload.size, .monotonic);
+    self.published.in_flight.store(r.inFlight(), .monotonic);
+    self.published.stalls.store(r.stalls, .monotonic);
+    return chunk;
+}
+
+pub const RingStats = struct { capacity: u64, in_flight: u64, stalls: u64 };
+
+/// The upload ring as of its last use (zeros before the first upload). Any thread.
+pub fn ringStats(self: *const Recorder) RingStats {
+    return .{ .capacity = self.published.capacity.load(.monotonic), .in_flight = self.published.in_flight.load(.monotonic), .stalls = self.published.stalls.load(.monotonic) };
 }
 
 /// Record a copy of `data` into `dst` at `offset` through the upload ring, made

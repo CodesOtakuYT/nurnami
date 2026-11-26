@@ -28,6 +28,9 @@ gpa: std.mem.Allocator,
 images: Images = .{},
 buffers: Buffers = .{},
 lock: sys.SpinLock = .{},
+/// Device memory behind live images; bytes of live buffers.
+image_bytes: u64 = 0,
+buffer_bytes: u64 = 0,
 
 pub fn init(gpa: std.mem.Allocator) Resources {
     return .{ .gpa = gpa };
@@ -60,7 +63,9 @@ pub fn createImage(self: *Resources, ctx: *const Context, label: []const u8, des
     errdefer img.deinit(ctx);
     self.lock.lock();
     defer self.lock.unlock();
-    return self.images.insert(self.gpa, .{ .value = img, .label = label });
+    const id = try self.images.insert(self.gpa, .{ .value = img, .label = label });
+    self.image_bytes += img.allocation.size;
+    return id;
 }
 
 /// Mapped storage buffer (see Buffer.init).
@@ -78,7 +83,9 @@ pub fn createBufferIn(self: *Resources, ctx: *const Context, label: []const u8, 
     errdefer b.deinit(ctx);
     self.lock.lock();
     defer self.lock.unlock();
-    return self.buffers.insert(self.gpa, .{ .value = b, .label = label });
+    const id = try self.buffers.insert(self.gpa, .{ .value = b, .label = label });
+    self.buffer_bytes += b.size;
+    return id;
 }
 
 pub fn image(self: *Resources, id: ImageId) *Image {
@@ -98,7 +105,9 @@ pub fn destroyImage(self: *Resources, ctx: *const Context, id: ImageId) void {
     var e = blk: {
         self.lock.lock();
         defer self.lock.unlock();
-        break :blk self.images.remove(id);
+        const e = self.images.remove(id);
+        self.image_bytes -= e.value.allocation.size;
+        break :blk e;
     };
     e.value.deinit(ctx);
 }
@@ -107,14 +116,18 @@ pub fn destroyBuffer(self: *Resources, ctx: *const Context, id: BufferId) void {
     var e = blk: {
         self.lock.lock();
         defer self.lock.unlock();
-        break :blk self.buffers.remove(id);
+        const e = self.buffers.remove(id);
+        self.buffer_bytes -= e.value.size;
+        break :blk e;
     };
     e.value.deinit(ctx);
 }
 
 /// Live counts (debug overlay, tests).
-pub fn counts(self: *Resources) struct { images: u32, buffers: u32 } {
+pub const Counts = struct { images: u32, buffers: u32, image_bytes: u64, buffer_bytes: u64 };
+
+pub fn counts(self: *Resources) Counts {
     self.lock.lock();
     defer self.lock.unlock();
-    return .{ .images = self.images.count(), .buffers = self.buffers.count() };
+    return .{ .images = self.images.count(), .buffers = self.buffers.count(), .image_bytes = self.image_bytes, .buffer_bytes = self.buffer_bytes };
 }

@@ -194,6 +194,15 @@ fn sampler(self: *Heap, ctx: *const Context, info: vk.SamplerCreateInfo) !u32 {
 }
 
 /// Bind both heaps; once per command buffer.
+pub const Stats = struct { slots: u64, capacity: u64, descriptors: usize, largest_run: u64 };
+
+pub fn stats(self: *Heap) Stats {
+    self.lock.lock();
+    defer self.lock.unlock();
+    const r = self.slots.stats();
+    return .{ .slots = r.used, .capacity = capacity, .descriptors = r.live, .largest_run = r.largest_free };
+}
+
 pub fn bind(self: *const Heap, cmd: vk.CommandBufferProxy) void {
     cmd.bindResourceHeapEXT(&.{
         .heap_range = self.resources.range(),

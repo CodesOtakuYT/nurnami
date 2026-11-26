@@ -26,6 +26,11 @@ pub fn init(ctx: *const Context) !Upload {
     return .{ .slice = try ctx.arena.alloc(ctx, .storage, size, 256) };
 }
 
+/// Bytes in flight (written, not yet passed by the GPU).
+pub fn inFlight(self: *const Upload) u64 {
+    return self.ring.head - self.ring.tail;
+}
+
 pub fn deinit(self: *Upload, ctx: *const Context, gpa: std.mem.Allocator) void {
     ctx.arena.free(self.slice);
     self.ring.deinit(gpa);

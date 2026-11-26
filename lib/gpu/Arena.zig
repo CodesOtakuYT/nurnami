@@ -67,6 +67,33 @@ gpa: std.mem.Allocator,
 blocks: std.ArrayList(*Block) = .empty,
 lock: sys.SpinLock = .{},
 
+pub const ClassStats = struct {
+    blocks: u32 = 0,
+    /// Bytes reserved in blocks / handed out in slices.
+    reserved: u64 = 0,
+    used: u64 = 0,
+    slices: usize = 0,
+    free_ranges: u32 = 0,
+    largest_free: u64 = 0,
+};
+
+pub fn stats(self: *Arena) std.EnumArray(Class, ClassStats) {
+    self.lock.lock();
+    defer self.lock.unlock();
+    var out: std.EnumArray(Class, ClassStats) = .initFill(.{});
+    for (self.blocks.items) |b| {
+        const r = b.ranges.stats();
+        const c = out.getPtr(b.class);
+        c.blocks += 1;
+        c.reserved += r.capacity;
+        c.used += r.used;
+        c.slices += r.live;
+        c.free_ranges += r.free_ranges;
+        c.largest_free = @max(c.largest_free, r.largest_free);
+    }
+    return out;
+}
+
 pub fn init(gpa: std.mem.Allocator) Arena {
     return .{ .gpa = gpa };
 }

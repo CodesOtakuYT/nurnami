@@ -37,6 +37,13 @@ pub fn after(self: *Retire, timeline: *const Timeline, value: u64, item: Item) v
     self.entries.append(self.gpa, .{ .semaphore = timeline.semaphore, .value = value, .item = item }) catch @panic("oom");
 }
 
+/// Items waiting for the GPU.
+pub fn pending(self: *Retire) usize {
+    self.lock.lock();
+    defer self.lock.unlock();
+    return self.entries.items.len;
+}
+
 /// Free everything whose point has passed (non-blocking).
 pub fn collect(self: *Retire, ctx: *const Context) void {
     while (self.collectBatch(ctx)) {}
