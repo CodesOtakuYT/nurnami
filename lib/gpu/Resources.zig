@@ -24,7 +24,7 @@ const Arena = @import("Arena.zig");
 const Shaders = @import("Shaders.zig");
 const log = std.log.scoped(.gpu);
 
-pub const Kind = enum { image, buffer, shader, timeline, semaphore, ycbcr, command_pool };
+pub const Kind = enum { image, buffer, shader, timeline, semaphore, ycbcr, command_pool, query_pool };
 
 /// What the registry holds for each kind.
 pub fn Value(comptime k: Kind) type {
@@ -35,6 +35,7 @@ pub fn Value(comptime k: Kind) type {
         .timeline, .semaphore => vk.Semaphore,
         .ycbcr => vk.SamplerYcbcrConversion,
         .command_pool => vk.CommandPool,
+        .query_pool => vk.QueryPool,
     };
 }
 
@@ -64,6 +65,7 @@ maps: struct {
     semaphore: Map(.semaphore) = .{},
     ycbcr: Map(.ycbcr) = .{},
     command_pool: Map(.command_pool) = .{},
+    query_pool: Map(.query_pool) = .{},
 } = .{},
 lock: sys.SpinLock = .{},
 /// Device memory behind live images; bytes of live buffers.
@@ -103,6 +105,7 @@ fn free(comptime k: Kind, ctx: *const Context, v: *Value(k)) void {
         .timeline, .semaphore => ctx.device.destroySemaphore(v.*, null),
         .ycbcr => ctx.device.destroySamplerYcbcrConversion(v.*, null),
         .command_pool => ctx.device.destroyCommandPool(v.*, null),
+        .query_pool => ctx.device.destroyQueryPool(v.*, null),
     }
 }
 

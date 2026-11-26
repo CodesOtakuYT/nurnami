@@ -39,6 +39,14 @@ published: struct {
 } = .{},
 gpa: std.mem.Allocator,
 pool_id: @import("Resources.zig").Id(.command_pool),
+/// GPU time per submission: two timestamps per pooled command buffer (start, end),
+/// read back once that submission completed — never waits.
+queries: vk.QueryPool,
+queries_id: @import("Resources.zig").Id(.query_pool),
+timed: [max_slots]bool = @splat(false),
+/// Latest completed submission's GPU time (ns) and its timeline value; any thread.
+gpu_ns: std.atomic.Value(u64) = .init(0),
+gpu_ns_value: u64 = 0,
 
 pub fn init(ctx: *const Context, gpa: std.mem.Allocator, queue: Context.Queue) !Recorder {
     const pool = try ctx.device.createCommandPool(&.{
@@ -48,7 +56,11 @@ pub fn init(ctx: *const Context, gpa: std.mem.Allocator, queue: Context.Queue) !
     errdefer ctx.device.destroyCommandPool(pool, null);
     const pool_id = try ctx.resources.add(.command_pool, "recorder command pool", pool);
     errdefer ctx.resources.destroy(ctx, .command_pool, pool_id);
-    return .{ .queue = queue, .pool = pool, .pool_id = pool_id, .timeline = try Timeline.init(ctx, "recorder timeline"), .gpa = gpa };
+    const queries = try ctx.device.createQueryPool(&.{ .query_type = .timestamp, .query_count = 2 * max_slots }, null);
+    errdefer ctx.device.destroyQueryPool(queries, null);
+    const queries_id = try ctx.resources.add(.query_pool, "recorder timestamps", queries);
+    errdefer ctx.resources.destroy(ctx, .query_pool, queries_id);
+    return .{ .queue = queue, .pool = pool, .pool_id = pool_id, .queries = queries, .queries_id = queries_id, .timeline = try Timeline.init(ctx, "recorder timeline"), .gpa = gpa };
 }
 
 pub fn deinit(self: *Recorder, ctx: *const Context) void {
@@ -57,6 +69,7 @@ pub fn deinit(self: *Recorder, ctx: *const Context) void {
     if (self.ring) |*r| r.deinit(ctx, self.gpa);
     self.timeline.deinit(ctx);
     ctx.resources.destroy(ctx, .command_pool, self.pool_id);
+    ctx.resources.destroy(ctx, .query_pool, self.queries_id);
 }
 
 pub fn begin(self: *Recorder, ctx: *const Context) !vk.CommandBufferProxy {
@@ -66,6 +79,9 @@ pub fn begin(self: *Recorder, ctx: *const Context) !vk.CommandBufferProxy {
     const cmd = vk.CommandBufferProxy.init(self.cmds[self.current], ctx.device.wrapper);
     try cmd.resetCommandBuffer(.{});
     try cmd.beginCommandBuffer(&.{ .flags = .{ .one_time_submit = true } });
+    const q: u32 = @intCast(2 * self.current);
+    cmd.resetQueryPool(self.queries, q, 2);
+    cmd.writeTimestamp2(.{ .top_of_pipe = true }, self.queries, q);
     self.open = self.timeline.value + 1;
     return cmd;
 }
@@ -79,6 +95,8 @@ pub fn submit(
     signals: []const vk.SemaphoreSubmitInfo,
 ) !u64 {
     const cmd = self.cmds[self.current];
+    ctx.device.cmdWriteTimestamp2(cmd, .{ .bottom_of_pipe = true }, self.queries, @intCast(2 * self.current + 1));
+    self.timed[self.current] = true;
     try ctx.device.endCommandBuffer(cmd);
     self.timeline.value += 1;
     const value = self.timeline.value;
@@ -137,8 +155,28 @@ pub fn copyToBuffer(self: *Recorder, ctx: *const Context, cmd: vk.CommandBufferP
 }
 
 /// A command buffer whose last submission completed (allocating up to max_slots).
+/// Read the GPU time of every completed, unread submission; publish the newest.
+fn harvest(self: *Recorder, ctx: *const Context, done: u64) void {
+    const period: f64 = ctx.props.limits.timestamp_period;
+    for (self.pending[0..self.allocated], self.timed[0..self.allocated], 0..) |v, *t, i| {
+        if (!t.* or v > done) continue;
+        t.* = false;
+        var ts: [2]u64 = undefined;
+        const r = ctx.device.getQueryPoolResults(self.queries, @intCast(2 * i), 2, @sizeOf([2]u64), &ts, @sizeOf(u64), .{ .@"64" = true }) catch continue;
+        if (r != .success or v < self.gpu_ns_value) continue;
+        self.gpu_ns_value = v;
+        self.gpu_ns.store(@intFromFloat(@as(f64, @floatFromInt(ts[1] -% ts[0])) * period), .monotonic);
+    }
+}
+
+/// GPU time (ns) of the latest completed submission; any thread.
+pub fn gpuTimeNs(self: *const Recorder) u64 {
+    return self.gpu_ns.load(.monotonic);
+}
+
 fn pick(self: *Recorder, ctx: *const Context) !usize {
     const done = try self.timeline.completed(ctx);
+    self.harvest(ctx, done);
     var oldest: usize = 0;
     for (self.pending[0..self.allocated], 0..) |v, i| {
         if (v <= done) return i;
