@@ -719,7 +719,7 @@ pub const Layer = struct {
         var waits: [4]vk.SemaphoreSubmitInfo = undefined;
         var nw: usize = 0;
         switch (l.content) {
-            .views => |v| scene.compose(.{ .ctx = &d.ctx, .heap = &d.heap, .cmd = cmd, .target = f.image, .scale120 = l.scale120, .background = v.background }, l.views.items),
+            .views => |v| scene.compose(.{ .ctx = &d.ctx, .heap = &d.heap, .timeline = &d.rec.timeline, .cmd = cmd, .target = f.image, .scale120 = l.scale120, .background = v.background }, l.views.items),
             .custom => |cu| {
                 const w = try cu.record(cu.ctx, .{ .device = d, .cmd = cmd, .image = f.image, .image_index = l.swapchain_views[f.slot], .extent = sc.extent });
                 for (w.items[0..w.len]) |x| {

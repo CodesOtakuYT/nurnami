@@ -16,6 +16,11 @@ pub fn deinit(self: *Timeline, ctx: *const Context) void {
     ctx.device.destroySemaphore(self.semaphore, null);
 }
 
+/// Highest value the GPU has reached.
+pub fn completed(self: *const Timeline, ctx: *const Context) !u64 {
+    return ctx.device.getSemaphoreCounterValue(self.semaphore);
+}
+
 pub fn wait(self: *const Timeline, ctx: *const Context, value: u64) !void {
     _ = try ctx.device.waitSemaphores(&.{
         .semaphore_count = 1,

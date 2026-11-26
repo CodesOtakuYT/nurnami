@@ -1,18 +1,24 @@
 //! Command pool + timeline for one queue. `begin` hands out a command buffer proxy,
 //! `submit` signals the timeline and returns the value to wait on.
-//! Ring of N command buffers; a slot is reused only after its value completed.
+//!
+//! Command buffers are pooled: `begin` reuses one whose submission completed, or
+//! allocates another, so many submissions per frame (every layer, every view) never
+//! wait on the CPU. Only when `max_slots` are all in flight does it wait for the
+//! oldest — real backpressure, not a fixed small ring.
 const Recorder = @This();
 const std = @import("std");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
 const Timeline = @import("Timeline.zig");
 
-pub const slots = 3;
+pub const max_slots = 32;
 
 queue: Context.Queue,
 pool: vk.CommandPool,
-cmds: [slots]vk.CommandBuffer,
-pending: [slots]u64 = @splat(0),
+cmds: [max_slots]vk.CommandBuffer = undefined,
+/// Timeline value each allocated command buffer was last submitted with.
+pending: [max_slots]u64 = @splat(0),
+allocated: usize = 0,
 timeline: Timeline,
 current: usize = 0,
 
@@ -21,13 +27,7 @@ pub fn init(ctx: *const Context, queue: Context.Queue) !Recorder {
         .flags = .{ .reset_command_buffer = true },
         .queue_family_index = queue.family,
     }, null);
-    var self: Recorder = .{ .queue = queue, .pool = pool, .cmds = undefined, .timeline = try Timeline.init(ctx) };
-    try ctx.device.allocateCommandBuffers(&.{
-        .command_pool = pool,
-        .level = .primary,
-        .command_buffer_count = slots,
-    }, &self.cmds);
-    return self;
+    return .{ .queue = queue, .pool = pool, .timeline = try Timeline.init(ctx) };
 }
 
 pub fn deinit(self: *Recorder, ctx: *const Context) void {
@@ -37,7 +37,7 @@ pub fn deinit(self: *Recorder, ctx: *const Context) void {
 }
 
 pub fn begin(self: *Recorder, ctx: *const Context) !vk.CommandBufferProxy {
-    try self.timeline.wait(ctx, self.pending[self.current]);
+    self.current = try self.pick(ctx);
     const cmd = vk.CommandBufferProxy.init(self.cmds[self.current], ctx.device.wrapper);
     try cmd.resetCommandBuffer(.{});
     try cmd.beginCommandBuffer(&.{ .flags = .{ .one_time_submit = true } });
@@ -72,8 +72,24 @@ pub fn submit(
     }}, .null);
 
     self.pending[self.current] = value;
-    self.current = (self.current + 1) % slots;
     return value;
+}
+
+/// A command buffer whose last submission completed (allocating up to max_slots).
+fn pick(self: *Recorder, ctx: *const Context) !usize {
+    const done = try self.timeline.completed(ctx);
+    var oldest: usize = 0;
+    for (self.pending[0..self.allocated], 0..) |v, i| {
+        if (v <= done) return i;
+        if (v < self.pending[oldest]) oldest = i;
+    }
+    if (self.allocated < max_slots) {
+        try ctx.device.allocateCommandBuffers(&.{ .command_pool = self.pool, .level = .primary, .command_buffer_count = 1 }, self.cmds[self.allocated..][0..1]);
+        self.allocated += 1;
+        return self.allocated - 1;
+    }
+    try self.timeline.wait(ctx, self.pending[oldest]);
+    return oldest;
 }
 
 pub fn wait(self: *const Recorder, ctx: *const Context, value: u64) !void {

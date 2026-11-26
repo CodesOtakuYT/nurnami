@@ -76,10 +76,10 @@ const App = struct {
     frames: u64 = 0,
 
     // Left viewport: animated fill (a cleared view whose color changes each frame).
-    fn animPrepare(ctx: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {
+    fn animPrepare(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         a.t += 0.02;
-        a.text.renderer.begin(); // one renderer, several views per frame
+        a.text.renderer.begin(vt.timeline) catch |e| std.log.err("text: {t}", .{e}); // one renderer, several views per frame
         const s = 0.5 + 0.5 * @sin(a.t);
         a.win.root.views.items[0].clear = .{ 0.25 * s, 0.05, 0.3 * (1 - s), 1 };
     }
@@ -105,7 +105,7 @@ const App = struct {
 
     fn panelRender(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
         const a: *App = @ptrCast(@alignCast(ctx));
-        a.text.renderer.begin(); // the panel is its own surface/command buffer
+        a.text.renderer.begin(vt.timeline) catch |e| std.log.err("text: {t}", .{e}); // the panel is its own surface/command buffer
         a.text.atScale(vt.scale120);
         const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
         var t: Text.Target = .{ .text = &a.text, .vt = vt, .k = k, .y = 10 * k, .color = .{ 1, 1, 1, 1 } };

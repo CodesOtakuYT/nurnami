@@ -41,6 +41,9 @@ pub const Rect = struct {
 pub const ViewTarget = struct {
     ctx: *const gpu.Context,
     heap: *gpu.Heap,
+    /// The command buffer is submitted with this timeline's next value: per-frame
+    /// resources reused across frames wait on the value they were last used at.
+    timeline: *const gpu.Timeline,
     /// Whole render target (pixels).
     extent: vk.Extent2D,
     /// This view's area (pixels); viewport and scissor are already set to it.
@@ -88,6 +91,7 @@ pub const View = struct {
 pub const Frame = struct {
     ctx: *const gpu.Context,
     heap: *gpu.Heap,
+    timeline: *const gpu.Timeline,
     cmd: vk.CommandBufferProxy,
     target: *const gpu.Image,
     scale120: u32,
@@ -117,7 +121,7 @@ pub fn compose(f: Frame, views: []const View) void {
 }
 
 fn viewTarget(f: Frame, v: View) ViewTarget {
-    return .{ .ctx = f.ctx, .heap = f.heap, .extent = f.target.extent, .area = v.rect.toPixels(f.scale120, f.target.extent), .scale120 = f.scale120 };
+    return .{ .ctx = f.ctx, .heap = f.heap, .timeline = f.timeline, .extent = f.target.extent, .area = v.rect.toPixels(f.scale120, f.target.extent), .scale120 = f.scale120 };
 }
 
 /// Solid rectangles inside a view (debug panels, bars, gauges), in view-local logical

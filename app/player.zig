@@ -367,7 +367,7 @@ const App = struct {
 
     fn prepareText(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
         const a: *App = @ptrCast(@alignCast(ctx));
-        a.renderer.begin();
+        a.renderer.begin(vt.timeline) catch |e| std.log.err("text: {t}", .{e});
         if (a.font_scale != vt.scale120) {
             a.font.deinit();
             a.font = text.Font.init(&a.lib, fonts.inter_regular, 16 * vt.scale120 / 120);
@@ -375,9 +375,9 @@ const App = struct {
         }
     }
 
-    fn prepareDebug(ctx: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {
+    fn prepareDebug(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
         const a: *App = @ptrCast(@alignCast(ctx));
-        a.dbg_renderer.begin();
+        a.dbg_renderer.begin(vt.timeline) catch |e| std.log.err("text: {t}", .{e});
     }
 
     /// Visual debugger: the Player state machine, the pipeline stages colored by

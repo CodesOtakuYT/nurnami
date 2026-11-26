@@ -1,6 +1,9 @@
 //! Draws shaped runs as instanced glyph quads sampling this device's texture of the
 //! (shared) atlas through the descriptor heap. One renderer per device. Pixel-aligned, nearest sampling (glyphs are rasterized at size).
-//! Instance data lives in `frames` ring buffers (device-local, host-visible).
+//! Instance data lives in `frames` ring buffers (device-local, host-visible); each
+//! remembers the timeline value of the submission that last read it, and `begin`
+//! waits for exactly that before rewriting it (no assumption about how many command
+//! buffers the recorder keeps in flight).
 const Renderer = @This();
 const std = @import("std");
 const gpu = @import("gpu");
@@ -21,6 +24,8 @@ fs: vk.ShaderEXT,
 sampler: u32,
 ring: [frames]gpu.Buffer,
 frame: usize = 0,
+/// Timeline value of the submission that last used each ring buffer.
+used_at: [frames]u64 = @splat(0),
 /// Instances queued for the current frame.
 count: u32 = 0,
 /// Instances already covered by a `draw` this frame (several views may draw from
@@ -46,11 +51,12 @@ pub fn deinit(self: *Renderer, ctx: *const gpu.Context) void {
     gpu.Shader.destroy(ctx, self.fs);
 }
 
-/// Start a frame (once per command buffer that uses this renderer). The ring slot
-/// reused here was last used `frames` frames ago; the device's recorder ring has
-/// completed that submission before handing out a new command buffer.
-pub fn begin(self: *Renderer) void {
+/// Start a frame: once per command buffer that uses this renderer, which is
+/// submitted with `timeline`'s next value (scene.ViewTarget.timeline).
+pub fn begin(self: *Renderer, timeline: *const gpu.Timeline) !void {
     self.frame = (self.frame + 1) % frames;
+    try timeline.wait(self.ctx, self.used_at[self.frame]);
+    self.used_at[self.frame] = timeline.value + 1;
     self.count = 0;
     self.drawn = 0;
 }

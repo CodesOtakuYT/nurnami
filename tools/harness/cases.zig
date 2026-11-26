@@ -101,7 +101,7 @@ fn textCase(h: *H) !gpu.Image {
     const sub = try small.shape(h.gpa, "Vulkan 1.4 · Wayland · io_uring");
     defer sub.deinit(h.gpa);
 
-    r.begin();
+    try r.begin(&h.rec.timeline);
     try r.run(&atlas, &big, title, 12, 12 + big.ascent(), .{ 1, 1, 1, 1 });
     try r.run(&atlas, &small, sub, 12, 60 + small.ascent(), .{ 0.6, 0.8, 1, 1 });
 
@@ -135,7 +135,7 @@ fn paragraphCase(h: *H) !gpu.Image {
         280);
     defer l.deinit(h.gpa);
 
-    r.begin();
+    try r.begin(&h.rec.timeline);
     try r.layout(&atlas, &font, l, 20, 12, .{ 0.9, 0.92, 1, 1 });
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
@@ -192,10 +192,10 @@ fn viewsCase(h: *H) !gpu.Image {
         .{ .rect = .{ .x = 90, .y = 70, .w = 60, .h = 40 }, .handler = .{ .ctx = &dummy, .render = Noop.render }, .clear = .{ 0.1, 0.2, 0.6, 1 } },
     };
 
-    r.begin();
+    try r.begin(&h.rec.timeline);
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
-    scene.compose(.{ .ctx = h.ctx, .heap = h.heap, .cmd = cmd, .target = &target, .scale120 = 180, .background = .{ 0, 0, 0, 1 } }, &views);
+    scene.compose(.{ .ctx = h.ctx, .heap = h.heap, .timeline = &h.rec.timeline, .cmd = cmd, .target = &target, .scale120 = 180, .background = .{ 0, 0, 0, 1 } }, &views);
     try h.rec.wait(h.ctx, try h.rec.submit(h.ctx, &.{}, &.{}));
     return target;
 }
