@@ -289,35 +289,59 @@ pub fn shaderModule(b: *std.Build, dir: []const u8, files: []const []const u8, o
     return b.createModule(.{ .root_source_file = root });
 }
 
-/// A C/C++ library built from a pinned build.zig.zon dependency.
+/// C/C++ libraries built here from pinned build.zig.zon dependencies, described as
+/// data. Sources are discovered by walking `src_dir` in the fetched package at
+/// configure time (deterministic: the package is pinned by content hash) — no
+/// hand-written file lists; adding a library is one entry.
+const Vendored = struct {
+    name: []const u8,
+    /// Directory (in the package) whose sources are compiled, recursively.
+    src_dir: []const u8,
+    /// Source extensions to compile (headers are never listed).
+    exts: []const []const u8,
+    flags: []const []const u8 = &.{},
+    cpp: bool = false,
+    /// Include root (in the package) for the library and its users.
+    include: []const u8 = "",
+};
+
+const vendored = [_]Vendored{
+    .{ .name = "yoga", .src_dir = "yoga", .exts = &.{".cpp"}, .flags = &.{ "-std=c++20", "-fno-exceptions", "-fno-rtti" }, .cpp = true },
+};
+
 fn vendoredLib(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) struct { lib: *std.Build.Step.Compile, include: std.Build.LazyPath } {
-    if (std.mem.eql(u8, name, "yoga")) {
-        const dep = b.dependency("yoga", .{});
-        const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libcpp = true });
-        mod.addIncludePath(dep.path(""));
-        mod.addCSourceFiles(.{ .root = dep.path(""), .files = &.{
-            "yoga/algorithm/AbsoluteLayout.cpp",
-            "yoga/algorithm/Baseline.cpp",
-            "yoga/algorithm/Cache.cpp",
-            "yoga/algorithm/CalculateLayout.cpp",
-            "yoga/algorithm/FlexLine.cpp",
-            "yoga/algorithm/PixelGrid.cpp",
-            "yoga/config/Config.cpp",
-            "yoga/debug/AssertFatal.cpp",
-            "yoga/debug/Log.cpp",
-            "yoga/event/event.cpp",
-            "yoga/node/LayoutResults.cpp",
-            "yoga/node/Node.cpp",
-            "yoga/YGConfig.cpp",
-            "yoga/YGEnums.cpp",
-            "yoga/YGNode.cpp",
-            "yoga/YGNodeLayout.cpp",
-            "yoga/YGNodeStyle.cpp",
-            "yoga/YGPixelGrid.cpp",
-            "yoga/YGValue.cpp",
-        }, .flags = &.{ "-std=c++20", "-fno-exceptions", "-fno-rtti" } });
-        const lib = b.addLibrary(.{ .name = "yoga", .linkage = .static, .root_module = mod });
-        return .{ .lib = lib, .include = dep.path("") };
+    const v = for (vendored) |v| {
+        if (std.mem.eql(u8, v.name, name)) break v;
+    } else std.debug.panic("unknown vendored library {s}", .{name});
+    const dep = b.dependency(v.name, .{});
+    const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libcpp = v.cpp, .link_libc = !v.cpp });
+    mod.addIncludePath(dep.path(v.include));
+    mod.addCSourceFiles(.{ .root = dep.path(""), .files = sources(b, dep, v), .flags = v.flags });
+    const lib = b.addLibrary(.{ .name = v.name, .linkage = .static, .root_module = mod });
+    return .{ .lib = lib, .include = dep.path(v.include) };
+}
+
+/// Every source under `v.src_dir` in the fetched package, sorted (stable order).
+fn sources(b: *std.Build, dep: *std.Build.Dependency, v: Vendored) []const []const u8 {
+    const io = b.graph.io;
+    const root = dep.builder.root.join(b.allocator, v.src_dir) catch @panic("oom");
+    var dir = root.root_dir.handle.openDir(io, root.sub_path, .{ .iterate = true }) catch |e|
+        std.debug.panic("vendored {s}: open {s}: {t}", .{ v.name, v.src_dir, e });
+    defer dir.close(io);
+    var walker = dir.walk(b.allocator) catch @panic("oom");
+    defer walker.deinit(io);
+    var list: std.ArrayList([]const u8) = .empty;
+    while (walker.next(io) catch |e| std.debug.panic("vendored {s}: walk: {t}", .{ v.name, e })) |entry| {
+        if (entry.kind != .file) continue;
+        for (v.exts) |ext| if (std.mem.endsWith(u8, entry.basename, ext)) {
+            list.append(b.allocator, b.pathJoin(&.{ v.src_dir, entry.path })) catch @panic("oom");
+        };
     }
-    @panic("unknown vendored library");
+    if (list.items.len == 0) std.debug.panic("vendored {s}: no sources under {s}", .{ v.name, v.src_dir });
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return list.items;
 }
