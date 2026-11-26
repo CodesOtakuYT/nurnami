@@ -20,15 +20,9 @@ const wl = @import("wl");
 const vk = gpu.vk;
 const c = wl.c;
 
-/// DRM fourcc for each Vulkan format we present.
+/// DRM fourcc of a Vulkan format we present (the formats table).
 pub fn drmFormat(f: vk.Format) u32 {
-    return switch (f) {
-        .b8g8r8a8_unorm, .b8g8r8a8_srgb => 0x34325241, // ARGB8888
-        .r8g8b8a8_unorm, .r8g8b8a8_srgb => 0x34324241, // ABGR8888
-        .a2r10g10b10_unorm_pack32 => 0x30335241, // ARGB2101010
-        .r16g16b16a16_sfloat => 0x48344241, // ABGR16161616F
-        else => std.debug.panic("present: no DRM format for {t}", .{f}),
-    };
+    return @import("formats").byVk(f).drm;
 }
 
 image: *gpu.Image,

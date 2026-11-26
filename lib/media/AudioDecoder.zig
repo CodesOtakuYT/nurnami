@@ -58,7 +58,7 @@ pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output) !*AudioDecode
     var out_layout: c.AVChannelLayout = undefined;
     c.av_channel_layout_default(&out_layout, @intCast(out.channels));
     var swr: ?*c.SwrContext = null;
-    r = c.swr_alloc_set_opts2(&swr, &out_layout, c.AV_SAMPLE_FMT_FLT, @intCast(out.rate), &codec.*.ch_layout, codec.*.sample_fmt, codec.*.sample_rate, 0, null);
+    r = c.swr_alloc_set_opts2(&swr, &out_layout, @import("formats").f32_interleaved.av, @intCast(out.rate), &codec.*.ch_layout, codec.*.sample_fmt, codec.*.sample_rate, 0, null);
     if (r < 0) return averr("swr_alloc_set_opts2", r);
     r = c.swr_init(swr);
     if (r < 0) return averr("swr_init", r);

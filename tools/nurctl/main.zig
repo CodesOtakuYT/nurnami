@@ -193,19 +193,12 @@ fn colors(gpa: std.mem.Allocator) !u8 {
         for (g.items) |it| if (wl.Display.ColorCaps.has(g.set, it.v)) std.debug.print(" {s}", .{it.n});
         std.debug.print("\n", .{});
     }
-    const fourcc = [_]struct { v: u32, n: []const u8 }{
-        .{ .v = 0x48344241, .n = "ABGR16161616F" }, // 'AB4H'
-        .{ .v = 0x48344258, .n = "XBGR16161616F" }, // 'XB4H'
-        .{ .v = 0x30334241, .n = "ABGR2101010" }, // 'AB30'
-        .{ .v = 0x30334258, .n = "XBGR2101010" }, // 'XB30'
-        .{ .v = 0x34324241, .n = "ABGR8888" },
-    };
-    for (fourcc) |f| {
+    for (@import("formats").pixels) |f| {
         var n: usize = 0;
         for (d.dmabuf.formats.items) |fm| {
-            if (fm.format == f.v and fm.device == d.dmabuf.main_device) n += 1;
+            if (fm.format == f.drm and fm.device == d.dmabuf.main_device) n += 1;
         }
-        std.debug.print("dmabuf {s}: {d} modifiers on the main device\n", .{ f.n, n });
+        std.debug.print("dmabuf {s} ({t}): {d} modifiers on the main device\n", .{ f.name, f.vk, n });
     }
     return 0;
 }

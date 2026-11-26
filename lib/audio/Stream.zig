@@ -91,7 +91,7 @@ pub fn init(self: *Stream, gpa: std.mem.Allocator, ctx: *Context, name: [:0]cons
     _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_mediaSubtype, 0);
     _ = c.spa_pod_builder_id(&b, c.SPA_MEDIA_SUBTYPE_raw);
     _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_AUDIO_format, 0);
-    _ = c.spa_pod_builder_id(&b, c.SPA_AUDIO_FORMAT_F32);
+    _ = c.spa_pod_builder_id(&b, @import("formats").f32_interleaved.spa);
     _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_AUDIO_rate, 0);
     _ = c.spa_pod_builder_int(&b, @intCast(format.rate));
     _ = c.spa_pod_builder_prop(&b, c.SPA_FORMAT_AUDIO_channels, 0);

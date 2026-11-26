@@ -8,6 +8,9 @@ const Lib = struct {
     deps: []const []const u8,
     /// C libraries with a lib/<name>/c.h translated and imported as "c".
     c_libs: []const []const u8 = &.{},
+    /// Header-only C dependencies: pkg-config names whose include paths the c.h
+    /// translation needs (nothing is linked).
+    c_headers: []const []const u8 = &.{},
     /// Link-only system libraries (no header translation).
     link: []const []const u8 = &.{},
     /// wayland-protocols XMLs (relative to the pinned checkout) to generate client code for.
@@ -22,6 +25,7 @@ const Lib = struct {
 const libs = [_]Lib{
     // L0 — OS
     .{ .name = "sys", .deps = &.{} },
+    .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{ "libpipewire-0.3", "libavutil" } },
     // L1 — device/platform libraries, independent of each other
     .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{"test_gradient.comp"} },
     .{
@@ -47,12 +51,12 @@ const libs = [_]Lib{
             "unstable/text-input/text-input-unstable-v3.xml",
         },
     },
-    .{ .name = "audio", .deps = &.{"sys"}, .c_libs = &.{"pipewire-0.3"} },
+    .{ .name = "audio", .deps = &.{ "sys", "formats" }, .c_libs = &.{"pipewire-0.3"} },
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" }, .shaders = &.{ "glyph.vert", "glyph.frag" } },
-    .{ .name = "media", .deps = &.{ "sys", "gpu" }, .c_libs = &.{ "libavcodec", "libavformat", "libavutil", "libswresample" }, .shaders = &.{ "yuv_to_rgba.comp", "mix.comp" } },
+    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats" }, .c_libs = &.{ "libavcodec", "libavformat", "libavutil", "libswresample" }, .shaders = &.{ "yuv_to_rgba.comp", "mix.comp" } },
     .{ .name = "ml", .deps = &.{"gpu"} },
-    .{ .name = "present", .deps = &.{ "sys", "gpu", "wl" } },
+    .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
     .{ .name = "scene", .deps = &.{"gpu"} },
     // L4 — runtime: orchestrates everything
@@ -64,6 +68,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const vk_headers = b.dependency("vulkan_headers", .{});
+    const libdrm = b.dependency("libdrm", .{});
     const vulkan = b.dependency("vulkan_zig", .{
         .registry = vk_headers.path("registry/vk.xml"),
         .video = vk_headers.path("registry/video.xml"),
@@ -134,7 +139,7 @@ pub fn build(b: *std.Build) void {
         for (l.deps) |d| m.addImport(d, mods.get(d) orelse @panic("layer order: " ++ l.name));
         for (l.link) |c| m.linkSystemLibrary(c, .{});
         if (l.shaders.len > 0) m.addImport("spirv", shaderModule(b, "lib/" ++ l.name ++ "/shaders", l.shaders, optimize));
-        if (l.c_libs.len > 0) {
+        if (l.c_libs.len > 0 or l.c_headers.len > 0) {
             // Each C-backed layer owns lib/<name>/c.h; it is translated once and imported as "c".
             const tc = b.addTranslateC(.{
                 .root_source_file = b.path("lib/" ++ l.name ++ "/c.h"),
@@ -148,6 +153,8 @@ pub fn build(b: *std.Build) void {
                 tc.linkSystemLibrary(c, .{});
                 m.linkSystemLibrary(c, .{});
             }
+            for (l.c_headers) |c| tc.linkSystemLibrary(c, .{}); // include paths only
+            tc.addIncludePath(libdrm.path("include/drm")); // pinned drm_fourcc.h
             if (l.wayland_protocols.len > 0) {
                 const gen = waylandProtocols(b, m, l.wayland_protocols);
                 tc.addIncludePath(gen);
