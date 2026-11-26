@@ -34,6 +34,7 @@ const libs = [_]Lib{
     .{ .name = "sys", .deps = &.{} },
     .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{"/usr/include/spa-0.2"} },
     .{ .name = "flex", .deps = &.{}, .vendored = &.{"yoga"} },
+    .{ .name = "dbus", .deps = &.{"sys"}, .c_libs = &.{"libsystemd"} },
     .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample" } },
     // L1 — device/platform libraries, independent of each other
     .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{"test_gradient.comp"} },
