@@ -24,9 +24,10 @@ extent: vk.Extent2D,
 images: [slots]gpu.Image,
 buffers: [slots]Buffer,
 frames: u64 = 0,
-/// Last submission that rendered into one of our images (timeline + value): a
-/// retired swapchain is freed only after it completed.
-last_submit: ?struct { timeline: *const gpu.Timeline, value: u64 } = null,
+/// Per image: the last submission that rendered into it (timeline + value; images may
+/// be rendered by different queues/timelines). A retired swapchain is freed only
+/// after all of them completed.
+last_submit: [slots]?struct { timeline: *const gpu.Timeline, value: u64 } = @splat(null),
 /// Frame callback arrived (or first frame).
 wanted: bool = true,
 callback: ?*c.struct_wl_callback = null,
@@ -76,10 +77,10 @@ pub fn deinit(self: *Swapchain, ctx: *const gpu.Context, d: *wl.Display, loop: *
 /// last render into it has completed (non-blocking check).
 pub fn released(self: *const Swapchain, ctx: *const gpu.Context) bool {
     for (&self.buffers) |*b| if (b.pending or !b.idle) return false;
-    if (self.last_submit) |ls| {
+    for (self.last_submit) |maybe| if (maybe) |ls| {
         const done = ctx.device.getSemaphoreCounterValue(ls.timeline.semaphore) catch return false;
         if (done < ls.value) return false;
-    }
+    };
     return true;
 }
 
@@ -120,7 +121,7 @@ pub fn next(self: *Swapchain, ctx: *const gpu.Context, cmd: vk.CommandBufferProx
 pub fn present(self: *Swapchain, ctx: *const gpu.Context, frame: Frame, timeline: *const gpu.Timeline, submitted: u64) !?u64 {
     const b = &self.buffers[frame.slot];
     if (frame.wait != null) b.consumed(timeline, submitted);
-    self.last_submit = .{ .timeline = timeline, .value = submitted };
+    self.last_submit[frame.slot] = .{ .timeline = timeline, .value = submitted };
     try b.attach(ctx, self.surface, .done);
     self.wanted = false;
     self.callback = c.wl_surface_frame(self.surface.surface).?;
