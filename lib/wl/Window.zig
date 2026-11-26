@@ -44,6 +44,7 @@ pub fn init(self: *Window, d: *Display, title: [:0]const u8, width: i32, height:
         .floating = .{ width, height },
     };
     _ = c.xdg_surface_add_listener(self.xdg_surface, &xdg_surface_l, self);
+    self.root.xdg = self.xdg_surface;
     self.toplevel = c.xdg_surface_get_toplevel(self.xdg_surface).?;
     _ = c.xdg_toplevel_add_listener(self.toplevel, &toplevel_l, self);
     c.xdg_toplevel_set_title(self.toplevel, title);
@@ -107,11 +108,12 @@ const toplevel_l = listener.fill(c.struct_xdg_toplevel_listener, struct {
     }
 });
 
-/// The configure to apply now (cleared): the owner resizes its content to it and
-/// stages the ack on the root surface's next commit.
+/// The configure to apply now (cleared): the owner resizes its content to it. The
+/// ack and the matching window geometry go out with the root's next commit.
 pub fn takeConfigure(self: *Window) ?Configure {
     const cfg = self.pending orelse return null;
     self.pending = null;
+    self.root.setGeometry(0, 0, cfg.width, cfg.height);
     self.root.stageAck(self.xdg_surface, cfg.serial);
     return cfg;
 }

@@ -46,6 +46,9 @@ pub const State = struct {
     /// wp_viewport source, buffer pixels (null = whole buffer).
     source: ?[4]f64 = null,
     description: ?*c.struct_wp_image_description_v1 = null,
+    /// xdg window geometry (x, y, w, h; logical) for toplevel roots: the window's
+    /// extent regardless of subsurfaces reaching outside it (e.g. mid-resize).
+    geometry: ?[4]i32 = null,
 };
 
 pub const Buffer = union(enum) {
@@ -78,6 +81,8 @@ fractional: *c.struct_wp_fractional_scale_v1,
 syncobj: ?*c.struct_wp_linux_drm_syncobj_surface_v1 = null,
 /// Created on the first image description.
 color: ?*c.struct_wp_color_management_surface_v1 = null,
+/// The xdg_surface when this is a toplevel's root (for geometry and acks).
+xdg: ?*c.struct_xdg_surface = null,
 subsurface: ?*c.struct_wl_subsurface = null,
 parent: ?*Surface = null,
 mode: Mode = .desync,
@@ -158,6 +163,12 @@ pub fn setSource(self: *Surface, rect: ?[4]f64) void {
     self.desired.source = rect;
 }
 
+/// The window's extent (toplevel roots only).
+pub fn setGeometry(self: *Surface, x: i32, y: i32, w: i32, h: i32) void {
+    std.debug.assert(self.xdg != null);
+    self.desired.geometry = .{ x, y, w, h };
+}
+
 /// What this surface's buffers contain.
 pub fn setDescription(self: *Surface, desc: *c.struct_wp_image_description_v1) void {
     self.desired.description = desc;
@@ -199,6 +210,7 @@ pub fn commit(self: *Surface) ?u64 {
             c.wp_viewport_set_source(self.viewport, none, none, none, none);
         }
     }
+    if (!std.meta.eql(d.geometry, self.sent.geometry)) if (d.geometry) |g| c.xdg_surface_set_window_geometry(self.xdg.?, g[0], g[1], g[2], g[3]);
     if (d.description != self.sent.description) if (d.description) |desc| {
         const cs = self.color orelse blk: {
             const x = c.wp_color_manager_v1_get_surface(self.display.globals.wp_color_manager_v1, self.surface).?;
