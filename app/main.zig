@@ -184,7 +184,7 @@ pub fn main(init: std.process.Init) !void {
     defer rt.destroy();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 2) return play(rt, args[1]);
-    const dev = rt.devices[0];
+    const dev = rt.preferredDevice();
 
     var app: App = undefined;
     app = .{ .rt = rt, .win = undefined, .solid = undefined, .panel = undefined, .text = undefined };

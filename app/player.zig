@@ -605,7 +605,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const rt = try rtm.Runtime.create(gpa);
     defer rt.destroy();
-    const dev = rt.devices[0];
+    const dev = rt.preferredDevice();
 
     var a: App = undefined;
     a = .{ .rt = rt, .win = undefined, .player = undefined, .osd = undefined, .lib = text.Font.Library.init(), .font = undefined, .atlas = undefined, .renderer = undefined, .dbg_renderer = undefined };

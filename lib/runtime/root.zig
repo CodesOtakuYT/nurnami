@@ -216,6 +216,16 @@ pub const Runtime = struct {
         rt.armSignal();
     }
 
+    /// The GPU the compositor composites on (its dmabuf feedback main device): buffers
+    /// from it scan out / composite without a cross-GPU copy. Windows default to it.
+    pub fn preferredDevice(rt: *const Runtime) *Device {
+        const main = rt.display.dmabuf.main_device;
+        for (rt.devices) |d| if (d.ctx.drm_primary == main or d.ctx.drm_render == main) return d;
+        // The compositor's GPU isn't one we can use (e.g. it lacks a required
+        // feature): any of ours works, the compositor imports across GPUs.
+        return rt.devices[0];
+    }
+
     /// A layer is going away: drop every seat's references to it.
     fn forget(rt: *Runtime, l: *Layer) void {
         for (rt.seats.items) |*s| {
@@ -420,7 +430,7 @@ pub const Layer = struct {
         errdefer rt.gpa.destroy(l);
         l.* = .{
             .rt = rt,
-            .device = o.device orelse (if (parent) |p| p.device else rt.devices[0]),
+            .device = o.device orelse (if (parent) |p| p.device else rt.preferredDevice()),
             .parent = parent,
             .surface = undefined,
             .content = o.content,
