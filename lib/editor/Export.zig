@@ -84,6 +84,35 @@ stage: std.atomic.Value(Stage) = .init(.planning),
 plan: []const smart.Piece = &.{},
 /// Audio copied with the video (an untouched cut) rather than mixed.
 audio_copied: bool = false,
+/// What the output really is, as decided GOP by GOP (smart): copied or
+/// re-encoded stretches in output time. Appended by the export thread under
+/// `actual_lock`.
+actual: std.ArrayList(Actual) = .empty,
+actual_lock: rtm.sys.SpinLock = .{},
+
+pub const Actual = struct { t0: i64, t1: i64, reencoded: bool };
+
+/// The output's stretches so far, copied into `out` (the UI's frame allocator).
+pub fn actualSoFar(e: *Export, gpa: std.mem.Allocator) []Actual {
+    e.actual_lock.lock();
+    defer e.actual_lock.unlock();
+    return gpa.dupe(Actual, e.actual.items) catch &.{};
+}
+
+fn noteGop(ctx: *anyopaque, t0: i64, t1: i64, reencoded: bool) void {
+    const e: *Export = @ptrCast(@alignCast(ctx));
+    e.actual_lock.lock();
+    defer e.actual_lock.unlock();
+    // Join with the previous stretch of the same kind.
+    if (e.actual.items.len > 0) {
+        const last = &e.actual.items[e.actual.items.len - 1];
+        if (last.reencoded == reencoded and last.t1 >= t0 - std.time.ns_per_ms) {
+            last.t1 = @max(last.t1, t1);
+            return;
+        }
+    }
+    e.actual.append(e.gpa, .{ .t0 = t0, .t1 = t1, .reencoded = reencoded }) catch {};
+}
 
 /// Starts the job (owned from here, freed with the export).
 pub fn start(gpa: std.mem.Allocator, device: *rtm.Device, job: Job) !*Export {
@@ -110,6 +139,7 @@ pub fn destroy(e: *Export) void {
     e.gpa.free(j.audio);
     e.gpa.free(j.out);
     e.gpa.free(e.plan);
+    e.actual.deinit(e.gpa);
     e.gpa.destroy(e);
 }
 
@@ -444,7 +474,7 @@ fn renderSmart(e: *Export) !void {
     };
     e.stage.store(.copying, .release);
     if (e.audio_copied) {
-        const st0 = try media.cut.renderPieces(gpa, try dev.mediaDevice(), &dev.heap, pieces, j.out, .{ .audio = true, .progress = .{ .ctx = e, .f = progressFn(plan) }, .rec = &rec });
+        const st0 = try media.cut.renderPieces(gpa, try dev.mediaDevice(), &dev.heap, pieces, j.out, .{ .audio = true, .progress = .{ .ctx = e, .f = progressFn(plan) }, .rec = &rec, .gop = .{ .ctx = e, .f = noteGop } });
         e.report.frames_encoded = st0.frames_encoded;
         e.report.gops = st0.gops;
         e.report.gops_copied = st0.gops - st0.reencoded_gops;
@@ -463,7 +493,7 @@ fn renderSmart(e: *Export) !void {
 
     // One recorder for the runs and the drawing (the lanes' frames are given
     // back against its timeline).
-    const stats = try media.cut.renderPieces(gpa, try dev.mediaDevice(), &dev.heap, pieces, tmp, .{ .audio = false, .progress = .{ .ctx = e, .f = progressFn(plan) }, .rec = &rec });
+    const stats = try media.cut.renderPieces(gpa, try dev.mediaDevice(), &dev.heap, pieces, tmp, .{ .audio = false, .progress = .{ .ctx = e, .f = progressFn(plan) }, .rec = &rec, .gop = .{ .ctx = e, .f = noteGop } });
     e.stage.store(.audio, .release);
     e.report.frames_encoded = stats.frames_encoded;
     e.report.gops = stats.gops;

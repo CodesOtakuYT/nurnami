@@ -51,6 +51,9 @@ pub const Options = struct {
     /// The recorder runs are recorded on (null: its own) — drawn stretches record
     /// their drawing on it too.
     rec: ?*gpu.Recorder = null,
+    /// Told what each stretch of the output really is, as decided: output
+    /// [t0, t1) ns copied, or re-encoded (a GOP a cut falls in, a drawn stretch).
+    gop: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, t0: i64, t1: i64, reencoded: bool) void } = null,
 };
 
 pub const Stats = sr.Stats;
@@ -121,6 +124,7 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
     var at_ns: i64 = 0; // the piece's start in the output
     for (pieces, 0..) |piece, n| {
         if (piece == .rendered) {
+            if (o.gop) |cb| cb.f(cb.ctx, at_ns, at_ns + piece.rendered.len, true);
             try renderedPiece(gpa, dev, heap, &conv, rec, mux, v_out, vst0, codec, first.fmt.streams[vi0].*.avg_frame_rate, piece.rendered, at_ns, &last_v, o, &stats);
             at_ns += piece.rendered.len;
             if (o.progress) |pr| pr.f(pr.ctx, n + 1, pieces.len);
@@ -179,6 +183,13 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
                 };
             }
         }
+        // The decisions, in output time (each GOP clipped to the span).
+        if (o.gop) |cb| for (gops.items, roles) |g, r| {
+            if (r != .copy and r != .re) continue;
+            const lo = @max(sp.in, c.av_rescale_q(g.min_pts, vtb, ns));
+            const hi = @min(sp.out, c.av_rescale_q(g.max_pts, vtb, ns) + frameNs(src.fmt.streams[vi].*.avg_frame_rate));
+            if (hi > lo) cb.f(cb.ctx, at_ns + (lo - sp.in), at_ns + (hi - sp.in), r == .re);
+        };
         var first_needed: ?usize = null;
         var last_needed: usize = 0;
         for (roles, 0..) |r, i| if (r != .skip) {
@@ -297,6 +308,11 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
     }
     try mux.finish();
     return stats;
+}
+
+fn frameNs(rate: c.AVRational) i64 {
+    if (rate.num <= 0 or rate.den <= 0) return 0;
+    return @divTrunc(@as(i64, rate.den) * std.time.ns_per_s, rate.num);
 }
 
 /// A drawn stretch: frames at the stream's rate from `at_ns`, drawn by the
