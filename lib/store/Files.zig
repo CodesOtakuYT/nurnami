@@ -30,6 +30,13 @@ pub fn writeAtomic(f: Files, path: []const u8, data: []const u8) !void {
     try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp, std.Io.Dir.cwd(), path, f.io);
 }
 
+/// `path` as an absolute, resolved path (it must exist). Caller frees.
+pub fn absolute(f: Files, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    const z = try std.Io.Dir.cwd().realPathFileAlloc(f.io, path, gpa);
+    defer gpa.free(z);
+    return gpa.dupe(u8, z);
+}
+
 pub fn exists(f: Files, path: []const u8) bool {
     std.Io.Dir.cwd().access(f.io, path, .{}) catch return false;
     return true;
@@ -79,6 +86,9 @@ test "files: atomic writes, reads, the state directory" {
     const b = try f.read(gpa, p, 100);
     defer gpa.free(b);
     try std.testing.expectEqualStrings("two", b);
+    const abs = try f.absolute(gpa, p);
+    defer gpa.free(abs);
+    try std.testing.expect(std.fs.path.isAbsolute(abs));
     f.delete(p);
     try std.testing.expect(!f.exists(p));
 }

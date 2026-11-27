@@ -1120,7 +1120,7 @@ test "video: frame queue presents on vsync, blending mismatched rates" {
     try std.testing.expect(v.blended > 0); // 30 fps ≠ 75 Hz → oversampled boundaries
     try std.testing.expect(v.blended < v.shown / 2); // but only at frame boundaries
     for (0..20) |_| try rt.tick();
-    try std.testing.expect(v.layer.tracker.presented + 5 >= v.shown);
+    try std.testing.expect(v.layer.?.tracker.presented + 5 >= v.shown);
     v.destroy();
 }
 
@@ -1191,14 +1191,14 @@ test "videos are owned by their layer: hiding unmaps, destroying the parent dest
         }
     };
     try rt.pumpUntil(@as(struct { *Video, u64 }, .{ v, 5 }), Shown.f);
-    try std.testing.expect(v.layer.mapped);
-    v.layer.setVisible(false);
+    try std.testing.expect(v.layer.?.mapped);
+    v.layer.?.setVisible(false);
     for (0..5) |_| try rt.tick();
-    try std.testing.expect(!v.layer.mapped);
+    try std.testing.expect(!v.layer.?.mapped);
     const frozen = v.shown;
     for (0..10) |_| try rt.tick();
     try std.testing.expectEqual(frozen, v.shown); // hidden: no drawing
-    v.layer.setVisible(true);
+    v.layer.?.setVisible(true);
     try rt.pumpUntil(@as(struct { *Video, u64 }, .{ v, frozen + 3 }), Shown.f);
     // Destroy the parent: the video (and its decode thread) go with it.
     panel.destroy();

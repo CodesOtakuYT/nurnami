@@ -90,7 +90,9 @@ const libs = [_]Lib{
     // L4 — runtime: orchestrates everything
     .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" } },
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
-    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container" }, .c_from = "container" },
+    // L6 — an app's window with panels, interface, toasts, drops (apps wire it).
+    .{ .name = "shell", .deps = &.{ "runtime", "ui" } },
+    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container", "shell" }, .c_from = "container" },
 };
 
 pub fn build(b: *std.Build) void {
@@ -283,6 +285,9 @@ pub fn build(b: *std.Build) void {
 
         m.addImport("test_fonts", test_fonts);
         m.addImport("test_media", test_media);
+        // UI assets every layer may use (the face, the Lucide icons).
+        m.addImport("fonts", test_fonts);
+        m.addImport("icons", icons);
         m.addAnonymousImport("test_shapes_svg", .{ .root_source_file = b.path("tests/vector/shapes.svg") });
         m.addAnonymousImport("test_strokes_svg", .{ .root_source_file = b.path("tests/vector/strokes.svg") });
         m.addAnonymousImport("test_masks_svg", .{ .root_source_file = b.path("tests/vector/masks.svg") });

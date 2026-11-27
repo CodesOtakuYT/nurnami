@@ -9,6 +9,7 @@ pub const TextLayers = @import("TextLayers.zig");
 pub const Scene = @import("Scene.zig");
 pub const Export = @import("Export.zig");
 pub const CameraRecorder = @import("CameraRecorder.zig");
+pub const Workspace = @import("Workspace.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

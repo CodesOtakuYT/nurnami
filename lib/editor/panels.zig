@@ -1,6 +1,6 @@
-//! nurnami-edit's interface, described with lib/ui from the app's state every
-//! frame: the title bar, the panel (transport, edit tools, the timeline strip,
-//! the selected clip's details) and toasts, plus the key bindings.
+//! The editor workspace's panels, described with lib/ui from its state every
+//! frame — media bin, source and program monitors, inspector, timeline — and
+//! its key bindings.
 const std = @import("std");
 const rtm = @import("runtime");
 const gpu = rtm.gpu;
@@ -9,8 +9,8 @@ const sys = rtm.sys;
 const vk = gpu.vk;
 const lui = @import("ui");
 const icons = @import("icons");
-const editor = @import("editor");
-const App = @import("App.zig");
+const editor = @import("root.zig");
+const App = @import("Workspace.zig");
 const Ui = lui.Ui;
 const M = lui.Modifier;
 const w = lui.widgets;
@@ -21,69 +21,16 @@ pub const State = struct {
     drag: ?f32 = null,
 };
 
-// ── host (scene view) ─────────────────────────────────────────────────────
-
-pub fn prepare(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
-    const a: *App = @ptrCast(@alignCast(ctx));
-    const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
-    const size = .{ @as(f32, @floatFromInt(vt.area.extent.width)) / k, @as(f32, @floatFromInt(vt.area.extent.height)) / k };
-    a.ui.begin(size, k, sys.time.monotonicNs());
-    content(&a.ui, a);
-    a.ui.end();
-    // Waveforms the timeline asked for, drawn on the GPU before the UI samples them.
-    a.session.renderWaves(cmd) catch |e| std.log.err("waveforms: {t}", .{e});
-    a.dev.heap.bind(cmd);
-    a.ui.renderPictures(&a.vectors, &a.dev.ctx, &a.dev.heap, vt.rec, cmd);
-}
-
-pub fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
-    const a: *App = @ptrCast(@alignCast(ctx));
-    a.ui.draw(&a.quads, &a.atlas);
-    a.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("ui draw: {t}", .{e});
-}
-
-pub fn input(ctx: *anyopaque, e: scene.Event) void {
-    const a: *App = @ptrCast(@alignCast(ctx));
-    switch (e) {
-        .pointer_motion => |m| a.ui.feed(.{ .motion = .{ m.tx, m.ty } }),
-        .pointer_leave => a.ui.feed(.leave),
-        .pointer_button => |b| if (b.button == 274) a.ui.feed(.{ .middle = b.pressed }) else if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
-        // Shift turns the wheel sideways (the timeline pans).
-        .pointer_axis => |ax| a.ui.feed(if (ax.axis == 0 and !ax.mods.shift) .{ .scroll = ax.value } else .{ .scroll_x = ax.value }),
-        .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
-        else => {},
-    }
-}
-
-/// Per frame: the cursor; frames while animating or playing (the panel's times
-/// move).
-pub fn update(a: *App) void {
-    const v = &a.overlay.views.items[0];
-    v.cursor = switch (a.ui.cursor()) {
-        .default => .default,
-        .pointer => .pointer,
-        .text => .text,
-        .grab => .grab,
-        .grabbing => .grabbing,
-        .ew_resize => .ew_resize,
-        .ns_resize => .ns_resize,
-        .crosshair => .crosshair,
-    };
-    const now = sys.time.monotonicNs();
-    if (a.ui.animating or !a.player().paused() or now < a.toast.until) a.rt.loop.wakeAt(now + 16 * std.time.ns_per_ms);
-}
-
 // ── composition ───────────────────────────────────────────────────────────
 
-fn content(u: *Ui, a: *App) void {
-    const root = u.box(M.init().fillMaxSize(), .{});
-    defer root.end();
-    for (u.keys()) |k| if ((if (a.focus == .source) sourceKeymap(k) else null) orelse keymap(k)) |act| a.act(act);
-    a.dock.ui(u, M.init(), .{ .ctx = a, .label = panelLabel, .content = panelContent });
-    toast(u, a);
+/// Each frame before the panels: the keys, to the focused panel's bindings first.
+pub fn frame(ctx: *anyopaque, u: *Ui) void {
+    const a: *App = @ptrCast(@alignCast(ctx));
+    for (u.keys()) |k| if ((if (a.shell.focus == .source) sourceKeymap(k) else null) orelse keymap(k)) |act| a.act(act);
+    recoveryBanner(u, a);
 }
 
-fn panelLabel(p: App.Panel) []const u8 {
+pub fn panelLabel(p: App.Panel) []const u8 {
     return switch (p) {
         .media => "Media",
         .source => "Source",
@@ -93,12 +40,8 @@ fn panelLabel(p: App.Panel) []const u8 {
     };
 }
 
-fn panelContent(ctx: *anyopaque, u: *Ui, p: App.Panel) void {
+pub fn content(ctx: *anyopaque, u: *Ui, p: App.Panel) void {
     const a: *App = @ptrCast(@alignCast(ctx));
-    // A press anywhere in a panel gives it the keys.
-    const box = u.box(M.init().fillMaxSize().hoverable(), .{});
-    defer box.end();
-    if (box.interaction.began) a.focus = p;
     switch (p) {
         .media => bin(u, a),
         .source => sourceMonitor(u, a),
@@ -115,6 +58,7 @@ fn bin(u: *Ui, a: *App) void {
     const pr = &s.project;
     const col = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(8, 8)), .{ .spacing = 4 });
     defer col.end();
+    if (w.textButton(u, "Import", .{ .icon = icons.plus, .tooltip = "Add video and audio files (Ctrl+I) — or drop them here" }).clicked) a.act(.import);
     if (pr.sources.items.len == 0) {
         const msg = u.box(M.init().fillMaxSize(), .{ .content_align = .{ .center, .center } });
         defer msg.end();
@@ -798,6 +742,9 @@ fn panel(u: *Ui, a: *App) void {
     {
         const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 2, .cross = .center });
         defer row.end();
+        if (w.iconButton(u, icons.@"folder-open", tip(o, "Open a project (Ctrl+O)")).clicked) a.act(.doc_open);
+        if (w.iconButton(u, icons.save, .{ .size = 32, .icon_size = 17, .tint = if (a.doc.dirty()) u.theme.colors.primary else null, .tooltip = "Save the project (Ctrl+S; Ctrl+Shift+S: elsewhere)" }).clicked) a.act(.doc_save);
+        sep(u);
         if (w.iconButton(u, icons.magnet, .{ .size = 32, .icon_size = 17, .tint = if (s.snap) u.theme.colors.primary else null, .tooltip = if (s.snap) "Snapping: on (S)" else "Snapping: off (S)" }).clicked) a.act(.{ .edit = .toggle_snap });
         sep(u);
         if (w.iconButton(u, icons.scissors, tip(o, "Split at the playhead: the selection, else all under it (B)")).clicked) a.act(.{ .edit = .split });
@@ -844,19 +791,6 @@ fn tip(o: w.IconButtonOptions, t: []const u8) w.IconButtonOptions {
     var x = o;
     x.tooltip = t;
     return x;
-}
-
-fn toast(u: *Ui, a: *App) void {
-    const now = sys.time.monotonicNs();
-    const shown = now < a.toast.until;
-    const t = u.animate(if (shown) 1 else 0, 160);
-    if (t < 0.01) return;
-    const dock = u.box(M.init().fillMaxSize().padding(.{ .top = 18 }).floatingOver(), .{ .content_align = .{ .center, .start } });
-    defer dock.end();
-    const chip = u.row(M.init().background(u.theme.colors.surface).rounded(10).padding(.xy(14, 8)).shadow(8).alphaOf(t), .{ .spacing = 10, .cross = .center });
-    defer chip.end();
-    _ = u.icon(.{}, a.toast.icon, 18, u.theme.colors.primary);
-    _ = u.text(.{}, a.toast.buf[0..a.toast.len], .{});
 }
 
 // ── source monitor ────────────────────────────────────────────────────────
@@ -1000,6 +934,10 @@ pub fn keymap(k: Ui.Key) ?App.Action {
     if (k.ctrl) return switch (k.keysym) {
         'c', 'C' => if (rep) null else .{ .edit = .copy },
         'e', 'E' => if (rep) null else .{ .edit = .export_project },
+        's' => if (rep) null else .doc_save,
+        'S' => if (rep) null else .doc_save_as, // Ctrl+Shift+S
+        'o', 'O' => if (rep) null else .doc_open,
+        'i', 'I' => if (rep) null else .import,
         'x', 'X' => if (rep) null else .{ .edit = .cut },
         'v', 'V' => if (rep) null else .{ .edit = .paste },
         'd', 'D' => if (rep) null else .{ .edit = .duplicate },
@@ -1058,4 +996,17 @@ test "keymap: modifiers pick the editing commands" {
     try std.testing.expectEqual(App.Action{ .frame_step = 1 }, keymap(key(0xff53, .{})).?);
     try std.testing.expectEqual(App.Action{ .edit = .{ .remove = .{ .ripple = true } } }, keymap(key(0xffff, .{ .shift = true })).?);
     try std.testing.expectEqual(@as(?App.Action, null), keymap(key('c', .{ .ctrl = true, .rep = true })));
+}
+
+/// Work a crash would have lost, found at start: restore it or let it go.
+fn recoveryBanner(u: *Ui, a: *App) void {
+    if (a.doc.recovered == null) return;
+    const area = u.box(M.init().fillMaxSize().padding(.{ .top = 60 }).floatingOver(), .{ .content_align = .{ .center, .start } });
+    defer area.end();
+    const card = u.row(M.init().background(u.theme.colors.surface).rounded(10).padding(.xy(14, 8)).shadow(8), .{ .spacing = 10, .cross = .center });
+    defer card.end();
+    _ = u.icon(.{}, icons.@"life-buoy", 18, u.theme.colors.primary);
+    _ = u.text(.{}, "Unsaved work from last time was recovered", .{});
+    if (w.textButton(u, "Restore", .{ .icon = icons.@"rotate-ccw" }).clicked) a.act(.doc_restore);
+    if (w.textButton(u, "Discard", .{ .icon = icons.x }).clicked) a.act(.doc_discard);
 }

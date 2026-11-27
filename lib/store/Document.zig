@@ -22,7 +22,7 @@ const log = std.log.scoped(.document);
 pub const Codec = struct {
     ctx: *anyopaque,
     /// The document's bytes (caller frees).
-    save: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) anyerror![]u8,
+    save: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8,
     /// Replace the document with these bytes (from `path`, to resolve relative
     /// references).
     load: *const fn (ctx: *anyopaque, bytes: []const u8, path: []const u8) anyerror!void,
@@ -198,7 +198,7 @@ pub fn tick(d: *Document) void {
 }
 
 fn writeTo(d: *Document, path: []const u8) !void {
-    const bytes = try d.codec.save(d.codec.ctx, d.gpa);
+    const bytes = try d.codec.save(d.codec.ctx, d.gpa, path);
     defer d.gpa.free(bytes);
     try d.files.writeAtomic(path, bytes);
     try d.setPath(path);
@@ -208,10 +208,11 @@ fn writeTo(d: *Document, path: []const u8) !void {
 }
 
 fn autosave(d: *Document) !void {
-    const bytes = try d.codec.save(d.codec.ctx, d.gpa);
-    defer d.gpa.free(bytes);
     const p = try d.recoveryPath();
     defer d.gpa.free(p);
+    // Saved as if where it lives (its relative references stay right).
+    const bytes = try d.codec.save(d.codec.ctx, d.gpa, d.path orelse p);
+    defer d.gpa.free(bytes);
     try d.files.writeAtomic(p, bytes);
 }
 
@@ -279,7 +280,7 @@ test "document: save, dirty, reopen, recent, autosave recovery" {
     const Model = struct {
         text: std.ArrayList(u8) = .empty,
         version: u64 = 0,
-        fn saveFn(ctx: *anyopaque, a: std.mem.Allocator) anyerror![]u8 {
+        fn saveFn(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8) anyerror![]u8 {
             const m: *@This() = @ptrCast(@alignCast(ctx));
             return a.dupe(u8, m.text.items);
         }

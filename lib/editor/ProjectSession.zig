@@ -14,6 +14,7 @@ const gpu = rtm.gpu;
 const TextLayers = @import("TextLayers.zig");
 const Scene = @import("Scene.zig");
 const Export = @import("Export.zig");
+const timeline = @import("timeline");
 const Project = @import("timeline").Project;
 const Session = @import("Session.zig");
 
@@ -105,6 +106,10 @@ clipboard: std.ArrayList(Copied) = .empty,
 snap: bool = true,
 next_link: u64 = 1 << 40,
 canvas: [2]u32,
+/// How it was made (the player is remade with these when a project replaces it).
+opts: Options,
+/// Bumped when the whole project is replaced (documents: a new version line).
+epoch: u64 = 0,
 /// Audio clips' waveforms, drawn on the GPU (GpuAudio.recordDraw) into an image
 /// per clip; the timeline asks for them each frame (`wantWave`), `renderWaves`
 /// draws what changed before the UI draws.
@@ -150,12 +155,11 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     try p.apply(.{ .add_track = .audio });
     var canvas: ?[2]u32 = null;
     var at: i64 = 0;
-    var sizes: std.ArrayList([2]u32) = .empty;
-    errdefer sizes.deinit(gpa);
     for (o.files) |f| {
         const info = try media.tracks.probe(gpa, f);
-        const src = try p.addSource(.{ .path = f, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
-        try sizes.append(gpa, info.size);
+        const abs = try absolutePath(gpa, o.parent.rt, f);
+        defer gpa.free(abs);
+        const src = try p.addSource(.{ .path = abs, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
         // A file's video and audio, linked.
         const link: u64 = (@as(u64, 1) << 39) + src;
         if (info.has_video) {
@@ -166,20 +170,113 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
         at += info.duration;
     }
     p.clearHistory(); // the starting point isn't undoable
-    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = canvas orelse .{ 1920, 1080 }, .sizes = sizes, .texts = undefined, .rt = o.parent.rt, .device = o.parent.device };
+    if (canvas) |cv| p.settings.canvas = cv; // the first picture's size
+    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = p.settings.canvas, .opts = o, .texts = undefined, .rt = o.parent.rt, .device = o.parent.device };
     s.texts = try TextLayers.init(gpa, o.font, s.canvas);
-    const b = try s.build();
-    defer b.deinit(gpa);
-    const files = try s.paths();
-    defer gpa.free(files);
-    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = undefined, .at = transformAt, .image = imageAt, .prepare = prepareTexts, .camera = cameraAt } });
-    for (p.sources.items) |src| {
-        const th: ?*media.Thumbnails = if (src.has_video) media.Thumbnails.start(gpa, ctx, heap, src.path, .{}) catch null else null;
-        try s.thumbs.append(gpa, th);
-        const wv: ?*media.GpuAudio = if (src.has_audio) media.GpuAudio.start(gpa, ctx, src.path, src.duration) catch null else null;
-        try s.waves.append(gpa, wv);
-    }
+    try s.startPlayer(undefined);
+    try s.startSources();
     return s;
+}
+
+/// The player for the project as it is (transforms bound to `ctx`: the session's
+/// final address, or undefined until `attach`).
+fn startPlayer(s: *ProjectSession, ctx: *anyopaque) !void {
+    const b = try s.build();
+    defer b.deinit(s.gpa);
+    const files = try s.paths();
+    defer s.gpa.free(files);
+    const o = s.opts;
+    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = ctx, .at = transformAt, .image = imageAt, .prepare = prepareTexts, .camera = cameraAt } });
+}
+
+/// Per source: its picture size, thumbnails and waveform (titles: none).
+fn startSources(s: *ProjectSession) !void {
+    for (s.project.sources.items) |src| {
+        const file = src.text == null;
+        const info: ?media.tracks.Info = if (file) media.tracks.probe(s.gpa, src.path) catch null else null;
+        try s.sizes.append(s.gpa, if (info) |i| i.size else s.canvas);
+        const th: ?*media.Thumbnails = if (info != null and src.has_video) media.Thumbnails.start(s.gpa, s.ctx, s.heap, src.path, .{}) catch null else null;
+        try s.thumbs.append(s.gpa, th);
+        const wv: ?*media.GpuAudio = if (info != null and src.has_audio) media.GpuAudio.start(s.gpa, s.ctx, src.path, src.duration) catch null else null;
+        try s.waves.append(s.gpa, wv);
+    }
+}
+
+fn stopSources(s: *ProjectSession) void {
+    for (s.thumbs.items) |t| if (t) |x| x.destroy();
+    s.thumbs.clearRetainingCapacity();
+    s.sizes.clearRetainingCapacity();
+    for (s.waves.items) |x| if (x) |wv| wv.destroy();
+    s.waves.clearRetainingCapacity();
+    var it = s.wave_imgs.valueIterator();
+    while (it.next()) |w| s.freeWave(w.*);
+    s.wave_imgs.clearRetainingCapacity();
+    for (s.wave_retired.items) |w| s.freeWave(w);
+    s.wave_retired.clearRetainingCapacity();
+    s.wave_wants.clearRetainingCapacity();
+}
+
+/// Another project in its place (a document opened, a new one): the player, the
+/// sources' thumbnails and waveforms, and the titles are remade; selection and
+/// clipboard cleared.
+pub fn replace(s: *ProjectSession, next: Project) !void {
+    if (s.exporting) |e| {
+        e.destroy();
+        s.exporting = null;
+    }
+    s.ctx.device.deviceWaitIdle() catch {};
+    s.player.destroy();
+    s.stopSources();
+    s.texts.deinit(s.ctx, s.heap);
+    s.project.deinit();
+    s.project = next;
+    s.canvas = s.project.settings.canvas;
+    s.sel.clearRetainingCapacity();
+    s.selected = null;
+    s.clipboard.clearRetainingCapacity();
+    s.live = null;
+    s.live_camera = null;
+    s.epoch += 1;
+    s.texts = try TextLayers.init(s.gpa, s.opts.font, s.canvas);
+    try s.startPlayer(s);
+    try s.startSources();
+}
+
+/// Media are kept by absolute path (a project opens from anywhere).
+fn absolutePath(gpa: std.mem.Allocator, rt: *rtm.Runtime, path: []const u8) ![]u8 {
+    if (rt.files) |f| return f.absolute(gpa, path) catch gpa.dupe(u8, path);
+    return gpa.dupe(u8, path);
+}
+
+/// The project as a document (store.Document): saved as ZON, loaded in its place.
+pub fn codec(s: *ProjectSession) rtm.store.Document.Codec {
+    return .{ .ctx = s, .save = docSave, .load = docLoad, .version = docVersion };
+}
+
+fn docSave(ctx: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    return timeline.save.save(gpa, &s.project, path);
+}
+
+fn docLoad(ctx: *anyopaque, bytes: []const u8, path: []const u8) anyerror!void {
+    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    var missing: std.ArrayList(Project.SourceId) = .empty;
+    defer missing.deinit(s.gpa);
+    const Fs = struct {
+        fn exists(c: *anyopaque, p: []const u8) bool {
+            const ss: *ProjectSession = @ptrCast(@alignCast(c));
+            const f = ss.rt.files orelse return false;
+            return f.exists(p);
+        }
+    };
+    const next = try timeline.save.load(s.gpa, bytes, path, .{ .ctx = s, .exists = Fs.exists }, &missing);
+    try s.replace(next);
+    if (missing.items.len > 0) s.sayf(.failed, "{d} file{s} not found (kept as offline)", .{ missing.items.len, if (missing.items.len == 1) "" else "s" });
+}
+
+fn docVersion(ctx: *anyopaque) u64 {
+    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    return s.project.version +% (s.epoch << 40);
 }
 
 pub const Lane = Scene.Lane;
@@ -1186,7 +1283,9 @@ pub fn importFiles(s: *ProjectSession, files: []const []const u8) !usize {
         };
         if (!info.has_video and !info.has_audio) continue;
         const before = s.project.sources.items.len;
-        const id = try s.project.addSource(.{ .path = f, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
+        const abs = try absolutePath(s.gpa, s.rt, f);
+        defer s.gpa.free(abs);
+        const id = try s.project.addSource(.{ .path = abs, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
         if (id < before) continue; // already in
         const th: ?*media.Thumbnails = if (info.has_video) media.Thumbnails.start(s.gpa, s.ctx, s.heap, f, .{}) catch null else null;
         try s.thumbs.append(s.gpa, th);

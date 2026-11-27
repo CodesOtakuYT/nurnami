@@ -1,39 +1,31 @@
-//! nurnami-edit — a cut editor on the nurnami runtime.
+//! nurnami-edit — the video editor: lib/editor's workspace in a window.
 //!
-//!   nurnami-edit <file>...
-//!
-//! A multi-track editor: the files open one after another on V1 (video) and A1
-//! (audio). Drag clips in time and across tracks, drag their edges to trim, split
-//! (B), trim to the playhead (I / O), remove (Delete; Backspace closes the gap),
-//! undo (Z / Y), add tracks; video tracks stack, audio tracks mix.
+//!   nurnami-edit [files or a .nurnami project]...
 const std = @import("std");
 const rtm = @import("runtime");
 const sys = rtm.sys;
-const App = @import("App.zig");
+const editor = @import("editor");
 
 pub const std_options = sys.log.options;
 
 pub fn main(init: std.process.Init) !u8 {
     const Args = struct {
-        pub const about = "nurnami-edit — multi-track editor (Space play, , . frame, B split, I/O trim, Delete / Backspace remove, Z/Y undo, Shift+L loop, Q quit)";
+        pub const about = "nurnami-edit — multi-track video editor (Ctrl+O open, Ctrl+S save, Ctrl+I import, Ctrl+E export, Space play, Q quit)";
         pub const positional = .{"files"};
-        pub const help = .{ .files = "media files, placed one after another (video on V1, audio on A1)" };
-        files: []const [:0]const u8,
+        pub const help = .{ .files = "media files (placed one after another) or a .nurnami project" };
+        files: []const [:0]const u8 = &.{},
     };
     const args = sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
     const rt = try rtm.Runtime.create(init.gpa);
     defer rt.destroy();
+    rt.setProcess(init.io, init.environ_map, "edit");
 
-    var a: App = undefined;
-    try a.init(rt, .{ .io = init.io, .env = init.environ_map, .files = args.files });
-    defer a.deinit();
-    while (!a.win.shouldClose() and !a.quit and !rt.stopRequested()) {
-        try a.update();
+    var ws: editor.Workspace = undefined;
+    try ws.init(rt, .{ .files = @ptrCast(args.files) });
+    defer ws.deinit();
+    while (!ws.shell.shouldClose() and !ws.quit and !rt.stopRequested()) {
+        try ws.update();
         try rt.tick();
     }
     return 0;
-}
-
-test {
-    _ = @import("Ui.zig");
 }
