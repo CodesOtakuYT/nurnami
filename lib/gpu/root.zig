@@ -14,6 +14,7 @@ pub const SyncFileSemaphore = @import("SyncFileSemaphore.zig");
 pub const Buffer = @import("Buffer.zig");
 pub const Resources = @import("Resources.zig");
 pub const Shaders = @import("Shaders.zig");
+pub const Counters = @import("Counters.zig");
 /// This library's embedded shaders (tools enumerate them).
 pub const spirv = @import("spirv");
 pub const ImageId = Resources.ImageId;
@@ -294,4 +295,21 @@ test "small images share a memory block" {
     var back: [64 * 64 * 4]u8 = undefined;
     try ctx.resources.get(.image, b).readback(ctx, &back);
     try std.testing.expectEqualSlices(u8, &px, &back);
+}
+
+test "counters: recorded commands are counted through the dispatch table" {
+    const gpa = std.testing.allocator;
+    var single: Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var rec = try Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    const before = Counters.snapshot();
+    const cmd = try rec.begin(ctx);
+    barrier(cmd, Scope.compute_write, Scope.compute_write);
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    const after = Counters.snapshot();
+    try std.testing.expectEqual(@as(u64, 1), after.get(.submits) - before.get(.submits));
+    try std.testing.expectEqual(@as(u64, 1), after.get(.barrier_calls) - before.get(.barrier_calls));
 }

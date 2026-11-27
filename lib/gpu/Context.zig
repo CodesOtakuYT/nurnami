@@ -91,6 +91,7 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
 
     self.vkd = try gpa.create(vk.DeviceWrapper);
     self.vkd.* = vk.DeviceWrapper.load(device, self.instance.wrapper.dispatch.vkGetDeviceProcAddr.?);
+    @import("Counters.zig").install(self.vkd); // every command we record is counted
     self.device = vk.DeviceProxy.init(device, self.vkd);
     self.retire = try gpa.create(Retire);
     self.retire.* = Retire.init(gpa);

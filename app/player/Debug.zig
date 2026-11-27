@@ -64,6 +64,9 @@ bucket_start: i64 = 0,
 rate_at: i64 = 0,
 rate_base: [3]u64 = @splat(0),
 rates: [3]f32 = @splat(0),
+/// GPU command counters (gpu.Counters) per second, over the same window.
+cmd_base: G.Counters.Snapshot = .initFill(0),
+cmd_rates: std.EnumArray(G.Counters.Kind, f32) = .initFill(0),
 
 // GPU-side snapshot (every owner's stats), refreshed with the rates
 gpu: ?Gpu = null,
@@ -149,6 +152,9 @@ pub fn sample(d: *Debug, p: *rtm.Player) void {
     const counters = [3]u64{ vs.source.decoded.load(.monotonic), v.shown, v.layer.tracker.presented };
     if (now - d.rate_at >= 500 * std.time.ns_per_ms) {
         const dt = @as(f32, @floatFromInt(now - d.rate_at)) / 1e9;
+        const cmds = G.Counters.snapshot();
+        if (d.rate_at != 0) for (std.meta.tags(G.Counters.Kind)) |k| d.cmd_rates.set(k, @as(f32, @floatFromInt(cmds.get(k) - d.cmd_base.get(k))) / dt);
+        d.cmd_base = cmds;
         if (d.rate_at != 0) for (&d.rates, counters, d.rate_base) |*r, c, b0| {
             r.* = @as(f32, @floatFromInt(c - b0)) / dt;
         };
@@ -215,7 +221,8 @@ pub fn content(u: *Ui, a: *App) void {
     // Below the title line.
     const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 8, .top = 64, .right = 8, .bottom = 8 }), .{});
     defer dock.end();
-    const panel = u.column(M.init().width(panel_width).background(.{ 0.11, 0.115, 0.13, 0.94 }).rounded(10).padding(.all(10)).hoverable(), .{ .spacing = 8 });
+    // Scrolls (wheel / its bar) when taller than the window; clipped to its corners.
+    const panel = u.scrollColumn(M.init().width(panel_width).background(.{ 0.11, 0.115, 0.13, 0.94 }).rounded(10).padding(.all(10)).shadow(8), .{ .spacing = 8 });
     defer panel.end();
     tabs(u, a);
     switch (a.page) {
@@ -230,6 +237,7 @@ pub fn content(u: *Ui, a: *App) void {
         },
         .gpu => {
             graphs(u, a, &gpu_graphs);
+            commandTable(u, a);
             gpuRows(u, a);
         },
         .shaders => shaderTable(u, a),
@@ -488,6 +496,40 @@ fn eventList(u: *Ui, a: *App) void {
         u.textf(M.init().width(80), .{ .color = dim, .face = .label }, "{d:>5.1} s ago", .{ago});
         _ = u.text(.{}, e.text[0..e.len], .{ .color = if (ago < 3) white else dim, .face = .label });
     }
+}
+
+/// What we record, per presented frame and per second (gpu.Counters: every
+/// command through our dispatch tables; FFmpeg's decode commands aren't in it).
+fn commandTable(u: *Ui, a: *App) void {
+    const db = &a.dbg;
+    const fps = @max(1, db.rates[2]); // presented frames per second
+    const cols = [_]f32{ 150, 90, 90 };
+    {
+        const h = u.row(.{}, .{});
+        defer h.end();
+        inline for (.{ "per frame / per second", "frame", "second" }, 0..) |t, i| _ = u.text(M.init().width(cols[i]), t, .{ .color = dim, .face = .label });
+    }
+    const rows = .{
+        .{ "submissions", G.Counters.Kind.submits },
+        .{ "render passes", G.Counters.Kind.render_passes },
+        .{ "draw calls", G.Counters.Kind.draws },
+        .{ "instances (quads)", G.Counters.Kind.instances },
+        .{ "dispatches", G.Counters.Kind.dispatches },
+        .{ "workgroups", G.Counters.Kind.workgroups },
+        .{ "barrier calls", G.Counters.Kind.barrier_calls },
+        .{ "barriers", G.Counters.Kind.barriers },
+        .{ "copies", G.Counters.Kind.copies },
+        .{ "clears", G.Counters.Kind.clears },
+    };
+    inline for (rows) |row| {
+        const per_s = db.cmd_rates.get(row[1]);
+        const r = u.row(.{}, .{});
+        defer r.end();
+        _ = u.text(M.init().width(cols[0]), row[0], .{ .face = .label, .color = if (per_s > 0) white else dim });
+        u.textf(M.init().width(cols[1]), .{ .face = .label, .color = if (per_s > 0) white else dim }, "{d:.1}", .{per_s / fps});
+        u.textf(M.init().width(cols[2]), .{ .face = .label, .color = dim }, "{d:.0}", .{per_s});
+    }
+    _ = u.text(.{}, "FFmpeg's own decode commands are not counted here", .{ .color = dim, .face = .label });
 }
 
 fn MiB(b: u64) f32 {
