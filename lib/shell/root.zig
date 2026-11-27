@@ -246,13 +246,14 @@ pub fn Shell(comptime Panel: type) type {
         /// The window's title bar: its title, and minimize / maximize / close.
         /// Dragging it moves the window; a double press maximizes.
         fn titleBar(s: *Self, u: *Ui) void {
-            const bar = u.row(M.init().fillMaxWidth().height(bar_h).padding(.{ .left = 12 }).background(.{ 0.035, 0.035, 0.045, 1 }).hoverable(), .{ .cross = .center, .spacing = 0 });
+            const bar = u.row(M.init().fillMaxWidth().height(bar_h).padding(.{ .left = 12 }).background(u.theme.colors.chrome).hoverable(), .{ .cross = .center, .spacing = 0 });
             defer bar.end();
             _ = u.text(M.init().weighted(1), s.title_buf[0..s.title_len], .{ .face = .label, .color = u.theme.colors.on_surface_dim });
             const it = bar.interaction;
             if (it.began) {
-                const now = sys.time.monotonicNs();
-                if (now - s.bar_last < 400 * std.time.ns_per_ms) {
+                // A second press soon after a press that wasn't a drag.
+                const now = u.now;
+                if (s.bar_last != 0 and now - s.bar_last < 400 * std.time.ns_per_ms) {
                     s.win.setMaximized(!s.win.maximized);
                     s.bar_last = 0;
                     s.bar_press = null;
@@ -266,6 +267,7 @@ pub fn Shell(comptime Panel: type) type {
             if (s.bar_press) |p0| if (it.pressed) {
                 if (@abs(it.pointer[0] - p0[0]) + @abs(it.pointer[1] - p0[1]) > 4) {
                     s.bar_press = null;
+                    s.bar_last = 0; // a drag: no double press with the next one
                     s.win.beginMove();
                     u.feed(.{ .button = .{ .pressed = false } });
                 }
@@ -355,10 +357,13 @@ pub fn Shell(comptime Panel: type) type {
 
         fn panelContent(ctx: *anyopaque, u: *Ui, p: Panel) void {
             const s: *Self = @ptrCast(@alignCast(ctx));
-            // A press anywhere in a panel gives it the keys.
+            // A press anywhere in a panel gives it the keys — on its controls and
+            // pictures too (the element pressed, as hit-tested, is inside it).
             const box = u.box(M.init().fillMaxSize().hoverable(), .{});
             defer box.end();
-            if (box.interaction.began) s.focus = p;
+            if (u.began) |hit| if (u.contains(box.interaction.id, hit)) {
+                s.focus = p;
+            };
             s.host.content(s.host.ctx, u, p);
         }
 

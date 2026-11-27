@@ -61,6 +61,10 @@ pub const Interaction = struct {
     hover_ns: i64 = 0,
     /// Has keyboard focus (Tab, or a click on a text input).
     focused: bool = false,
+    /// Escape took the focus from it this frame (the key went no further).
+    escaped: bool = false,
+    /// Its identity (stable across frames).
+    id: u64 = 0,
 };
 
 pub const Key = struct { keysym: u32, codepoint: u21, repeat: bool, ctrl: bool = false, shift: bool = false, alt: bool = false };
@@ -162,7 +166,9 @@ const FontKey = struct { face: Theme.Face, px: u32 };
 /// `kind`: the remembered type's identity (its @typeName) — a different element
 /// composed at the same position gets fresh state, not the old bytes.
 const Slot = struct { bytes: []align(16) u8, frame: u64, kind: [*:0]const u8 };
-const Target = struct { id: u64, rect: Rect, cursor: Modifier.Cursor, focusable: bool, text_input: bool };
+/// `parent`: the index of the nearest interactive ancestor's target (none: a
+/// top-level one).
+const Target = struct { id: u64, rect: Rect, cursor: Modifier.Cursor, focusable: bool, text_input: bool, parent: u32 = none };
 
 /// A scroll container's state (remembered at its identity).
 /// Wheel units per notch (Wayland reports axis motion in surface pixels).
@@ -246,6 +252,16 @@ down: bool = false,
 /// Last frame's interactive elements, in draw order (later = on top).
 targets: std.ArrayList(Target) = .empty,
 hover_since: i64 = 0,
+/// Last frame's targets by id (their index in `targets`).
+target_index: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+/// Shaped runs by font and text (one shaping per label, not per frame), kept
+/// while they're used.
+shaped: std.AutoHashMapUnmanaged(u64, struct { run: txt.Font.Run, frame: u64 }) = .empty,
+/// The target under the pointer when the secondary button went down (a
+/// context menu opens only for it or an element it's inside).
+secondary_target: ?u64 = null,
+/// The element Escape took the focus from this frame.
+escaped: ?u64 = null,
 /// Keyboard focus (an element id), and its keys this frame if it takes text.
 focus: ?u64 = null,
 focus_keys: std.ArrayList(Key) = .empty,
@@ -293,6 +309,10 @@ pub fn deinit(u: *Ui) void {
     u.keys_now.deinit(u.gpa);
     u.focus_keys.deinit(u.gpa);
     u.targets.deinit(u.gpa);
+    u.target_index.deinit(u.gpa);
+    var sh = u.shaped.valueIterator();
+    while (sh.next()) |e| e.run.deinit(u.gpa);
+    u.shaped.deinit(u.gpa);
     u.arena.deinit();
     u.lib.deinit();
 }
@@ -388,6 +408,7 @@ fn processInput(u: *Ui) void {
     u.double_clicked = null;
     u.began = null;
     u.released = null;
+    u.escaped = null;
     u.scroll = 0;
     u.scroll_x = 0;
     u.keys_now.clearRetainingCapacity();
@@ -407,6 +428,7 @@ fn processInput(u: *Ui) void {
         .middle => |down| u.middle = down,
         .secondary => |down| if (down) {
             u.secondary_click = u.pointer;
+            u.secondary_target = if (u.pointer) |p| u.hitTest(p) else null;
         },
         .wheel_mods => |m| u.wheel_mods = .{ .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt },
         .scroll => |s| u.scroll += s,
@@ -432,24 +454,40 @@ fn processInput(u: *Ui) void {
 }
 
 fn targetOf(u: *const Ui, id: u64) ?Target {
-    for (u.targets.items) |t| if (t.id == id) return t;
-    return null;
+    const i = u.target_index.get(id) orelse return null;
+    return u.targets.items[i];
+}
+
+/// `outer` is `inner` or one of its interactive ancestors (last frame's tree).
+pub fn contains(u: *const Ui, outer: u64, inner: u64) bool {
+    var i = u.target_index.get(inner) orelse return false;
+    while (true) {
+        if (u.targets.items[i].id == outer) return true;
+        i = u.targets.items[i].parent;
+        if (i == none) return false;
+    }
 }
 
 /// Tab / Shift+Tab move focus; Enter/Space click the focused element; Escape
-/// drops focus; a focused text input takes every other key; the rest go to the app.
+/// closes an open context menu, or drops focus (`escaped`) — and goes no
+/// further; a focused text input takes every other key; the rest go to the app.
 fn routeKey(u: *Ui, k: Key) void {
     const tab = 0xff09;
     const back_tab = 0xfe20; // ISO_Left_Tab (Shift+Tab)
+    if (k.keysym == 0xff1b and u.context != null) {
+        u.context = null;
+        return;
+    }
     if (k.keysym == tab or k.keysym == back_tab) return u.moveFocus(k.keysym == tab);
     const f = u.focus orelse return u.keys_now.append(u.gpa, k) catch @panic("oom");
     const t = u.targetOf(f) orelse {
         u.focus = null;
         return u.keys_now.append(u.gpa, k) catch @panic("oom");
     };
-    if (k.keysym == 0xff1b) { // Escape: leave the element (the app sees it too)
+    if (k.keysym == 0xff1b) { // Escape: leave the element (consumed)
         u.focus = null;
-        return u.keys_now.append(u.gpa, k) catch @panic("oom");
+        u.escaped = f;
+        return;
     }
     if (t.text_input) return u.focus_keys.append(u.gpa, k) catch @panic("oom");
     if (!k.repeat and (k.keysym == 0xff0d or k.keysym == ' ')) {
@@ -500,7 +538,17 @@ pub fn end(u: *Ui) void {
     _ = u.measure(0, .{ .max_w = u.size[0], .max_h = u.size[1] });
     u.place(0, 0, 0);
     u.targets.clearRetainingCapacity();
-    u.collectTargets(0, .{ 0, 0 }, Rect.everywhere);
+    u.collectTargets(0, .{ 0, 0 }, Rect.everywhere, none);
+    u.target_index.clearRetainingCapacity();
+    for (u.targets.items, 0..) |t, ti| u.target_index.put(u.gpa, t.id, @intCast(ti)) catch @panic("oom");
+    // Shaped runs not used this frame go.
+    {
+        var dead_runs: std.ArrayList(u64) = .empty;
+        defer dead_runs.deinit(u.gpa);
+        var sit = u.shaped.iterator();
+        while (sit.next()) |e| if (e.value_ptr.frame != u.frame) dead_runs.append(u.gpa, e.key_ptr.*) catch @panic("oom");
+        for (dead_runs.items) |k| u.shaped.fetchRemove(k).?.value.run.deinit(u.gpa);
+    }
     // Garbage-collect remembered state not touched this frame.
     var it = u.slots.iterator();
     var dead: std.ArrayList(u64) = .empty;
@@ -513,8 +561,7 @@ pub fn end(u: *Ui) void {
 pub fn cursor(u: *const Ui) Modifier.Cursor {
     if (u.cursor_override) |c| return c;
     const id = u.active orelse u.hover orelse return .default;
-    for (u.targets.items) |t| if (t.id == id) return t.cursor;
-    return .default;
+    return if (u.targetOf(id)) |t| t.cursor else .default;
 }
 
 /// The pointer is inside `r` (e.g. an Interaction's rect: "over this area,
@@ -524,25 +571,40 @@ pub fn pointerIn(u: *const Ui, r: Rect) bool {
     return r.contains(p[0], p[1]);
 }
 
-fn collectTargets(u: *Ui, i: u32, origin: [2]f32, clip: Rect) void {
+fn collectTargets(u: *Ui, i: u32, origin: [2]f32, clip: Rect, parent: u32) void {
     const n = &u.nodes.items[i];
     const o = .{ origin[0] + n.m.offset[0], origin[1] + n.m.offset[1] };
     const r: Rect = .{ .x = n.rect.x + o[0], .y = n.rect.y + o[1], .w = n.rect.w, .h = n.rect.h };
     // Hit only where visible: clipped by every clipping ancestor.
+    var own = parent;
     if (n.m.interactive) {
         const v = r.intersect(clip);
-        if (v.w > 0 and v.h > 0) u.targets.append(u.gpa, .{ .id = n.id, .rect = v, .cursor = n.m.cursor, .focusable = n.m.focusable, .text_input = n.m.text_input }) catch @panic("oom");
+        if (v.w > 0 and v.h > 0) {
+            own = @intCast(u.targets.items.len);
+            u.targets.append(u.gpa, .{ .id = n.id, .rect = v, .cursor = n.m.cursor, .focusable = n.m.focusable, .text_input = n.m.text_input, .parent = parent }) catch @panic("oom");
+        }
     }
     const inner_clip = if (n.m.clip) clip.intersect(r) else clip;
     var c = n.first;
-    while (c != none) : (c = u.nodes.items[c].next) u.collectTargets(c, o, inner_clip);
+    while (c != none) : (c = u.nodes.items[c].next) u.collectTargets(c, o, inner_clip, own);
+}
+
+/// `s` shaped with `f` (cached: the same text is shaped once while it's shown).
+/// Owned by the Ui; valid this frame.
+pub fn shapeCached(u: *Ui, f: *txt.Font, s: []const u8) txt.Font.Run {
+    var h = std.hash.Wyhash.init(f.id);
+    h.update(s);
+    const g = u.shaped.getOrPut(u.gpa, h.final()) catch @panic("oom");
+    if (!g.found_existing) g.value_ptr.* = .{ .run = f.shape(u.gpa, s) catch @panic("oom"), .frame = u.frame };
+    g.value_ptr.frame = u.frame;
+    return g.value_ptr.run;
 }
 
 
 
 fn freeShaped(u: *Ui) void {
     for (u.nodes.items) |*n| {
-        if (n.run) |r| r.deinit(u.gpa);
+        // (Runs are the cache's: `shaped`.)
         if (n.layout) |l| l.deinit(u.gpa);
         n.run = null;
         n.layout = null;
@@ -674,9 +736,9 @@ fn scrollable(u: *Ui, kind: Kind, m: Modifier, o: ScrollOptions) ScrollScope {
     const st = u.remember(ScrollState, .{ .horizontal = kind == .row });
     u.nodes.items[s.node].scroll = st;
     const it = s.interaction;
-    // The wheel anywhere over it scrolls it (whatever's under the pointer inside)
-    // — but Ctrl+wheel is for zooming.
-    const over = if (u.pointer) |p| it.rect.contains(p[0], p[1]) else false;
+    // The wheel anywhere over it scrolls it (whatever's under the pointer inside
+    // — not an overlay over it, a dialog) — but Ctrl+wheel is for zooming.
+    const over = if (u.hover) |hv| u.contains(it.id, hv) else false;
     const wheel = if (st.horizontal) u.scroll_x else u.scroll;
     // Wheel values are surface pixels (Wayland: ~15 per notch): a notch is one
     // step; a touchpad's small deltas scroll smoothly by fractions of one.
@@ -684,9 +746,16 @@ fn scrollable(u: *Ui, kind: Kind, m: Modifier, o: ScrollOptions) ScrollScope {
     // Scrollbar drag: press within the bar's strip, then the thumb follows.
     const along = if (st.horizontal) it.pointer[0] else it.pointer[1];
     const across = if (st.horizontal) it.rect.h - it.pointer[1] else it.rect.w - it.pointer[0];
-    if (it.began and across <= 12 and st.content > st.viewport) st.grab = 0;
+    // The strip is grabbed even where a child covers it (a slider): the press
+    // becomes the container's.
+    const began_inside = if (u.began) |b| u.contains(it.id, b) else false;
+    if (began_inside and across >= 0 and across <= 12 and st.content > st.viewport) {
+        st.grab = 0;
+        u.active = it.id;
+        u.began = it.id;
+    }
     if (st.grab != null) {
-        if (!it.pressed) st.grab = null else {
+        if (u.active != it.id) st.grab = null else {
             const len = @max(24, st.viewport * st.viewport / @max(1, st.content));
             st.offset = std.math.clamp((along - len / 2) / @max(1, st.viewport - len), 0, 1) * st.max();
         }
@@ -915,13 +984,16 @@ fn interactionOf(u: *Ui, id: u64) Interaction {
         .scroll_x = if (u.hover == id) u.scroll_x else 0,
         .hover_ns = if (u.hover == id) u.now - u.hover_since else 0,
         .focused = u.focus == id,
+        .escaped = u.escaped == id,
+        .id = id,
     };
-    for (u.targets.items) |t| if (t.id == id) {
+    if (u.targetOf(id)) |t| {
         r.rect = t.rect;
-        const p = u.pointer orelse break;
-        r.pointer = .{ p[0] - t.rect.x, p[1] - t.rect.y };
-        r.fraction = .{ std.math.clamp(r.pointer[0] / @max(1, t.rect.w), 0, 1), std.math.clamp(r.pointer[1] / @max(1, t.rect.h), 0, 1) };
-    };
+        if (u.pointer) |p| {
+            r.pointer = .{ p[0] - t.rect.x, p[1] - t.rect.y };
+            r.fraction = .{ std.math.clamp(r.pointer[0] / @max(1, t.rect.w), 0, 1), std.math.clamp(r.pointer[1] / @max(1, t.rect.h), 0, 1) };
+        }
+    }
     return r;
 }
 
@@ -984,11 +1056,10 @@ fn measureContent(u: *Ui, i: u32, c: Constraints) [2]f32 {
                 for (l.lines) |ln| widest = @max(widest, ln.width);
                 return .{ widest / u.scale, l.height / u.scale };
             }
-            var r = f.shape(u.gpa, n.str) catch @panic("oom");
+            var r = u.shapeCached(f, n.str);
             if (n.style.overflow == .ellipsis and std.math.isFinite(c.max_w) and r.advance / u.scale > c.max_w + 0.5) {
-                r.deinit(u.gpa);
                 n.str = u.ellipsize(f, n.str, c.max_w * u.scale);
-                r = f.shape(u.gpa, n.str) catch @panic("oom");
+                r = u.shapeCached(f, n.str);
             }
             n.run = r;
             return .{ r.advance / u.scale, line_h };
@@ -1088,8 +1159,7 @@ fn ellipsize(u: *Ui, f: *txt.Font, s: []const u8, max_px: f32) []const u8 {
     while (lo < hi) {
         const mid = (lo + hi + 1) / 2;
         const cand = std.mem.concat(a, u8, &.{ std.mem.trimEnd(u8, s[0..bounds.items[mid - 1]], " "), "…" }) catch @panic("oom");
-        const r = f.shape(u.gpa, cand) catch @panic("oom");
-        defer r.deinit(u.gpa);
+        const r = u.shapeCached(f, cand);
         if (r.advance <= max_px) {
             best = cand;
             lo = mid;
@@ -1229,6 +1299,15 @@ pub const Painter = struct {
         p.quads.add(.{ .rect = .{ r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale }, .uv = uv, .color = .{ a, a, a, a }, .radius = rad * p.scale, .texture = texture, .sampler = p.quads.heap.linear, .mode = .image }) catch {};
     }
 
+    /// A rectangle's outline, `width` wide, inside `r`.
+    pub fn outline(p: Painter, r: Rect, color: [4]f32, width: f32) void {
+        const h = width / 2;
+        p.line(r.x + h, r.y + h, r.x + r.w - h, r.y + h, width, color);
+        p.line(r.x + r.w - h, r.y + h, r.x + r.w - h, r.y + r.h - h, width, color);
+        p.line(r.x + r.w - h, r.y + r.h - h, r.x + h, r.y + r.h - h, width, color);
+        p.line(r.x + h, r.y + r.h - h, r.x + h, r.y + h, width, color);
+    }
+
     pub fn gradient(p: Painter, r: Rect, top: [4]f32, bottom: [4]f32) void {
         p.quads.gradient(r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale, p.fade(gpu.color.premultiply(top)), p.fade(gpu.color.premultiply(bottom))) catch {};
     }
@@ -1254,8 +1333,9 @@ fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
         p.quads.shadow(r.x * u.scale, (r.y + e * 0.4) * u.scale, r.w * u.scale, r.h * u.scale, rad * u.scale, e * 1.2 * u.scale, p.fade(.{ 0, 0, 0, 0.45 })) catch {};
     }
     if (n.m.border) |b| p.rect(r, b.color, n.m.radius);
-    // Focus ring (keyboard focus), outside the element.
-    if (u.focus == n.id) p.rect(.{ .x = r.x - 3, .y = r.y - 3, .w = r.w + 6, .h = r.h + 6 }, u.theme.colors.primary, n.m.radius + 3);
+    // Focus ring (keyboard focus): an outline just outside the element (never a
+    // fill: what's under or in it stays visible).
+    if (u.focus == n.id) p.outline(.{ .x = r.x - 3, .y = r.y - 3, .w = r.w + 6, .h = r.h + 6 }, u.theme.colors.primary, 2);
     const body: Rect = if (n.m.border) |b| .{ .x = r.x + b.width, .y = r.y + b.width, .w = r.w - 2 * b.width, .h = r.h - 2 * b.width } else r;
     switch (n.m.fill) {
         .none => {},

@@ -188,6 +188,8 @@ pub fn Dock(comptime Panel: type) type {
         // ── drawing ──
 
         pub fn ui(d: *Self, u: *Ui, m: M, host: Host) void {
+            // A tab drag whose tab went (a layout reset) ends with the button.
+            if (d.drag != null and !u.down and u.released == null) d.drag = null;
             const root = u.box(m.fillMaxSize(), .{});
             if (d.root != none) d.node(u, d.root, host);
             if (d.dropped) |dz| {
@@ -244,7 +246,7 @@ pub fn Dock(comptime Panel: type) type {
                     const col = u.column(M.init().fillMaxSize(), .{});
                     defer col.end();
                     {
-                        const tabs = u.row(M.init().fillMaxWidth().height(28).background(.{ 0, 0, 0, 0.45 }).padding(.xy(4, 3)), .{ .spacing = 3, .cross = .center });
+                        const tabs = u.row(M.init().fillMaxWidth().height(28).background(u.theme.colors.chrome).padding(.xy(4, 3)), .{ .spacing = 3, .cross = .center });
                         defer tabs.end();
                         for (n.tabs[0..n.ntabs], 0..) |p, k| {
                             u.key(k + 1);
@@ -275,6 +277,10 @@ pub fn Dock(comptime Panel: type) type {
 
         /// A tab's menu: stack it with each other panel group, reset the layout.
         fn tabMenu(d: *Self, u: *Ui, t: Ui.Interaction, p: Panel, from: u8, host: Host) void {
+            // Its items only when it's open or being opened (not every frame).
+            const open = if (u.context) |c| c.id == t.id else false;
+            const opening = if (u.secondary_click) |q| t.rect.contains(q[0], q[1]) else false;
+            if (!open and !opening) return;
             const fa = u.frameAllocator();
             var items: std.ArrayList(Ui.ContextItem) = .empty;
             var targets: std.ArrayList(u8) = .empty;
@@ -285,7 +291,7 @@ pub fn Dock(comptime Panel: type) type {
             };
             if (items.items.len > 0) items.append(fa, .{ .separator = true }) catch return;
             items.append(fa, .{ .label = "Reset layout" }) catch return;
-            const k = w.contextMenu(u, t, 0xD0C0_0000 + @as(u64, @intFromEnum(p)), items.items) orelse return;
+            const k = w.contextMenu(u, t, t.id, items.items) orelse return;
             if (k < targets.items.len) {
                 d.dropped = .{ .panel = p, .leaf = targets.items[k], .zone = .center };
             } else if (k == items.items.len - 1) d.reset_asked = true;
