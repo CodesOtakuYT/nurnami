@@ -273,6 +273,7 @@ pub fn build(b: *std.Build) void {
     const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8 };
     const exes = [_]Exe{
         .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"} },
+        .{ .name = "nurnami-edit", .path = "app/editor/main.zig", .step = "edit", .desc = "Cut editor: zig build edit -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor" } },
         .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor" } },
         .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"} },
         .{ .name = "nurnami-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text", "sys" } },
