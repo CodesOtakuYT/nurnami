@@ -28,6 +28,8 @@ pub const Mix = struct {
     weights: [2]f32 = undefined,
     /// pts the mix represents (for diagnostics/sync measurement).
     pts: i64 = 0,
+    /// pts of `ids` (two-frame mixes: the earlier, then the later).
+    src_pts: [2]i64 = .{ 0, 0 },
 };
 
 pub const Status = enum {
@@ -49,6 +51,9 @@ last_pushed: ?i64 = null,
 finished: bool = false,
 /// See pl_queue_params.interpolation_threshold.
 interpolation_threshold: f64 = 0.01,
+/// Between two frames, mix both by time position (the renderer interpolates
+/// motion) instead of oversampling.
+motion: bool = false,
 
 /// Drop every frame (seek): their ids go to `culled`; estimates are kept.
 pub fn reset(q: *FrameQueue, culled: *std.ArrayList(u32), gpa: std.mem.Allocator) !void {
@@ -114,13 +119,24 @@ pub fn update(q: *FrameQueue, target: i64, culled: *std.ArrayList(u32), gpa: std
         return .{ .ok, single(if (next.pts - target < target - first.pts) next else first) };
     }
 
+    // Motion: every vsync between two frames gets both, weighted by where it falls
+    // between them in time — a renderer that synthesizes motion (frame
+    // interpolation) draws the moment itself; one that can't blends.
+    if (q.motion) {
+        const span: f64 = @floatFromInt(next.pts - first.pts);
+        const t: f32 = @floatCast(std.math.clamp(@as(f64, @floatFromInt(target - first.pts)) / span, 0, 1));
+        if (t <= 0.001) return .{ .ok, single(first) };
+        if (t >= 0.999) return .{ .ok, single(next) };
+        return .{ .ok, .{ .count = 2, .ids = .{ first.id, next.id }, .weights = .{ 1 - t, t }, .pts = target, .src_pts = .{ first.pts, next.pts } } };
+    }
+
     // Oversample: frame `next` becomes current at (next.pts - target) into this vsync.
     const v: f64 = @floatFromInt(q.vsync_ns);
     const into: f64 = @floatFromInt(next.pts - target);
     const w_next: f32 = @floatCast(std.math.clamp((v - into) / v, 0, 1));
     if (w_next <= 0) return .{ .ok, single(first) };
     if (w_next >= 1) return .{ .ok, single(next) };
-    return .{ .ok, .{ .count = 2, .ids = .{ first.id, next.id }, .weights = .{ 1 - w_next, w_next }, .pts = target } };
+    return .{ .ok, .{ .count = 2, .ids = .{ first.id, next.id }, .weights = .{ 1 - w_next, w_next }, .pts = target, .src_pts = .{ first.pts, next.pts } } };
 }
 
 /// Source fps within the threshold of the vsync rate → hold instead of blending.
@@ -227,4 +243,28 @@ test "update on an empty queue (after a seek reset) is safe" {
     const st2, const m2 = try q.update(5_010_000_000, &culled, gpa);
     try std.testing.expectEqual(Status.ok, st2);
     try std.testing.expectEqual(@as(u32, 2), m2.ids[0]);
+}
+
+test "motion: every vsync between two frames mixes both by time position" {
+    const gpa = std.testing.allocator;
+    var q: FrameQueue = .{ .motion = true };
+    var culled: std.ArrayList(u32) = .empty;
+    defer culled.deinit(gpa);
+    // 24 fps on 120 Hz: 5 vsyncs per frame.
+    const f: i64 = 41_666_667;
+    const v: i64 = 8_333_333;
+    for (0..8) |i| try std.testing.expect(q.push(.{ .pts = @as(i64, @intCast(i)) * f, .id = @intCast(i) }));
+    var mixes: usize = 0;
+    var t: i64 = 0;
+    while (t < 3 * f) : (t += v) {
+        const st, const m = try q.update(t, &culled, gpa);
+        try std.testing.expectEqual(Status.ok, st);
+        if (m.count == 2) {
+            mixes += 1;
+            const want: f32 = @floatCast(@as(f64, @floatFromInt(t - m.src_pts[0])) / @as(f64, @floatFromInt(m.src_pts[1] - m.src_pts[0])));
+            try std.testing.expectApproxEqAbs(want, m.weights[1], 1e-4);
+        }
+    }
+    // All but the vsyncs that land on a frame (≈ 1 in 5) are synthesized moments.
+    try std.testing.expect(mixes >= 11);
 }

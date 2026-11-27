@@ -21,6 +21,7 @@ const gpu = @import("gpu");
 const Decoder = @import("Decoder.zig");
 const Device = @import("Device.zig");
 const Converter = @import("Converter.zig");
+const Interpolator = @import("Interpolator.zig");
 const vk = gpu.vk;
 const linux = std.os.linux;
 
@@ -86,6 +87,13 @@ seek_target: std.atomic.Value(i64) = .init(0),
 seek_exact: std.atomic.Value(bool) = .init(false),
 seek_gen: std.atomic.Value(u32) = .init(0),
 failed: std.atomic.Value(bool) = .init(false),
+/// Motion between consecutive frames for interpolation (Interpolator), measured
+/// on this thread while `interpolate` is on; made at the stream's size on first use.
+interpolate: std.atomic.Value(bool) = .init(false),
+interp: ?Interpolator = null,
+/// The next frame doesn't follow the last one delivered (start, seek, loop, flow
+/// was off): no motion to measure against.
+flow_cut: bool = true,
 decoded: std.atomic.Value(u64) = .init(0),
 
 pub const Options = struct {
@@ -120,6 +128,7 @@ pub fn destroy(s: *VideoSource) void {
     s.wake_ev.poke();
     s.thread.join();
     s.ctx.device.deviceWaitIdle() catch {};
+    if (s.interp) |*it| it.deinit();
     if (s.extent.width != 0) for (&s.pool) |*p| {
         s.heap.release(p.sampled);
         s.heap.release(p.storage);
@@ -197,6 +206,7 @@ fn loop(s: *VideoSource) !void {
                 drop_before = null;
                 s.decoder.skipNonRef(false);
             }
+            s.flow_cut = true;
             while (!s.ready.push(.{ .pts = target, .slot = 0, .value = gen, .flush = true })) std.atomic.spinLoopHint();
             s.ready_ev.poke();
         }
@@ -217,6 +227,7 @@ fn loop(s: *VideoSource) !void {
                 continue;
             }
             pts_offset += s.decoder.durationNs();
+            s.flow_cut = true;
             try s.decoder.rewind();
             continue;
         };
@@ -247,10 +258,19 @@ fn loop(s: *VideoSource) !void {
             waits[1] = .{ .semaphore = s.consumer_timeline.semaphore, .value = fr.after, .stage_mask = gpu.Scope.compute_write.stage, .device_index = 0 }; // the conversion overwrites the slot
             nw = 2;
         }
-        const value = try s.rec.submit(s.ctx, waits[0..nw], &.{sync.signal});
+        var value = try s.rec.submit(s.ctx, waits[0..nw], &.{sync.signal});
         s.converter.submitted(f);
+        const pts = f.pts_ns + pts_offset;
+        if (s.interpolate.load(.acquire)) {
+            if (s.interp == null) s.interp = try Interpolator.init(s.gpa, s.ctx, s.heap, .{ .width = s.extent.width, .height = s.extent.height, .slots = slots });
+            value = try s.interp.?.flow(&s.rec, fr.slot, p.sampled, pts, s.flow_cut, f.color.space);
+            s.flow_cut = false;
+        } else {
+            if (s.interp) |*it| it.slot_flow[fr.slot] = .{};
+            s.flow_cut = true;
+        }
         _ = s.decoded.fetchAdd(1, .monotonic);
-        while (!s.ready.push(.{ .pts = f.pts_ns + pts_offset, .slot = fr.slot, .value = value })) std.atomic.spinLoopHint();
+        while (!s.ready.push(.{ .pts = pts, .slot = fr.slot, .value = value })) std.atomic.spinLoopHint();
         s.ready_ev.poke();
     }
 }

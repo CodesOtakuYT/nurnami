@@ -469,6 +469,7 @@ pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
         'g' => if (repeat) null else .capture_frame,
         0xff1b => .exit_fullscreen, // Esc (closes a menu first, see App.act)
         'e' => if (repeat) null else .toggle_draw,
+        'i' => if (repeat) null else .toggle_interpolate,
         'z' => .undo_drawing,
         'y' => .redo_drawing,
         0xffff => if (repeat) null else .clear_frame_drawing, // Delete

@@ -38,6 +38,8 @@ last_drawn: ?i64 = null,
 /// End of stream shown out on this view.
 finished: bool = false,
 channel: media.Mixer.Channel,
+/// Frames synthesized by motion interpolation (setInterpolate).
+interpolated: u64 = 0,
 /// Letterboxed flex item (aspect ratio set once the stream's size is known).
 letterbox: ?flex.Node = null,
 aspect_set: bool = false,
@@ -140,6 +142,18 @@ pub fn placement(v: *const Video) ?struct { rect: [4]f32, frame: [2]u32 } {
     return .{ .rect = .{ r.x, r.y, r.w, r.h }, .frame = .{ e.width, e.height } };
 }
 
+/// Motion interpolation: between two decoded frames, draw the moment itself
+/// (optical flow measured as frames decode; media.Interpolator) instead of
+/// holding or blending.
+pub fn setInterpolate(v: *Video, on: bool) void {
+    v.queue.motion = on;
+    v.stream.source.interpolate.store(on, .release);
+}
+
+pub fn interpolating(v: *const Video) bool {
+    return v.queue.motion;
+}
+
 /// Per tick (from the stream): once the stream's size is known, the letterbox
 /// takes its aspect ratio (the parent's layout does the rest).
 pub fn update(v: *Video) void {
@@ -205,7 +219,13 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     const s = v.stream;
     const mix = v.planned;
     const space = s.source.pool[mix.ids[0]].space;
-    v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent, space, v.channel);
+    // Two frames with motion measured between them: synthesize the moment
+    // (media.Interpolator); otherwise the mixer (one frame, or a blend).
+    const synth = mix.count == 2 and v.queue.motion and v.channel == .color and if (s.source.interp) |*it| it.pairOf(mix.src_pts[0], mix.ids[1]) else false;
+    if (synth) {
+        s.source.interp.?.record(d.cmd, s.sampled[mix.ids[0]], s.sampled[mix.ids[1]], mix.ids[1], mix.weights[1], d.image_index, d.extent, space);
+        v.interpolated += 1;
+    } else v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent, space, v.channel);
     v.layer.setSpace(space); // the surface is described as what the mixer wrote
     // The submission carrying this is the recorder's next timeline value.
     const value = d.device.rec.timeline.value + 1;

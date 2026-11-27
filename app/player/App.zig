@@ -56,6 +56,8 @@ pub const Action = union(enum) {
     set_speed: f32,
     /// As fast as decoding goes; audio follows (Player.setUnclocked).
     toggle_unclocked,
+    /// Motion interpolation (optical flow): draw frames between decoded ones.
+    toggle_interpolate,
     cycle_audio,
     set_audio: u32,
     cycle_subs,
@@ -152,6 +154,8 @@ drawing: vector.Picture,
 drawing_scene: ?vector.Scene = null,
 drawing_key: u64 = 0,
 draw: Draw = .{},
+/// Motion interpolation on (kept across files).
+interpolate: bool = false,
 export_job: ?*annotate.ExportJob = null,
 quit: bool = false,
 
@@ -300,6 +304,7 @@ fn play(a: *App, i: usize) !void {
     a.player.destroy();
     a.index = i;
     a.player = try a.openPlayer(a.playlist.items[i]);
+    a.player.view.setInterpolate(a.interpolate);
     // Drawings belong to their file.
     a.annotations.deinit();
     a.annotations = annotate.Annotations.init(a.rt.gpa);
@@ -412,6 +417,11 @@ fn actOrFail(a: *App, action: Action) !void {
         .set_speed => |s| {
             try p.setUnclocked(false);
             try a.setSpeed(s);
+        },
+        .toggle_interpolate => {
+            a.interpolate = !a.interpolate;
+            p.view.setInterpolate(a.interpolate);
+            a.say(icons.sparkles, "{s}", .{if (a.interpolate) "Motion interpolation on: frames between frames from optical flow" else "Motion interpolation off"});
         },
         .toggle_unclocked => {
             try p.setUnclocked(!p.unclocked);
