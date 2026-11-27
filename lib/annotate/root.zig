@@ -11,6 +11,7 @@ const gpu = @import("gpu");
 const media = @import("media");
 const vector = @import("vector");
 const vk = gpu.vk;
+pub const Tracker = @import("Tracker.zig");
 
 pub const Point = struct {
     /// Fraction of the frame (0…1, x right, y down).
@@ -29,11 +30,51 @@ pub const Brush = struct {
 };
 
 pub const Stroke = struct {
+    /// Stable identity (the list reorders: undo, clear; a tracking job finishing
+    /// later finds its stroke by it).
+    id: u64 = 0,
     /// Shown on frames with t0 ≤ pts < t1 (ns).
     t0: i64,
     t1: i64,
     brush: Brush,
     points: []Point,
+    /// Motion tracking: where the points are on later frames (Tracker).
+    track: ?Track = null,
+
+    pub fn deinit(s: Stroke, gpa: std.mem.Allocator) void {
+        gpa.free(s.points);
+        if (s.track) |t| t.deinit(gpa);
+    }
+
+    /// The points as drawn on the frame at `t`: moved along the track when there
+    /// is one (its last frame at or before `t`; after its end, the last place).
+    pub fn pointsAt(s: *const Stroke, t: i64, buf: []Point) []const Point {
+        const tr = s.track orelse return s.points;
+        if (tr.frames.len == 0 or t < tr.frames[0]) return s.points;
+        var f: usize = 0;
+        while (f + 1 < tr.frames.len and tr.frames[f + 1] <= t) f += 1;
+        const n = @min(buf.len, s.points.len);
+        for (buf[0..n], s.points[0..n], tr.at[f * s.points.len ..][0..n]) |*o, p, at| o.* = .{ .at = at, .pressure = p.pressure };
+        return buf[0..n];
+    }
+};
+
+/// A stroke's points per frame: `at[f * points + i]` is point i on the frame
+/// at `frames[f]` (frame-relative 0…1).
+pub const Track = struct {
+    frames: []i64,
+    at: [][2]f32,
+
+    pub fn deinit(t: Track, gpa: std.mem.Allocator) void {
+        gpa.free(t.frames);
+        gpa.free(t.at);
+    }
+
+    pub fn clone(t: Track, gpa: std.mem.Allocator) !Track {
+        const frames = try gpa.dupe(i64, t.frames);
+        errdefer gpa.free(frames);
+        return .{ .frames = frames, .at = try gpa.dupe([2]f32, t.at) };
+    }
 };
 
 pub const Annotations = struct {
@@ -45,14 +86,16 @@ pub const Annotations = struct {
     current: ?struct { t0: i64, t1: i64, brush: Brush, points: std.ArrayList(Point) } = null,
     /// Bumped on every change: displays re-render when it moves.
     version: u64 = 1,
+    /// Last stroke id given.
+    next_id: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Annotations {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(a: *Annotations) void {
-        for (a.strokes.items) |s| a.gpa.free(s.points);
-        for (a.undone.items) |s| a.gpa.free(s.points);
+        for (a.strokes.items) |s| s.deinit(a.gpa);
+        for (a.undone.items) |s| s.deinit(a.gpa);
         a.strokes.deinit(a.gpa);
         a.undone.deinit(a.gpa);
         if (a.current) |*c| c.points.deinit(a.gpa);
@@ -78,7 +121,8 @@ pub const Annotations = struct {
             c.points.deinit(a.gpa);
             return;
         }
-        try a.strokes.append(a.gpa, .{ .t0 = c.t0, .t1 = c.t1, .brush = c.brush, .points = try c.points.toOwnedSlice(a.gpa) });
+        a.next_id += 1;
+        try a.strokes.append(a.gpa, .{ .id = a.next_id, .t0 = c.t0, .t1 = c.t1, .brush = c.brush, .points = try c.points.toOwnedSlice(a.gpa) });
         a.clearUndone();
         a.version += 1;
     }
@@ -119,7 +163,7 @@ pub const Annotations = struct {
                 if (s.t0 < t) {
                     s.t1 = t;
                 } else {
-                    a.gpa.free(s.points);
+                    s.deinit(a.gpa);
                     _ = a.strokes.orderedRemove(i);
                     continue;
                 }
@@ -137,19 +181,44 @@ pub const Annotations = struct {
         var i: usize = 0;
         while (i < a.strokes.items.len) {
             const s = a.strokes.items[i];
-            const hit = s.t0 <= t and t < s.t1 and for (s.points) |p| {
+            // Where it is on this frame (tracked strokes move).
+            const buf = a.gpa.alloc(Point, s.points.len) catch return n;
+            defer a.gpa.free(buf);
+            const hit = s.t0 <= t and t < s.t1 and for (s.pointsAt(t, buf)) |p| {
                 const dx = (p.at[0] - at[0]) * aspect;
                 const dy = p.at[1] - at[1];
                 if (dx * dx + dy * dy <= radius * radius) break true;
             } else false;
             if (hit) {
-                a.gpa.free(s.points);
+                s.deinit(a.gpa);
                 _ = a.strokes.orderedRemove(i);
                 n += 1;
             } else i += 1;
         }
         if (n > 0) a.version += 1;
         return n;
+    }
+
+    /// The stroke last committed (to track it), if any.
+    pub fn last(a: *const Annotations) ?*const Stroke {
+        return if (a.strokes.items.len > 0) &a.strokes.items[a.strokes.items.len - 1] else null;
+    }
+
+    /// Attach a finished track to stroke `id` (ownership moves; dropped if the
+    /// stroke is gone — undone or cleared meanwhile).
+    pub fn setTrack(a: *Annotations, id: u64, track: Track) void {
+        for (a.strokes.items) |*s| if (s.id == id) {
+            if (s.track) |old| old.deinit(a.gpa);
+            s.track = track;
+            a.version += 1;
+            return;
+        };
+        for (a.undone.items) |*s| if (s.id == id) {
+            if (s.track) |old| old.deinit(a.gpa);
+            s.track = track;
+            return;
+        };
+        track.deinit(a.gpa);
     }
 
     /// Anything shown in [t0, t1]?
@@ -163,7 +232,11 @@ pub const Annotations = struct {
     pub fn sceneAt(a: *const Annotations, gpa: std.mem.Allocator, t: i64, size: [2]f32) !vector.Scene {
         var sc = vector.Scene.init(gpa);
         errdefer sc.deinit();
-        for (a.strokes.items) |s| if (s.t0 <= t and t < s.t1) try addStroke(&sc, gpa, s.brush, s.points, size);
+        for (a.strokes.items) |*s| if (s.t0 <= t and t < s.t1) {
+            const buf = try gpa.alloc(Point, s.points.len);
+            defer gpa.free(buf);
+            try addStroke(&sc, gpa, s.brush, s.pointsAt(t, buf), size);
+        };
         if (a.current) |c| if (c.t0 <= t and t < c.t1) try addStroke(&sc, gpa, c.brush, c.points.items, size);
         return sc;
     }
@@ -175,8 +248,12 @@ pub const Annotations = struct {
         for (a.strokes.items) |st| {
             var copy = st;
             copy.points = try gpa.dupe(Point, st.points);
-            b.strokes.append(gpa, copy) catch |e| {
+            copy.track = if (st.track) |t| t.clone(gpa) catch |e| {
                 gpa.free(copy.points);
+                return e;
+            } else null;
+            b.strokes.append(gpa, copy) catch |e| {
+                copy.deinit(gpa);
                 return e;
             };
         }
@@ -184,7 +261,7 @@ pub const Annotations = struct {
     }
 
     fn clearUndone(a: *Annotations) void {
-        for (a.undone.items) |s| a.gpa.free(s.points);
+        for (a.undone.items) |s| s.deinit(a.gpa);
         a.undone.clearRetainingCapacity();
     }
 };
@@ -560,4 +637,8 @@ test "a pressure ramp renders as a smoothly widening stroke (no beads)" {
         try std.testing.expect(t <= prev + 1.0 or x == 24); // no sudden bulge
         prev = t;
     }
+}
+
+test {
+    std.testing.refAllDecls(@This());
 }

@@ -166,11 +166,12 @@ pub fn build(b: *std.Build) void {
         // Video + audio (1 kHz tone, AAC 48 kHz stereo), 2 s: A/V sync tests.
         const av = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000", "-t", "2", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-ar", "48000" });
         opts.addOptionPath("av", av.addOutputFileArg("av.mkv"));
-        // 60 fps, a smooth 2D texture (crossed sines at several orientations and scales,
-        // in colour — every direction of motion measurable, unlike bars) scrolling
-        // diagonally (~3.2, 1.8 px/frame), near-lossless: frame interpolation from the
-        // even frames is checked against the odd ones.
-        const motion = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "nullsrc=size=640x360:rate=60,geq=lum='128+50*sin(X/23+Y/37)+35*sin(X/9-Y/13)+20*sin(X/4.3+Y/6.1)':cb='128+40*sin(X/31-Y/17)':cr='128+40*sin(Y/29+X/41)',format=yuv420p", "-vf", "scroll=h=0.005:v=0.005", "-frames:v", "24", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "8", "-pix_fmt", "yuv420p", "-bf", "0", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709" });
+        // 60 fps, a still aperiodic texture (blurred noise, made once and repeated:
+        // a periodic pattern lets a wrong vector match a whole period away) in
+        // colour, scrolling diagonally (≈ −3.2, −1.8 px/frame: content moves up-left),
+        // near-lossless: interpolation from the even frames is checked against the
+        // odd ones, and tracking against the known motion.
+        const motion = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=60:d=1,noise=c0s=100:c0f=u:c1s=60:c1f=u:c2s=60:c2f=u,gblur=sigma=2.5,eq=contrast=3,loop=loop=-1:size=1:start=0", "-vf", "scroll=h=0.005:v=0.005", "-frames:v", "24", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "8", "-pix_fmt", "yuv420p", "-bf", "0", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709" });
         opts.addOptionPath("motion60", motion.addOutputFileArg("motion60.mkv"));
         // Seek fixture: 10 s at 30 fps, keyframe every 2 s, B-frames (frame-exact seeks
         // must decode from the previous keyframe through non-reference frames).
