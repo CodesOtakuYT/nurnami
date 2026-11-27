@@ -10,6 +10,8 @@
 const std = @import("std");
 /// Multi-track (layered video, mixed audio, free placement).
 pub const Project = @import("Project.zig");
+/// A project as a file (ZON), with moved media found again.
+pub const save = @import("save.zig");
 
 pub const SourceId = u32;
 
@@ -311,4 +313,5 @@ test "sources are shared by path" {
 
 test {
     _ = Project;
+    _ = save;
 }

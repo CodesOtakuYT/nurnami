@@ -308,6 +308,17 @@ next_id: ClipId = 1,
 camera: Camera = .{},
 /// Bumped by every change (views and playback rebuild on it).
 version: u64 = 0,
+/// The picture and the frame rate it's made at (exported at).
+settings: Settings = .{},
+
+pub const Settings = struct {
+    canvas: [2]u32 = .{ 1920, 1080 },
+    fps: u32 = 30,
+
+    pub fn valid(s: Settings) bool {
+        return s.canvas[0] >= 16 and s.canvas[1] >= 16 and s.canvas[0] <= 8192 and s.canvas[1] <= 8192 and s.fps >= 1 and s.fps <= 240;
+    }
+};
 
 const Snapshot = struct {
     tracks: []Track,
