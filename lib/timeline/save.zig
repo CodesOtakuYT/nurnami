@@ -34,8 +34,10 @@ const Saved = struct {
     sources: []const SavedSource = &.{},
     tracks: []const SavedTrack = &.{},
     camera: struct { xf: Project.Transform = .{}, keys: []const SavedKey = &.{} } = .{},
+    markers: []const SavedMarker = &.{},
     next_id: Project.ClipId = 1,
 };
+const SavedMarker = struct { t: i64, label: []const u8 = "", color: u8 = 0 };
 
 fn keysOut(a: std.mem.Allocator, k: Project.Keys) ![]SavedKey {
     const out = try a.alloc(SavedKey, k.n);
@@ -76,6 +78,11 @@ pub fn save(gpa: std.mem.Allocator, p: *const Project, path: []const u8) ![]u8 {
         .sources = sources,
         .tracks = tracks,
         .camera = .{ .xf = p.camera.xf, .keys = try keysOut(a, p.camera.keys) },
+        .markers = blk: {
+            const ms = try a.alloc(SavedMarker, p.markers.n);
+            for (ms, p.markers.slice()) |*o, *m| o.* = .{ .t = m.t, .label = m.name(), .color = m.color };
+            break :blk ms;
+        },
         .next_id = p.next_id,
     };
     var w: std.Io.Writer.Allocating = .init(gpa);
@@ -137,6 +144,10 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, path: []const u8, locate:
         try p.tracks.append(gpa, tr);
     }
     p.camera = .{ .xf = saved.camera.xf, .keys = try keysIn(saved.camera.keys) };
+    for (saved.markers) |m| {
+        if (m.t < 0) return error.BadClip;
+        _ = p.markers.put(Project.Marker.named(m.t, m.label, m.color), 0);
+    }
     p.next_id = saved.next_id;
     return p;
 }
@@ -204,4 +215,25 @@ test "a project saved and loaded: the same project; moved media found next to it
     var r = try load(gpa, bytes, "/elsewhere/x.nurnami", .{ .ctx = &dummy, .exists = None.exists }, &missing2);
     defer r.deinit();
     try std.testing.expectEqual(@as(usize, 1), missing2.items.len);
+}
+
+test "save: markers come back" {
+    const gpa = std.testing.allocator;
+    var p = Project.init(gpa);
+    defer p.deinit();
+    _ = p.markers.put(Project.Marker.named(3 * std.time.ns_per_s, "chorus", 4), 0);
+    const bytes = try save(gpa, &p, "/tmp/x.nurnami");
+    defer gpa.free(bytes);
+    var missing: std.ArrayList(Project.SourceId) = .empty;
+    defer missing.deinit(gpa);
+    var dummy: u8 = 0;
+    var q = try load(gpa, bytes, "/tmp/x.nurnami", .{ .ctx = &dummy, .exists = struct {
+        fn f(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+    }.f }, &missing);
+    defer q.deinit();
+    try std.testing.expectEqual(@as(u16, 1), q.markers.n);
+    try std.testing.expectEqualStrings("chorus", q.markers.items[0].name());
+    try std.testing.expectEqual(@as(u8, 4), q.markers.items[0].color);
 }

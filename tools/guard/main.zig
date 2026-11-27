@@ -29,6 +29,8 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("nurnami-guard: unreadable hook input\n", .{});
         return 0; // never block on our own failure
     };
+    arena_ = arena;
+    io_ = init.io;
     if (std.mem.eql(u8, args[1], "edit")) return guardEdit(parsed);
     if (std.mem.eql(u8, args[1], "stop")) return guardStop(arena, init, parsed);
     return 2;
@@ -67,6 +69,22 @@ fn refuse(comptime why: []const u8, args: anytype) u8 {
     return 2;
 }
 
+var arena_: std.mem.Allocator = undefined;
+var io_: std.Io = undefined;
+
+/// The file as committed (git show HEAD:<path>), or null (not in git).
+fn committed(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ?[]const u8 {
+    const spec = std.fmt.allocPrint(gpa, "HEAD:./{s}", .{std.fs.path.basename(path)}) catch return null;
+    const dir = std.fs.path.dirname(path) orelse ".";
+    var child = std.process.spawn(io, .{ .argv = &.{ "git", "-C", dir, "show", spec }, .stdout = .pipe, .stderr = .ignore }) catch return null;
+    var buf: [1 << 16]u8 = undefined;
+    var rd = child.stdout.?.reader(io, &buf);
+    const text = rd.interface.allocRemaining(gpa, .limited(64 << 20)) catch null;
+    const term = child.wait(io) catch return null;
+    if (term != .exited or term.exited != 0) return null;
+    return text;
+}
+
 fn guardEdit(v: std.json.Value) u8 {
     const tool = str(v, "tool_name") orelse return 0;
     const ti = (if (v == .object) v.object.get("tool_input") else null) orelse return 0;
@@ -101,7 +119,11 @@ fn guardEdit(v: std.json.Value) u8 {
             n += 1;
         };
     };
+    // Existing = committed: text not in the file's HEAD version is new work
+    // (this session's, uncommitted) and free to change.
+    const head = committed(arena_, io_, path);
     for (olds[0..n]) |o| {
+        if (head) |h| if (std.mem.indexOf(u8, h, o) == null) continue;
         if (hasTest(o)) return refuse("this edit changes existing test code in {s}", .{path});
         if (guarded(path) and o.len > 0) {
             // In a scenario file only appending is free: the replaced text must

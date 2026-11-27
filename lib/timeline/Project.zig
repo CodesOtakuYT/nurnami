@@ -96,6 +96,76 @@ pub const Key = struct {
     ease: Ease = .spline,
 };
 
+/// A named point on the timeline (a beat, a cue, a note to come back to).
+pub const Marker = struct {
+    /// Timeline time (ns).
+    t: i64,
+    label: [32]u8 = @splat(0),
+    /// One of the palette's colours (the interface picks the colours).
+    color: u8 = 0,
+
+    pub fn name(m: *const Marker) []const u8 {
+        return std.mem.sliceTo(&m.label, 0);
+    }
+
+    pub fn named(t: i64, text: []const u8, color: u8) Marker {
+        var m: Marker = .{ .t = t, .color = color };
+        const n = @min(text.len, m.label.len - 1);
+        @memcpy(m.label[0..n], text[0..n]);
+        return m;
+    }
+};
+
+/// The project's markers, by time (inline: snapshots copy them by value).
+pub const Markers = struct {
+    pub const max = 256;
+    n: u16 = 0,
+    items: [max]Marker = undefined,
+
+    pub fn slice(m: *const Markers) []const Marker {
+        return m.items[0..m.n];
+    }
+
+    /// The marker within `tol` of `t`, if any.
+    pub fn find(m: *const Markers, t: i64, tol: i64) ?usize {
+        for (m.slice(), 0..) |x, i| if (@abs(x.t - t) <= tol) return i;
+        return null;
+    }
+
+    /// Add (or replace the one within `tol`), kept in time order. False if full.
+    pub fn put(m: *Markers, x: Marker, tol: i64) bool {
+        if (m.find(x.t, tol)) |i| {
+            m.items[i] = x;
+            return true;
+        }
+        if (m.n == max) return false;
+        var i: usize = m.n;
+        while (i > 0 and m.items[i - 1].t > x.t) : (i -= 1) m.items[i] = m.items[i - 1];
+        m.items[i] = x;
+        m.n += 1;
+        return true;
+    }
+
+    pub fn remove(m: *Markers, i: usize) void {
+        std.mem.copyForwards(Marker, m.items[i .. m.n - 1], m.items[i + 1 .. m.n]);
+        m.n -= 1;
+    }
+
+    /// The first marker after `t` (dir > 0) or before it (dir < 0).
+    pub fn next(m: *const Markers, t: i64, dir: i32) ?Marker {
+        if (dir > 0) {
+            for (m.slice()) |x| if (x.t > t) return x;
+        } else {
+            var i: usize = m.n;
+            while (i > 0) {
+                i -= 1;
+                if (m.items[i].t < t) return m.items[i];
+            }
+        }
+        return null;
+    }
+};
+
 /// A clip's keyframes, by time (inline: clips stay plain values).
 pub const Keys = struct {
     pub const max = 16;
@@ -297,6 +367,8 @@ pub const Edit = union(enum) {
     set_keys: struct { clip: ClipId, keys: Keys },
     /// A text clip shows another text (an edit of its words or style).
     set_text: struct { clip: ClipId, source: SourceId },
+    /// The markers, all at once.
+    set_markers: Markers,
 };
 
 pub const Error = error{ OutOfRange, TooShort, UnknownSource, UnknownClip, Overlap, WrongKind, TrackNotEmpty, NothingToUndo, NothingToRedo } || std.mem.Allocator.Error;
@@ -308,6 +380,7 @@ undo_stack: std.ArrayList(Snapshot) = .empty,
 redo_stack: std.ArrayList(Snapshot) = .empty,
 next_id: ClipId = 1,
 camera: Camera = .{},
+markers: Markers = .{},
 /// Bumped by every change (views and playback rebuild on it).
 version: u64 = 0,
 /// The picture and the frame rate it's made at (exported at).
@@ -327,6 +400,7 @@ const Snapshot = struct {
     next_id: ClipId,
     camera: Camera,
     settings: Settings,
+    markers: Markers,
 
     fn free(s: Snapshot, gpa: std.mem.Allocator) void {
         for (s.tracks) |*t| t.clips.deinit(gpa);
@@ -371,6 +445,7 @@ pub fn clone(p: *const Project, gpa: std.mem.Allocator) !Project {
     q.next_id = p.next_id;
     q.camera = p.camera;
     q.settings = p.settings;
+    q.markers = p.markers;
     return q;
 }
 
@@ -468,6 +543,7 @@ fn restoreFrom(p: *Project, s: Snapshot) void {
     p.next_id = s.next_id;
     p.camera = s.camera;
     p.settings = s.settings;
+    p.markers = s.markers;
 }
 
 /// A clip and every clip linked to it.
@@ -517,7 +593,7 @@ fn snapshot(p: *const Project) !Snapshot {
         d.* = try t.clone(p.gpa);
         made += 1;
     }
-    return .{ .tracks = ts, .next_id = p.next_id, .camera = p.camera, .settings = p.settings };
+    return .{ .tracks = ts, .next_id = p.next_id, .camera = p.camera, .settings = p.settings, .markers = p.markers };
 }
 
 fn swap(p: *Project, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot), empty: Error) Error!void {
@@ -526,14 +602,8 @@ fn swap(p: *Project, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot
     try to.ensureUnusedCapacity(p.gpa, 1);
     try p.tracks.ensureTotalCapacity(p.gpa, from.items[from.items.len - 1].tracks.len);
     const now = try p.snapshot();
-    const snap = from.pop().?;
-    for (p.tracks.items) |*t| t.clips.deinit(p.gpa);
-    p.tracks.clearRetainingCapacity();
-    p.tracks.appendSliceAssumeCapacity(snap.tracks); // the clip lists move in
-    p.gpa.free(snap.tracks);
-    p.next_id = snap.next_id;
-    p.camera = snap.camera;
-    p.settings = snap.settings;
+    // The one restore (everything a snapshot holds comes back, markers too).
+    p.restoreFrom(from.pop().?);
     to.appendAssumeCapacity(now);
     p.version += 1;
 }
@@ -606,6 +676,10 @@ fn check(p: *const Project, e: Edit) Error!void {
             if (!x.xf.valid()) return error.OutOfRange;
         },
         .set_settings => |x| if (!x.valid()) return error.OutOfRange,
+        .set_markers => |x| for (x.slice(), 0..) |m, i| {
+            if (m.t < 0) return error.OutOfRange;
+            if (i > 0 and x.items[i - 1].t > m.t) return error.OutOfRange;
+        },
         .set_camera => |x| {
             if (!x.xf.valid()) return error.OutOfRange;
             for (x.keys.slice(), 0..) |k, i| {
@@ -686,6 +760,7 @@ fn change(p: *Project, e: Edit) !void {
         },
         .set_camera => |x| p.camera = x,
         .set_settings => |x| p.settings = x,
+        .set_markers => |x| p.markers = x,
         .set_keys => |x| {
             const w = p.find(x.clip).?;
             p.tracks.items[w.track].clips.items[w.index].keys = x.keys;
@@ -885,4 +960,24 @@ test "settings: an undoable edit" {
     try p.apply(.{ .set_camera = cam });
     try p.undo();
     try testing.expectEqual(@as(f32, 1), p.camera.xf.scale);
+}
+
+test "markers: in time order, replaced nearby, found either way, undone" {
+    const gpa = std.testing.allocator;
+    var p = Project.init(gpa);
+    defer p.deinit();
+    var m = p.markers;
+    try std.testing.expect(m.put(Marker.named(5 * s_, "drop", 1), 0));
+    try std.testing.expect(m.put(Marker.named(2 * s_, "intro", 0), 0));
+    try std.testing.expect(m.put(Marker.named(2 * s_ + 10, "intro!", 2), 100)); // replaces
+    try p.apply(.{ .set_markers = m });
+    try std.testing.expectEqual(@as(u16, 2), p.markers.n);
+    try std.testing.expectEqualStrings("intro!", p.markers.items[0].name());
+    try std.testing.expectEqual(@as(i64, 5 * s_), p.markers.next(3 * s_, 1).?.t);
+    try std.testing.expectEqual(@as(i64, 2 * s_ + 10), p.markers.next(3 * s_, -1).?.t);
+    try std.testing.expect(p.markers.next(6 * s_, 1) == null);
+    try p.undo();
+    try std.testing.expectEqual(@as(u16, 0), p.markers.n);
+    try p.redo();
+    try std.testing.expectEqual(@as(u16, 2), p.markers.n);
 }
