@@ -61,13 +61,13 @@ pub const Interaction = struct {
     focused: bool = false,
 };
 
-pub const Key = struct { keysym: u32, codepoint: u21, repeat: bool };
+pub const Key = struct { keysym: u32, codepoint: u21, repeat: bool, ctrl: bool = false, shift: bool = false, alt: bool = false };
 
 /// Pointer/keyboard input fed by the host between frames.
 pub const Input = union(enum) {
     motion: [2]f32,
     leave,
-    button: struct { pressed: bool },
+    button: struct { pressed: bool, ctrl: bool = false, shift: bool = false, alt: bool = false },
     scroll: f32,
     key: Key,
     /// A tablet tool: it is also the pointer (moves it, presses on contact), so every
@@ -185,6 +185,8 @@ pen_samples: std.ArrayList(Pen) = .empty,
 pen: ?Pen = null,
 /// Logical → pixel scale of the target.
 scale: f32 = 1,
+/// Modifiers held at the latest press (shift-click, alt-drag read them).
+mods: struct { ctrl: bool = false, shift: bool = false, alt: bool = false } = .{},
 size: [2]f32 = .{ 0, 0 },
 /// Frame time (monotonic ns) and counter.
 now: i64 = 0,
@@ -340,7 +342,10 @@ fn processInput(u: *Ui) void {
             u.pointer = null;
             u.hover = null;
         },
-        .button => |b| if (b.pressed) u.press() else u.release(),
+        .button => |b| if (b.pressed) {
+            u.mods = .{ .ctrl = b.ctrl, .shift = b.shift, .alt = b.alt };
+            u.press();
+        } else u.release(),
         .scroll => |s| u.scroll += s,
         .key => |k| u.routeKey(k),
         .pen => |p| {

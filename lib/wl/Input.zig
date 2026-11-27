@@ -15,9 +15,9 @@ const Tablet = @import("Tablet.zig");
 const sys = @import("sys");
 
 pub const Event = union(enum) {
-    key: struct { keysym: u32, codepoint: u21, pressed: bool, repeat: bool = false },
+    key: struct { keysym: u32, codepoint: u21, pressed: bool, repeat: bool = false, mods: Mods = .{} },
     pointer_motion: struct { surface: *c.struct_wl_surface, x: f32, y: f32 },
-    pointer_button: struct { button: u32, pressed: bool },
+    pointer_button: struct { button: u32, pressed: bool, mods: Mods = .{} },
     pointer_axis: struct { axis: u32, value: f32 },
     pointer_relative: struct { dx: f32, dy: f32 },
     focus: struct { surface: *c.struct_wl_surface, keyboard: bool, entered: bool },
@@ -129,6 +129,22 @@ pub fn setCursor(self: *Input, mgr: *c.struct_wp_cursor_shape_manager_v1, shape:
     self.cursor_shape = shape_v;
 }
 
+/// Modifiers held when a key was pressed.
+pub const Mods = struct {
+    ctrl: bool = false,
+    shift: bool = false,
+    alt: bool = false,
+};
+
+fn modsOf(st: *c.struct_xkb_state) Mods {
+    const on = struct {
+        fn f(s: *c.struct_xkb_state, name: [*:0]const u8) bool {
+            return c.xkb_state_mod_name_is_active(s, name, c.XKB_STATE_MODS_EFFECTIVE) > 0;
+        }
+    }.f;
+    return .{ .ctrl = on(st, c.XKB_MOD_NAME_CTRL), .shift = on(st, c.XKB_MOD_NAME_SHIFT), .alt = on(st, c.XKB_MOD_NAME_ALT) };
+}
+
 /// `cursor_shape` value meaning "no cursor" (not a protocol shape).
 const hidden_cursor = std.math.maxInt(u32);
 
@@ -142,6 +158,7 @@ pub fn tick(self: *Input, now: i64) void {
         .codepoint = @intCast(c.xkb_state_key_get_utf32(st, h.code)),
         .pressed = true,
         .repeat = true,
+        .mods = modsOf(st),
     } });
 }
 
@@ -213,6 +230,7 @@ const keyboard_l = listener.fill(c.struct_wl_keyboard_listener, struct {
             .keysym = c.xkb_state_key_get_one_sym(st, code),
             .codepoint = @intCast(c.xkb_state_key_get_utf32(st, code)),
             .pressed = pressed,
+            .mods = modsOf(st),
         } });
         if (pressed and self.repeat_rate > 0 and c.xkb_keymap_key_repeats(self.keymap, code) != 0) {
             self.held = .{ .code = code, .next_ns = sys.time.monotonicNs() + @as(i64, self.repeat_delay_ms) * std.time.ns_per_ms };
@@ -245,7 +263,9 @@ const pointer_l = listener.fill(c.struct_wl_pointer_listener, struct {
         if (self.pointer_surface) |s| self.push(.{ .pointer_motion = .{ .surface = s, .x = fixed(x), .y = fixed(y) } });
     }
     pub fn button(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: u32, b: u32, state: u32) callconv(.c) void {
-        from(data).push(.{ .pointer_button = .{ .button = b, .pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED } });
+        const self = from(data);
+        // The keyboard's modifiers at the press (shift-click, alt-drag).
+        self.push(.{ .pointer_button = .{ .button = b, .pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED, .mods = if (self.state) |st| modsOf(st) else .{} } });
     }
     pub fn axis(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, a: u32, v: c.wl_fixed_t) callconv(.c) void {
         from(data).push(.{ .pointer_axis = .{ .axis = a, .value = fixed(v) } });

@@ -31,6 +31,8 @@ pub const Action = union(enum) {
     /// Timeline fraction.
     seek_to: f32,
     toggle_loop,
+    /// Timeline zoom: ×factor about the playhead; 0 = fit the project.
+    zoom: f32,
     edit: editor.ProjectSession.Op,
     quit,
 };
@@ -185,6 +187,15 @@ fn actOrFail(a: *App, action: Action) !void {
             a.loop = !a.loop;
             try p.setLooping(a.loop);
             a.toastf(if (a.loop) icons.repeat else icons.@"repeat-off", "{s}", .{if (a.loop) "Loop on" else "Loop off"});
+        },
+        .zoom => |k| if (k == 0) {
+            a.view.fit = true;
+        } else {
+            a.view.fit = false;
+            const head = a.session.playhead();
+            const hx = @as(f64, @floatFromInt(head - a.view.start)) / a.view.ns_per_px;
+            a.view.ns_per_px = std.math.clamp(a.view.ns_per_px / k, 1e5, 1e10);
+            a.view.start = @max(0, head - @as(i64, @intFromFloat(hx * a.view.ns_per_px)));
         },
         .edit => |op| try a.session.apply(op),
         .quit => a.quit = true,

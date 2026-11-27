@@ -18,17 +18,31 @@ pub const Note = Session.Note;
 pub const Host = Session.Host;
 
 pub const Op = union(enum) {
-    /// Cut the selected clip at the playhead, else every clip under it.
+    /// Cut the selected clips (and their linked partners) at the playhead, else
+    /// every clip under it.
     split,
-    /// Delete the selected clip (`ripple`: its track's later clips close the gap).
+    /// Delete the selection (`ripple`: their tracks' later clips close the gaps).
     remove: struct { ripple: bool = false },
+    copy,
+    cut,
+    /// What was copied, at the playhead (each clip on its track if free there,
+    /// else one with room, else a new one).
+    paste,
+    /// The selection again, right after itself.
+    duplicate,
+    /// The selection (with links) earlier / later by frames.
+    nudge: i32,
+    toggle_select: Project.ClipId,
+    select_all,
+    toggle_snap,
     /// The selected clip starts / ends at the frame on screen.
     trim_in,
     trim_out,
-    /// Move / trim a clip (from the timeline view's drags).
-    move: struct { clip: Project.ClipId, track: usize, at: i64 },
-    set_in: struct { clip: Project.ClipId, in: i64 },
-    set_out: struct { clip: Project.ClipId, out: i64 },
+    /// Move / trim a clip (from the timeline view's drags): the selection and
+    /// links move by the same amount, linked clips trim alike — unless `alone`.
+    move: struct { clip: Project.ClipId, track: usize, at: i64, alone: bool = false },
+    set_in: struct { clip: Project.ClipId, in: i64, alone: bool = false },
+    set_out: struct { clip: Project.ClipId, out: i64, alone: bool = false },
     add_track: Project.Kind,
     /// A whole file at timeline time `at`: its video on the first video track with
     /// room there (a new one on top if none), its audio likewise.
@@ -57,7 +71,14 @@ thumbs: std.ArrayList(?*media.Thumbnails) = .empty,
 sizes: std.ArrayList([2]u32) = .empty,
 /// Each source's audio on the GPU (null without audio): the timeline's waveforms now, more processing later.
 waves: std.ArrayList(?*media.GpuAudio) = .empty,
+/// The primary selected clip (the inspector's, the handles'), and the whole
+/// selection (it included).
 selected: ?Project.ClipId = null,
+sel: std.ArrayList(Project.ClipId) = .empty,
+clipboard: std.ArrayList(Copied) = .empty,
+/// Drags snap to the playhead and clip edges.
+snap: bool = true,
+next_link: u64 = 1 << 40,
 canvas: [2]u32,
 /// Audio clips' waveforms, drawn on the GPU (GpuAudio.recordDraw) into an image
 /// per clip; the timeline asks for them each frame (`wantWave`), `renderWaves`
@@ -93,11 +114,13 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
         const info = try media.tracks.probe(gpa, f);
         const src = try p.addSource(.{ .path = f, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
         try sizes.append(gpa, info.size);
+        // A file's video and audio, linked.
+        const link: u64 = (@as(u64, 1) << 39) + src;
         if (info.has_video) {
             if (canvas == null) canvas = info.size;
-            try p.apply(.{ .place = .{ .track = 0, .source = src, .in = 0, .out = info.duration, .at = at } });
+            try p.apply(.{ .place = .{ .track = 0, .source = src, .in = 0, .out = info.duration, .at = at, .link = link } });
         }
-        if (info.has_audio) try p.apply(.{ .place = .{ .track = 1, .source = src, .in = 0, .out = info.duration, .at = at } });
+        if (info.has_audio) try p.apply(.{ .place = .{ .track = 1, .source = src, .in = 0, .out = info.duration, .at = at, .link = link } });
         at += info.duration;
     }
     p.clearHistory(); // the starting point isn't undoable
@@ -224,6 +247,8 @@ pub fn deinit(s: *ProjectSession) void {
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
     s.thumbs.deinit(s.gpa);
     s.sizes.deinit(s.gpa);
+    s.sel.deinit(s.gpa);
+    s.clipboard.deinit(s.gpa);
     for (s.waves.items) |x| if (x) |wv| wv.destroy();
     s.waves.deinit(s.gpa);
     // The GPU is idle by now (the caller's window went first).
@@ -320,84 +345,237 @@ pub fn frameNs(s: *const ProjectSession) i64 {
     return if (f > 0) f else std.time.ns_per_s / 30;
 }
 
+pub const Copied = struct {
+    track: usize,
+    source: Project.SourceId,
+    in: i64,
+    out: i64,
+    /// Offset from the earliest copied clip.
+    at: i64,
+    xf: Project.Transform,
+    link: u64,
+};
+
+pub fn isSelected(s: *const ProjectSession, id: Project.ClipId) bool {
+    return std.mem.indexOfScalar(Project.ClipId, s.sel.items, id) != null;
+}
+
+fn setSelection(s: *ProjectSession, ids: []const Project.ClipId) void {
+    s.sel.clearRetainingCapacity();
+    s.sel.appendSlice(s.gpa, ids) catch {};
+    s.selected = if (ids.len > 0) ids[0] else null;
+}
+
+/// The clips an edit of `ids` touches: them and, unless `alone`, their linked
+/// partners; each once, clips gone skipped.
+fn expand(s: *ProjectSession, ids: []const Project.ClipId, alone: bool) ![]Project.ClipId {
+    var out: std.ArrayList(Project.ClipId) = .empty;
+    errdefer out.deinit(s.gpa);
+    for (ids) |id| {
+        if (s.project.clip(id) == null) continue;
+        if (alone) {
+            if (std.mem.indexOfScalar(Project.ClipId, out.items, id) == null) try out.append(s.gpa, id);
+            continue;
+        }
+        const g = try s.project.group(s.gpa, id);
+        defer s.gpa.free(g);
+        for (g) |x| if (std.mem.indexOfScalar(Project.ClipId, out.items, x) == null) try out.append(s.gpa, x);
+    }
+    return out.toOwnedSlice(s.gpa);
+}
+
+fn newLink(s: *ProjectSession) u64 {
+    s.next_link += 1;
+    return s.next_link;
+}
+
 pub fn apply(s: *ProjectSession, op: Op) !void {
     const p = &s.project;
+    const gpa = s.gpa;
     const head = s.playhead();
     switch (op) {
         .split => {
-            var n: usize = 0;
-            if (s.selected) |id| {
-                const c = p.clip(id) orelse return;
-                if (head <= c.at or head >= c.end()) return s.sayf(.refused, "The playhead isn't on the selected clip", .{});
-                try p.apply(.{ .split = .{ .clip = id, .at = head } });
-                n = 1;
+            var ids: []Project.ClipId = undefined;
+            if (s.sel.items.len > 0) {
+                ids = try s.expand(s.sel.items, false);
             } else {
-                // Every clip under the playhead (all tracks): ids first, the edits
-                // change the lists.
-                var ids: std.ArrayList(Project.ClipId) = .empty;
-                defer ids.deinit(s.gpa);
-                for (p.tracks.items) |*t| if (t.clipAt(head)) |i| {
-                    const c = t.clips.items[i];
-                    if (head - c.at >= Project.min_clip and c.end() - head >= Project.min_clip) try ids.append(s.gpa, c.id);
-                };
-                for (ids.items) |id| try p.apply(.{ .split = .{ .clip = id, .at = head } });
-                n = ids.items.len;
+                var under: std.ArrayList(Project.ClipId) = .empty;
+                for (p.tracks.items) |*t| if (t.clipAt(head)) |i| try under.append(gpa, t.clips.items[i].id);
+                ids = try under.toOwnedSlice(gpa);
             }
-            if (n == 0) return s.sayf(.refused, "Nothing under the playhead to split", .{});
+            defer gpa.free(ids);
+            // Those the playhead is inside; linked right parts share a new link.
+            var edits: std.ArrayList(Project.Edit) = .empty;
+            defer edits.deinit(gpa);
+            var links: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+            defer links.deinit(gpa);
+            for (ids) |id| {
+                const c = p.clip(id).?;
+                if (head - c.at < Project.min_clip or c.end() - head < Project.min_clip) continue;
+                var right: u64 = 0;
+                if (c.link != 0) {
+                    const g = try links.getOrPut(gpa, c.link);
+                    if (!g.found_existing) g.value_ptr.* = s.newLink();
+                    right = g.value_ptr.*;
+                }
+                try edits.append(gpa, .{ .split = .{ .clip = id, .at = head, .right_link = right } });
+            }
+            if (edits.items.len == 0) return s.sayf(.refused, "Nothing under the playhead to split", .{});
+            try p.applyAll(edits.items);
             try s.sync(head);
-            s.sayf(.split, "Split {d} clip{s}", .{ n, if (n == 1) "" else "s" });
+            s.sayf(.split, "Split {d} clip{s}", .{ edits.items.len, if (edits.items.len == 1) "" else "s" });
         },
         .remove => |r| {
-            const id = s.selected orelse return s.sayf(.refused, "Select a clip first", .{});
-            try p.apply(.{ .remove = .{ .clip = id, .ripple = r.ripple } });
-            s.selected = null;
+            if (s.sel.items.len == 0) return s.sayf(.refused, "Select a clip first", .{});
+            const ids = try s.expand(s.sel.items, false);
+            defer gpa.free(ids);
+            var edits: std.ArrayList(Project.Edit) = .empty;
+            defer edits.deinit(gpa);
+            for (ids) |id| try edits.append(gpa, .{ .remove = .{ .clip = id, .ripple = r.ripple } });
+            try p.applyAll(edits.items);
+            s.setSelection(&.{});
             try s.sync(head);
-            s.sayf(.removed, "Clip removed{s}", .{if (r.ripple) " (rippled)" else ""});
+            s.sayf(.removed, "Removed {d} clip{s}{s}", .{ ids.len, if (ids.len == 1) "" else "s", if (r.ripple) ", gaps closed" else "" });
+        },
+        .copy, .cut => {
+            if (s.sel.items.len == 0) return s.sayf(.refused, "Select a clip first", .{});
+            const ids = try s.expand(s.sel.items, false);
+            defer gpa.free(ids);
+            s.clipboard.clearRetainingCapacity();
+            var first: i64 = std.math.maxInt(i64);
+            for (ids) |id| first = @min(first, p.clip(id).?.at);
+            for (ids) |id| {
+                const c = p.clip(id).?;
+                try s.clipboard.append(gpa, .{ .track = p.find(id).?.track, .source = c.source, .in = c.in, .out = c.out, .at = c.at - first, .xf = c.xf, .link = c.link });
+            }
+            if (op == .cut) {
+                var edits: std.ArrayList(Project.Edit) = .empty;
+                defer edits.deinit(gpa);
+                for (ids) |id| try edits.append(gpa, .{ .remove = .{ .clip = id } });
+                try p.applyAll(edits.items);
+                s.setSelection(&.{});
+                try s.sync(head);
+            }
+            s.sayf(.nothing, "{s} {d} clip{s}", .{ if (op == .cut) "Cut" else "Copied", ids.len, if (ids.len == 1) "" else "s" });
+        },
+        .paste => try s.pasteAt(head, "Pasted"),
+        .duplicate => {
+            if (s.sel.items.len == 0) return s.sayf(.refused, "Select a clip first", .{});
+            try s.apply(.copy);
+            var end: i64 = 0;
+            for (s.clipboard.items) |c| end = @max(end, c.at + (c.out - c.in));
+            var first: i64 = std.math.maxInt(i64);
+            for (s.sel.items) |id| if (p.clip(id)) |c| {
+                first = @min(first, c.at);
+            };
+            try s.pasteAt(first + end, "Duplicated");
+        },
+        .nudge => |n| {
+            if (s.sel.items.len == 0) return;
+            const ids = try s.expand(s.sel.items, false);
+            defer gpa.free(ids);
+            const d = n * s.frameNs();
+            var edits: std.ArrayList(Project.Edit) = .empty;
+            defer edits.deinit(gpa);
+            // Moving later: the latest first (so clips don't collide with each other).
+            std.mem.sort(Project.ClipId, ids, ProjectAt{ .p = p, .later_first = d > 0 }, ProjectAt.less);
+            for (ids) |id| {
+                const c = p.clip(id).?;
+                try edits.append(gpa, .{ .move = .{ .clip = id, .track = p.find(id).?.track, .at = c.at + d } });
+            }
+            p.applyAll(edits.items) catch |e| return s.refused(e);
+            try s.sync(head);
+        },
+        .toggle_select => |id| {
+            if (std.mem.indexOfScalar(Project.ClipId, s.sel.items, id)) |i| {
+                _ = s.sel.orderedRemove(i);
+                if (s.selected == id) s.selected = if (s.sel.items.len > 0) s.sel.items[0] else null;
+            } else {
+                try s.sel.append(gpa, id);
+                s.selected = id;
+            }
+        },
+        .select_all => {
+            s.sel.clearRetainingCapacity();
+            for (p.tracks.items) |*t| for (t.clips.items) |c| try s.sel.append(gpa, c.id);
+            s.selected = if (s.sel.items.len > 0) s.sel.items[0] else null;
+            s.sayf(.nothing, "Selected all {d} clips", .{s.sel.items.len});
+        },
+        .toggle_snap => {
+            s.snap = !s.snap;
+            s.sayf(.nothing, "Snapping {s}", .{if (s.snap) "on" else "off"});
         },
         .trim_in, .trim_out => {
             const id = s.selected orelse return s.sayf(.refused, "Select a clip first", .{});
             const c = p.clip(id) orelse return;
             if (head < c.at or head >= c.end()) return s.sayf(.refused, "The playhead isn't on the selected clip", .{});
             if (op == .trim_in) {
-                try p.apply(.{ .trim_in = .{ .clip = id, .in = c.sourceAt(head) } });
-            } else try p.apply(.{ .trim_out = .{ .clip = id, .out = c.sourceAt(head) + @divTrunc(s.frameNs(), 2) } });
-            try s.sync(head);
-            s.sayf(if (op == .trim_in) .trimmed_in else .trimmed_out, "{s}", .{if (op == .trim_in) "Clip starts here" else "Clip ends here"});
+                try s.apply(.{ .set_in = .{ .clip = id, .in = c.sourceAt(head) } });
+            } else try s.apply(.{ .set_out = .{ .clip = id, .out = c.sourceAt(head) + @divTrunc(s.frameNs(), 2) } });
         },
         .move => |m| {
-            p.apply(.{ .move = .{ .clip = m.clip, .track = m.track, .at = @max(0, m.at) } }) catch |e| return s.refused(e);
+            const c = p.clip(m.clip) orelse return;
+            const d = @max(0, m.at) - c.at;
+            const others = try s.expand(if (s.isSelected(m.clip)) s.sel.items else &.{m.clip}, m.alone);
+            defer gpa.free(others);
+            var edits: std.ArrayList(Project.Edit) = .empty;
+            defer edits.deinit(gpa);
+            std.mem.sort(Project.ClipId, others, ProjectAt{ .p = p, .later_first = d > 0 }, ProjectAt.less);
+            for (others) |id| {
+                const o = p.clip(id).?;
+                const tr = if (id == m.clip) m.track else p.find(id).?.track;
+                try edits.append(gpa, .{ .move = .{ .clip = id, .track = tr, .at = o.at + d } });
+            }
+            p.applyAll(edits.items) catch |e| return s.refused(e);
             try s.sync(head);
-            s.sayf(.moved, "Clip moved", .{});
+            s.sayf(.moved, "Moved {d} clip{s}", .{ others.len, if (others.len == 1) "" else "s" });
         },
-        .set_in => |x| {
-            p.apply(.{ .trim_in = .{ .clip = x.clip, .in = x.in } }) catch |e| return s.refused(e);
+        .set_in, .set_out => {
+            const id = switch (op) {
+                .set_in => |x| x.clip,
+                .set_out => |x| x.clip,
+                else => unreachable,
+            };
+            const alone = switch (op) {
+                .set_in => |x| x.alone,
+                .set_out => |x| x.alone,
+                else => unreachable,
+            };
+            const c = p.clip(id) orelse return;
+            const ids = try s.expand(&.{id}, alone);
+            defer gpa.free(ids);
+            var edits: std.ArrayList(Project.Edit) = .empty;
+            defer edits.deinit(gpa);
+            for (ids) |x| {
+                const o = p.clip(x).?;
+                try edits.append(gpa, switch (op) {
+                    .set_in => |t| .{ .trim_in = .{ .clip = x, .in = o.in + (t.in - c.in) } },
+                    .set_out => |t| .{ .trim_out = .{ .clip = x, .out = o.out + (t.out - c.out) } },
+                    else => unreachable,
+                });
+            }
+            p.applyAll(edits.items) catch |e| return s.refused(e);
             try s.sync(head);
-            s.sayf(.trimmed_in, "Clip trimmed", .{});
-        },
-        .set_out => |x| {
-            p.apply(.{ .trim_out = .{ .clip = x.clip, .out = x.out } }) catch |e| return s.refused(e);
-            try s.sync(head);
-            s.sayf(.trimmed_out, "Clip trimmed", .{});
-        },
-        .add_track => |k| {
-            try p.apply(.{ .add_track = k });
-            try s.sync(head);
-            s.sayf(.nothing, "{s} track added", .{if (k == .video) "Video" else "Audio"});
+            s.sayf(if (op == .set_in) .trimmed_in else .trimmed_out, "Trimmed", .{});
         },
         .place => |x| {
             const src = p.sources.items[x.source];
             const len = src.duration;
-            var placed: usize = 0;
+            const link = s.newLink();
+            var edits: std.ArrayList(Project.Edit) = .empty;
+            defer edits.deinit(gpa);
+            var placed_video: ?usize = null;
             inline for (.{ Project.Kind.video, Project.Kind.audio }) |k| if (if (k == .video) src.has_video else src.has_audio) {
                 const ti = s.trackWithRoom(k, x.at, len) orelse blk: {
                     try p.apply(.{ .add_track = k });
                     break :blk p.tracks.items.len - 1;
                 };
-                try p.apply(.{ .place = .{ .track = ti, .source = x.source, .in = 0, .out = len, .at = x.at } });
-                if (k == .video) s.selected = p.tracks.items[ti].clips.items[p.tracks.items[ti].clipAt(x.at).?].id;
-                placed += 1;
+                if (k == .video) placed_video = ti;
+                try edits.append(gpa, .{ .place = .{ .track = ti, .source = x.source, .in = 0, .out = len, .at = x.at, .link = link } });
             };
-            if (placed == 0) return s.sayf(.refused, "Nothing to place", .{});
+            if (edits.items.len == 0) return s.sayf(.refused, "Nothing to place", .{});
+            try p.applyAll(edits.items);
+            if (placed_video) |ti| s.setSelection(&.{p.tracks.items[ti].clips.items[p.tracks.items[ti].clipAt(x.at).?].id});
             try s.sync(head);
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
@@ -411,30 +589,102 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             p.apply(.{ .set_gain = .{ .track = x.track, .gain = x.gain } }) catch |e| return s.refused(e);
             try s.sync(head);
         },
+        .add_track => |k| {
+            try p.apply(.{ .add_track = k });
+            try s.sync(head);
+            s.sayf(.nothing, "{s} track added", .{if (k == .video) "Video" else "Audio"});
+        },
         .toggle_mute => |i| {
             if (i >= p.tracks.items.len) return;
             try p.apply(.{ .set_muted = .{ .track = i, .muted = !p.tracks.items[i].muted } });
             try s.sync(head);
         },
-        .undo => {
-            p.undo() catch return s.sayf(.nothing, "Nothing to undo", .{});
+        .undo, .redo => {
+            (if (op == .undo) p.undo() else p.redo()) catch return s.sayf(.nothing, "Nothing to {s}", .{if (op == .undo) "undo" else "redo"});
+            // Drop selected clips that no longer exist.
+            var i: usize = 0;
+            while (i < s.sel.items.len) {
+                if (p.clip(s.sel.items[i]) == null) _ = s.sel.orderedRemove(i) else i += 1;
+            }
             if (s.selected) |id| if (p.clip(id) == null) {
-                s.selected = null;
+                s.selected = if (s.sel.items.len > 0) s.sel.items[0] else null;
             };
             try s.sync(head);
-            s.sayf(.undone, "Undone", .{});
+            s.sayf(if (op == .undo) .undone else .redone, "{s}", .{if (op == .undo) "Undone" else "Redone"});
         },
-        .redo => {
-            p.redo() catch return s.sayf(.nothing, "Nothing to redo", .{});
-            if (s.selected) |id| if (p.clip(id) == null) {
-                s.selected = null;
-            };
-            try s.sync(head);
-            s.sayf(.redone, "Redone", .{});
-        },
-        .select => |id| s.selected = id,
+        .select => |id| if (id) |x| s.setSelection(&.{x}) else s.setSelection(&.{}),
         .seek => |sk| try s.player.seek(sk.t, if (sk.scrub) .scrub else .exact),
     }
+}
+
+/// Sorting clips by time (latest first when moving later).
+const ProjectAt = struct {
+    p: *const Project,
+    later_first: bool,
+    fn less(c: ProjectAt, a: Project.ClipId, b: Project.ClipId) bool {
+        const x = c.p.clip(a).?.at;
+        const y = c.p.clip(b).?.at;
+        return if (c.later_first) x > y else x < y;
+    }
+};
+
+/// The clipboard at timeline time `at`: each clip on its own track if that's
+/// free (and the right kind), else the first with room, else a new track; links
+/// renewed (pasted pairs stay linked to each other only). One undo step.
+fn pasteAt(s: *ProjectSession, at: i64, verb: []const u8) !void {
+    const p = &s.project;
+    const gpa = s.gpa;
+    if (s.clipboard.items.len == 0) return s.sayf(.refused, "Nothing to paste", .{});
+    var links: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer links.deinit(gpa);
+    var edits: std.ArrayList(Project.Edit) = .empty;
+    defer edits.deinit(gpa);
+    // Clips placed by this paste, per track (so the paste's own clips count as
+    // taken when choosing tracks for the rest).
+    var taken: std.ArrayList(struct { track: usize, at: i64, len: i64 }) = .empty;
+    defer taken.deinit(gpa);
+    for (s.clipboard.items) |c| {
+        const kind: Project.Kind = if (c.track < p.tracks.items.len) p.tracks.items[c.track].kind else if (p.sources.items[c.source].has_video) .video else .audio;
+        const t0 = at + c.at;
+        const len = c.out - c.in;
+        const free = struct {
+            fn f(pp: *const Project, tk: []const @TypeOf(taken.items[0]), ti: usize, a0: i64, l: i64) bool {
+                const t = &pp.tracks.items[ti];
+                for (t.clips.items) |o| if (a0 < o.end() and o.at < a0 + l) return false;
+                for (tk) |o| if (o.track == ti and a0 < o.at + o.len and o.at < a0 + l) return false;
+                return true;
+            }
+        }.f;
+        var ti: ?usize = null;
+        if (c.track < p.tracks.items.len and p.tracks.items[c.track].kind == kind and free(p, taken.items, c.track, t0, len)) ti = c.track;
+        if (ti == null) for (p.tracks.items, 0..) |t, i| {
+            if (t.kind == kind and free(p, taken.items, i, t0, len)) {
+                ti = i;
+                break;
+            }
+        };
+        if (ti == null) {
+            try p.apply(.{ .add_track = kind });
+            ti = p.tracks.items.len - 1;
+        }
+        var link: u64 = 0;
+        if (c.link != 0) {
+            const g = try links.getOrPut(gpa, c.link);
+            if (!g.found_existing) g.value_ptr.* = s.newLink();
+            link = g.value_ptr.*;
+        }
+        try taken.append(gpa, .{ .track = ti.?, .at = t0, .len = len });
+        try edits.append(gpa, .{ .place = .{ .track = ti.?, .source = c.source, .in = c.in, .out = c.out, .at = t0, .xf = c.xf, .link = link } });
+    }
+    const first_new = p.next_id;
+    p.applyAll(edits.items) catch |e| return s.refused(e);
+    // The pasted clips become the selection.
+    s.sel.clearRetainingCapacity();
+    var id = first_new;
+    while (id < p.next_id) : (id += 1) if (p.clip(id) != null) try s.sel.append(gpa, id);
+    s.selected = if (s.sel.items.len > 0) s.sel.items[0] else null;
+    try s.sync(s.playhead());
+    s.sayf(.moved, "{s} {d} clip{s}", .{ verb, edits.items.len, if (edits.items.len == 1) "" else "s" });
 }
 
 /// The first track of `kind` free over [at, at+len).

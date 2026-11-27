@@ -47,9 +47,9 @@ pub fn input(ctx: *anyopaque, e: scene.Event) void {
     switch (e) {
         .pointer_motion => |m| a.ui.feed(.{ .motion = .{ m.tx, m.ty } }),
         .pointer_leave => a.ui.feed(.leave),
-        .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed } }),
+        .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
         .pointer_axis => |ax| if (ax.axis == 0) a.ui.feed(.{ .scroll = ax.value }),
-        .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat } }),
+        .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
         else => {},
     }
 }
@@ -77,7 +77,7 @@ pub fn update(a: *App) void {
 fn content(u: *Ui, a: *App) void {
     const root = u.box(M.init().fillMaxSize(), .{});
     defer root.end();
-    for (u.keys()) |k| if (keymap(k.keysym, k.repeat)) |act| a.act(act);
+    for (u.keys()) |k| if (keymap(k)) |act| a.act(act);
     a.dock.ui(u, M.init(), .{ .ctx = a, .label = panelLabel, .content = panelContent });
     toast(u, a);
 }
@@ -161,7 +161,10 @@ fn preview(u: *Ui, a: *App) void {
     // topmost visible video clip there, as composited at the playhead.
     if (area.interaction.began) if (a.player().placement()) |place| {
         const at: [2]f32 = .{ area.interaction.rect.x + area.interaction.pointer[0], area.interaction.rect.y + area.interaction.pointer[1] };
-        a.act(.{ .edit = .{ .select = clipUnder(s, place, at) } });
+        const hit = clipUnder(s, place, at);
+        if (u.mods.shift) {
+            if (hit) |h| a.act(.{ .edit = .{ .toggle_select = h } });
+        } else a.act(.{ .edit = .{ .select = hit } });
     };
     const id = s.selected orelse return;
     const c = s.project.clip(id) orelse return;
@@ -388,9 +391,14 @@ fn panel(u: *Ui, a: *App) void {
         if (w.iconButton(u, icons.scissors, tip(o, "Split at the playhead: the selected clip, else all under it (B)")).clicked) a.act(.{ .edit = .split });
         if (w.iconButton(u, icons.@"arrow-right-to-line", tip(o, "Selected clip starts here (I)")).clicked) a.act(.{ .edit = .trim_in });
         if (w.iconButton(u, icons.@"arrow-left-to-line", tip(o, "Selected clip ends here (O)")).clicked) a.act(.{ .edit = .trim_out });
-        if (w.iconButton(u, icons.trash, tip(o, "Remove the selected clip (Delete; Backspace: close the gap)")).clicked) a.act(.{ .edit = .{ .remove = .{} } });
-        if (w.iconButton(u, icons.undo, tip(o, "Undo (Z)")).clicked) a.act(.{ .edit = .undo });
-        if (w.iconButton(u, icons.redo, tip(o, "Redo (Y)")).clicked) a.act(.{ .edit = .redo });
+        if (w.iconButton(u, icons.trash, tip(o, "Remove the selection (Delete; Shift+Delete: close the gap)")).clicked) a.act(.{ .edit = .{ .remove = .{} } });
+        if (w.iconButton(u, icons.copy, tip(o, "Copy (Ctrl+C)")).clicked) a.act(.{ .edit = .copy });
+        if (w.iconButton(u, icons.@"clipboard-copy", tip(o, "Cut (Ctrl+X)")).clicked) a.act(.{ .edit = .cut });
+        if (w.iconButton(u, icons.@"clipboard-paste", tip(o, "Paste at the playhead (Ctrl+V)")).clicked) a.act(.{ .edit = .paste });
+        if (w.iconButton(u, icons.@"copy-plus", tip(o, "Duplicate after itself (Ctrl+D)")).clicked) a.act(.{ .edit = .duplicate });
+        if (w.iconButton(u, icons.magnet, .{ .size = 34, .icon_size = 18, .tint = if (s.snap) u.theme.colors.primary else null, .tooltip = "Snapping (S)" }).clicked) a.act(.{ .edit = .toggle_snap });
+        if (w.iconButton(u, icons.undo, tip(o, "Undo (Ctrl+Z)")).clicked) a.act(.{ .edit = .undo });
+        if (w.iconButton(u, icons.redo, tip(o, "Redo (Ctrl+Shift+Z)")).clicked) a.act(.{ .edit = .redo });
         if (w.textButton(u, "Video track", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
         if (w.textButton(u, "Audio track", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
     }
@@ -444,33 +452,66 @@ fn toast(u: *Ui, a: *App) void {
     _ = u.text(.{}, a.toast.buf[0..a.toast.len], .{});
 }
 
-pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
-    return switch (keysym) {
-        ' ', 'k' => if (repeat) null else .toggle_pause,
+/// Keys: Space play · , . or ←/→ frame · Shift+←/→ 1 s · J/L 5 s · Home/End ·
+/// B split · I/O trim · Delete remove (Shift: close the gap) · Ctrl+C/X/V copy,
+/// cut, paste · Ctrl+D duplicate · Ctrl+A select all · Esc deselect · Alt+←/→
+/// nudge a frame · Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y undo, redo · Ctrl+= / Ctrl+− /
+/// Ctrl+0 zoom · S snapping · Shift+L loop · Q quit.
+pub fn keymap(k: Ui.Key) ?App.Action {
+    const rep = k.repeat;
+    if (k.ctrl) return switch (k.keysym) {
+        'c', 'C' => if (rep) null else .{ .edit = .copy },
+        'x', 'X' => if (rep) null else .{ .edit = .cut },
+        'v', 'V' => if (rep) null else .{ .edit = .paste },
+        'd', 'D' => if (rep) null else .{ .edit = .duplicate },
+        'a', 'A' => if (rep) null else .{ .edit = .select_all },
+        'z' => .{ .edit = .undo },
+        'Z' => .{ .edit = .redo }, // Ctrl+Shift+Z
+        'y', 'Y' => .{ .edit = .redo },
+        '=', '+' => .{ .zoom = 1.5 },
+        '-', '_' => .{ .zoom = 1.0 / 1.5 },
+        '0' => if (rep) null else .{ .zoom = 0 },
+        else => null,
+    };
+    if (k.alt) return switch (k.keysym) {
+        0xff51 => .{ .edit = .{ .nudge = -1 } }, // Left
+        0xff53 => .{ .edit = .{ .nudge = 1 } }, // Right
+        else => null,
+    };
+    return switch (k.keysym) {
+        ' ', 'k' => if (rep) null else .toggle_pause,
         ',' => .{ .frame_step = -1 },
         '.' => .{ .frame_step = 1 },
-        0xff51 => .{ .seek_by_s = -1 }, // Left
-        0xff53 => .{ .seek_by_s = 1 }, // Right
+        0xff51 => if (k.shift) .{ .seek_by_s = -1 } else .{ .frame_step = -1 }, // Left
+        0xff53 => if (k.shift) .{ .seek_by_s = 1 } else .{ .frame_step = 1 }, // Right
         'j' => .{ .seek_by_s = -5 },
         'l' => .{ .seek_by_s = 5 },
         0xff50 => .{ .seek_to = 0 }, // Home
         0xff57 => .{ .seek_to = 0.9999 }, // End
-        'L' => if (repeat) null else .toggle_loop, // Shift+L
-        'b' => if (repeat) null else .{ .edit = .split },
-        'i' => if (repeat) null else .{ .edit = .trim_in },
-        'o' => if (repeat) null else .{ .edit = .trim_out },
-        0xffff => if (repeat) null else .{ .edit = .{ .remove = .{} } }, // Delete
-        0xff08 => if (repeat) null else .{ .edit = .{ .remove = .{ .ripple = true } } }, // BackSpace: close the gap
-        'z' => .{ .edit = .undo },
-        'y' => .{ .edit = .redo },
+        'L' => if (rep) null else .toggle_loop, // Shift+L
+        'b' => if (rep) null else .{ .edit = .split },
+        'i' => if (rep) null else .{ .edit = .trim_in },
+        'o' => if (rep) null else .{ .edit = .trim_out },
+        's' => if (rep) null else .{ .edit = .toggle_snap },
+        0xffff => if (rep) null else .{ .edit = .{ .remove = .{ .ripple = k.shift } } }, // Delete
+        0xff08 => if (rep) null else .{ .edit = .{ .remove = .{ .ripple = true } } }, // BackSpace: close the gap
         0xff1b => .{ .edit = .{ .select = null } }, // Esc
         'q' => .quit,
         else => null,
     };
 }
 
-test "keymap: edits don't repeat; frame steps do" {
-    try std.testing.expectEqual(@as(?App.Action, null), keymap('b', true));
-    try std.testing.expectEqual(App.Action{ .frame_step = 1 }, keymap('.', true).?);
-    try std.testing.expectEqual(App.Action{ .edit = .undo }, keymap('z', false).?);
+test "keymap: modifiers pick the editing commands" {
+    const key = struct {
+        fn f(sym: u32, m: struct { ctrl: bool = false, shift: bool = false, alt: bool = false, rep: bool = false }) Ui.Key {
+            return .{ .keysym = sym, .codepoint = 0, .repeat = m.rep, .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt };
+        }
+    }.f;
+    try std.testing.expectEqual(App.Action{ .edit = .copy }, keymap(key('c', .{ .ctrl = true })).?);
+    try std.testing.expectEqual(App.Action{ .edit = .paste }, keymap(key('v', .{ .ctrl = true })).?);
+    try std.testing.expectEqual(App.Action{ .edit = .redo }, keymap(key('Z', .{ .ctrl = true, .shift = true })).?);
+    try std.testing.expectEqual(App.Action{ .edit = .{ .nudge = 1 } }, keymap(key(0xff53, .{ .alt = true })).?);
+    try std.testing.expectEqual(App.Action{ .frame_step = 1 }, keymap(key(0xff53, .{})).?);
+    try std.testing.expectEqual(App.Action{ .edit = .{ .remove = .{ .ripple = true } } }, keymap(key(0xffff, .{ .shift = true })).?);
+    try std.testing.expectEqual(@as(?App.Action, null), keymap(key('c', .{ .ctrl = true, .rep = true })));
 }

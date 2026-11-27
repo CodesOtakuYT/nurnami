@@ -92,9 +92,9 @@ pub fn input(ctx: *anyopaque, e: scene.Event) void {
             a.ui.feed(.{ .pen = .{ .pos = .{ p.tx, p.ty }, .pressure = p.pressure, .tilt = p.tilt, .down = p.down, .near = p.near, .eraser = p.eraser, .buttons = p.buttons } });
             a.ui_state.poke();
         },
-        .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed } }),
+        .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
         .pointer_axis => |ax| if (ax.axis == 0) a.ui.feed(.{ .scroll = ax.value }),
-        .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat } }),
+        .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
         else => {},
     }
 }

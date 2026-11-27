@@ -187,15 +187,23 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     // ── pointer ──
     if (it.began) {
         view.drag = .scrub;
-        r.select = @as(?Project.ClipId, null);
+        if (!u.mods.shift) r.select = @as(?Project.ClipId, null);
         if (rowAt(hs, o.ruler_h, py)) |ri| {
             const tr = &p.tracks.items[order[ri]];
             if (tr.clipAt(t_ptr)) |ci| {
                 const c = tr.clips.items[ci];
-                r.select = c.id;
-                const x0 = xOf(view, c.at);
-                const x1 = xOf(view, c.end());
-                view.drag = if (px - x0 < o.edge_px) .{ .trim_in = c.id } else if (x1 - px < o.edge_px) .{ .trim_out = c.id } else .{ .move = .{ .clip = c.id, .grab = t_ptr - c.at } };
+                // Shift: add / remove it; on a clip already in the selection: keep
+                // the selection (the drag moves all of it); else select it alone.
+                if (u.mods.shift) {
+                    r.select = null;
+                    r.op = .{ .toggle_select = c.id };
+                    view.drag = .none;
+                } else r.select = if (s.isSelected(c.id) and s.sel.items.len > 1) null else c.id;
+                if (!u.mods.shift) {
+                    const x0 = xOf(view, c.at);
+                    const x1 = xOf(view, c.end());
+                    view.drag = if (px - x0 < o.edge_px) .{ .trim_in = c.id } else if (x1 - px < o.edge_px) .{ .trim_out = c.id } else .{ .move = .{ .clip = c.id, .grab = t_ptr - c.at } };
+                }
             }
         }
     }
@@ -219,28 +227,29 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             };
             var at: i64 = @max(0, t_ptr - mv.grab);
             // Snap either edge.
-            const s0 = Snap.to(p, view, at, head, c.id, o.snap_px);
-            const s1 = Snap.to(p, view, at + c.len(), head, c.id, o.snap_px);
+            const reach: f32 = if (s.snap) o.snap_px else 0;
+            const s0 = Snap.to(p, view, at, head, c.id, reach);
+            const s1 = Snap.to(p, view, at + c.len(), head, c.id, reach);
             if (s0 != at) at = s0 else if (s1 != at + c.len()) at = s1 - c.len();
             ghost = .{ .row = to_row, .at = @max(0, at), .len = c.len() };
-            if (it.released and (order[to_row] != from_track or ghost.?.at != c.at)) commit = .{ .move = .{ .clip = c.id, .track = order[to_row], .at = ghost.?.at } };
+            if (it.released and (order[to_row] != from_track or ghost.?.at != c.at)) commit = .{ .move = .{ .clip = c.id, .track = order[to_row], .at = ghost.?.at, .alone = u.mods.alt } };
         },
         .trim_in => |id| if (p.clip(id)) |c| {
-            const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at - c.in, c.end() - Project.min_clip), head, id, o.snap_px);
+            const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at - c.in, c.end() - Project.min_clip), head, id, if (s.snap) o.snap_px else 0);
             const ri = for (order, 0..) |ti, i| {
                 if (ti == p.find(id).?.track) break i;
             } else 0;
             ghost = .{ .row = ri, .at = edge, .len = c.end() - edge };
-            if (it.released and edge != c.at) commit = .{ .set_in = .{ .clip = id, .in = c.in + (edge - c.at) } };
+            if (it.released and edge != c.at) commit = .{ .set_in = .{ .clip = id, .in = c.in + (edge - c.at), .alone = u.mods.alt } };
         },
         .trim_out => |id| if (p.clip(id)) |c| {
             const src_left = p.sources.items[c.source].duration - c.out;
-            const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at + Project.min_clip, c.end() + src_left), head, id, o.snap_px);
+            const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at + Project.min_clip, c.end() + src_left), head, id, if (s.snap) o.snap_px else 0);
             const ri = for (order, 0..) |ti, i| {
                 if (ti == p.find(id).?.track) break i;
             } else 0;
             ghost = .{ .row = ri, .at = c.at, .len = edge - c.at };
-            if (it.released and edge != c.end()) commit = .{ .set_out = .{ .clip = id, .out = c.out + (edge - c.end()) } };
+            if (it.released and edge != c.end()) commit = .{ .set_out = .{ .clip = id, .out = c.out + (edge - c.end()), .alone = u.mods.alt } };
         },
     }
     if (it.released) view.drag = .none;
@@ -266,7 +275,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                 .trim_in, .trim_out => |id| id == c.id,
                 else => false,
             };
-            clips.append(fa, .{ .x0 = x0, .x1 = x1, .y = top, .h = h, .video = tr.kind == .video, .selected = s.selected == c.id, .dim = dragged }) catch {};
+            clips.append(fa, .{ .x0 = x0, .x1 = x1, .y = top, .h = h, .video = tr.kind == .video, .selected = s.isSelected(c.id), .dim = dragged }) catch {};
             if (tr.kind == .audio and s.waves.items[c.source] != null) {
                 // The visible part's waveform, drawn on the GPU at its pixel size.
                 const vx0 = @max(x0 + 2, 0);

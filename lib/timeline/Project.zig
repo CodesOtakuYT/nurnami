@@ -42,6 +42,9 @@ pub const Transform = struct {
 pub const Clip = struct {
     id: ClipId,
     xf: Transform = .{},
+    /// Clips sharing a nonzero link move, trim, split and delete together (a
+    /// file's video and audio placed at once).
+    link: u64 = 0,
     source: SourceId,
     /// Source span [in, out).
     in: i64,
@@ -118,15 +121,16 @@ pub const Edit = union(enum) {
     /// Only an empty track.
     remove_track: usize,
     /// A clip of `source` [in, out) on `track` at `at`.
-    place: struct { track: usize, source: SourceId, in: i64, out: i64, at: i64 },
+    place: struct { track: usize, source: SourceId, in: i64, out: i64, at: i64, xf: Transform = .{}, link: u64 = 0 },
     /// To `track` (same kind) at `at`.
     move: struct { clip: ClipId, track: usize, at: i64 },
     /// New start in the source; the clip's end stays where it is on the timeline.
     trim_in: struct { clip: ClipId, in: i64 },
     /// New end in the source; the start stays.
     trim_out: struct { clip: ClipId, out: i64 },
-    /// Cut the clip in two at timeline time `at` (the right part gets a new id).
-    split: struct { clip: ClipId, at: i64 },
+    /// Cut the clip in two at timeline time `at` (the right part gets a new id,
+    /// and link `right_link`).
+    split: struct { clip: ClipId, at: i64, right_link: u64 = 0 },
     /// Delete; `ripple`: later clips on its track move back by its length.
     remove: struct { clip: ClipId, ripple: bool = false },
     set_muted: struct { track: usize, muted: bool },
@@ -204,6 +208,54 @@ pub fn apply(p: *Project, e: Edit) Error!void {
     for (p.redo_stack.items) |s| s.free(p.gpa);
     p.redo_stack.clearRetainingCapacity();
     p.version += 1;
+}
+
+/// Several edits as one undo step: applied in order, each validated against the
+/// state the ones before left; if any is refused, nothing changes.
+pub fn applyAll(p: *Project, edits: []const Edit) Error!void {
+    if (edits.len == 0) return;
+    const before = try p.snapshot();
+    var keep = false;
+    defer if (!keep) before.free(p.gpa);
+    try p.undo_stack.ensureUnusedCapacity(p.gpa, 1);
+    for (edits) |e| {
+        (blk: {
+            p.check(e) catch |err| break :blk err;
+            p.change(e) catch |err| break :blk err;
+        }) catch |err| {
+            // Back to where the group started (the snapshot moves in).
+            p.restoreFrom(before);
+            keep = true;
+            return err;
+        };
+    }
+    p.undo_stack.appendAssumeCapacity(before);
+    keep = true;
+    for (p.redo_stack.items) |s| s.free(p.gpa);
+    p.redo_stack.clearRetainingCapacity();
+    p.version += 1;
+}
+
+/// The tracks become `s`'s (taken over).
+fn restoreFrom(p: *Project, s: Snapshot) void {
+    for (p.tracks.items) |*t| t.clips.deinit(p.gpa);
+    p.tracks.clearRetainingCapacity();
+    p.tracks.ensureTotalCapacity(p.gpa, s.tracks.len) catch unreachable; // it held them before
+    p.tracks.appendSliceAssumeCapacity(s.tracks);
+    p.gpa.free(s.tracks);
+    p.next_id = s.next_id;
+}
+
+/// A clip and every clip linked to it.
+pub fn group(p: *const Project, gpa: std.mem.Allocator, id: ClipId) ![]ClipId {
+    var out: std.ArrayList(ClipId) = .empty;
+    errdefer out.deinit(gpa);
+    const c = p.clip(id) orelse return out.toOwnedSlice(gpa);
+    try out.append(gpa, id);
+    if (c.link != 0) for (p.tracks.items) |*t| for (t.clips.items) |o| {
+        if (o.link == c.link and o.id != id) try out.append(gpa, o.id);
+    };
+    return out.toOwnedSlice(gpa);
 }
 
 pub fn canUndo(p: *const Project) bool {
@@ -340,7 +392,7 @@ fn change(p: *Project, e: Edit) !void {
             t.clips.deinit(gpa);
         },
         .place => |x| {
-            try p.tracks.items[x.track].insertSorted(gpa, .{ .id = p.next_id, .source = x.source, .in = x.in, .out = x.out, .at = x.at });
+            try p.tracks.items[x.track].insertSorted(gpa, .{ .id = p.next_id, .source = x.source, .in = x.in, .out = x.out, .at = x.at, .xf = x.xf, .link = x.link });
             p.next_id += 1;
         },
         .move => |x| {
@@ -364,7 +416,7 @@ fn change(p: *Project, e: Edit) !void {
             const cl = &p.tracks.items[w.track].clips;
             const c = cl.items[w.index];
             const cut = c.sourceAt(x.at);
-            try cl.insert(gpa, w.index + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = x.at, .xf = c.xf });
+            try cl.insert(gpa, w.index + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = x.at, .xf = c.xf, .link = x.right_link });
             p.next_id += 1;
             cl.items[w.index].out = cut;
         },
@@ -464,4 +516,28 @@ test "undo/redo restore tracks and ids exactly" {
     try testing.expectError(error.NothingToRedo, p.redo());
     try p.undo();
     try testing.expect(!p.tracks.items[2].muted);
+}
+
+test "applyAll: one undo step; a refused edit inside leaves nothing changed" {
+    var p = try testProject();
+    defer p.deinit();
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = 2 * s_, .at = 0, .link = 9 } });
+    try p.apply(.{ .place = .{ .track = 2, .source = 0, .in = 0, .out = 2 * s_, .at = 0, .link = 9 } });
+    const v = p.tracks.items[0].clips.items[0].id;
+    const a = p.tracks.items[2].clips.items[0].id;
+    const g = try p.group(testing.allocator, v);
+    defer testing.allocator.free(g);
+    try testing.expectEqual(@as(usize, 2), g.len);
+    // Both linked clips move 3 s later together: one undo step.
+    try p.applyAll(&.{ .{ .move = .{ .clip = v, .track = 0, .at = 3 * s_ } }, .{ .move = .{ .clip = a, .track = 2, .at = 3 * s_ } } });
+    try testing.expectEqual(3 * s_, p.clip(a).?.at);
+    try p.undo();
+    try testing.expectEqual(@as(i64, 0), p.clip(v).?.at);
+    try testing.expectEqual(@as(i64, 0), p.clip(a).?.at);
+    // A group whose second edit overlaps: the first is undone too.
+    try p.apply(.{ .place = .{ .track = 2, .source = 0, .in = 0, .out = s_, .at = 5 * s_ } });
+    const ver = p.version;
+    try testing.expectError(error.Overlap, p.applyAll(&.{ .{ .move = .{ .clip = v, .track = 0, .at = 5 * s_ } }, .{ .move = .{ .clip = a, .track = 2, .at = 5 * s_ } } }));
+    try testing.expectEqual(@as(i64, 0), p.clip(v).?.at);
+    try testing.expectEqual(ver, p.version);
 }

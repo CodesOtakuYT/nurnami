@@ -297,10 +297,10 @@ pub const Runtime = struct {
             .pointer_button => |b| if (s.pointer) |l| {
                 // Clicking a layer moves this seat's keyboard focus to it.
                 if (b.pressed and s.keyboard != null) rt.setKeyboardLayer(s, l);
-                l.routerFor(s.input).button(l.views.items, b.button, b.pressed);
+                l.routerFor(s.input).button(l.views.items, b.button, b.pressed, .{ .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt });
             },
             .pointer_axis => |a| if (s.pointer) |l| l.routerFor(s.input).axis(l.views.items, a.axis, a.value),
-            .key => |k| if (s.keyboard) |l| l.routerFor(s.input).key(l.views.items, .{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .pressed = k.pressed, .repeat = k.repeat } }),
+            .key => |k| if (s.keyboard) |l| l.routerFor(s.input).key(l.views.items, .{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .pressed = k.pressed, .repeat = k.repeat, .mods = .{ .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } } }),
             .pointer_relative => {},
             .pen => |p| if (rt.layerFor(p.surface)) |l| {
                 // Touching down moves this seat's keyboard focus here, like a click.
