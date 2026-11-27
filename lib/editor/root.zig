@@ -13,6 +13,7 @@ pub const CameraRecorder = @import("CameraRecorder.zig");
 pub const Workspace = @import("Workspace.zig");
 pub const timecode = @import("timecode.zig");
 pub const VectorLayers = @import("VectorLayers.zig");
+pub const Exports = @import("Exports.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

@@ -11,6 +11,13 @@ const vk = gpu.vk;
 
 pub const max_n = 4096;
 
+/// A spectrum meter over audio (log-spaced bars).
+pub const Analyser = @import("Analyser.zig");
+
+test {
+    _ = Analyser;
+}
+
 pub const Fft = struct {
     fft: gpu.Shader.Ref,
     load: gpu.Shader.Ref,

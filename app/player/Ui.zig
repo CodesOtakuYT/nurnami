@@ -3,21 +3,18 @@
 //! next, volume, time, speed/subtitle/audio menus, screenshot, fullscreen), and
 //! the key bindings. Controls fade out while playing untouched; so does the cursor.
 //!
-//! Hosted in one full-window scene view: `prepare` composes and lays out, `render`
-//! draws, `input` feeds the UI.
+//! The content of the app's lib/shell window (single mode): `frame` takes the
+//! keys, `content` composes; the shell hosts, feeds and draws it.
 const std = @import("std");
 const rtm = @import("runtime");
-const gpu = rtm.gpu;
 const scene = rtm.scene;
 const sys = rtm.sys;
 const media = rtm.media;
-const vk = gpu.vk;
 const lui = @import("ui");
 const icons = @import("icons");
 const annotate = @import("runtime").annotate;
 const editor = @import("editor");
 const App = @import("App.zig");
-const Debug = @import("Debug.zig");
 const Ui = lui.Ui;
 const M = lui.Modifier;
 const w = lui.widgets;
@@ -27,12 +24,10 @@ const hide_after_ns = 2500 * std.time.ns_per_ms;
 /// App-side UI state (the rest lives in `remember` slots).
 pub const State = struct {
     osd_until: i64 = 0,
-    /// The seek bar or the timeline strip is being dragged (scrubbing).
-    seeking: bool = false,
-    /// While scrubbing: where the pointer is, as a fraction of what's dragged.
+    /// Scrubbing: what is dragged and where the pointer is on it (a fraction).
     /// Scrub landings are keyframes (seconds behind), so whatever is dragged shows
     /// this, not the frame on screen — else it jumps back and forth.
-    drag: ?f32 = null,
+    drag: ?Drag = null,
 
     /// The pointer is over the control bar (keeps it up).
     over_controls: bool = false,
@@ -42,97 +37,87 @@ pub const State = struct {
         s.osd_until = sys.time.monotonicNs() + hide_after_ns;
     }
 
-    pub fn dragTo(s: *State, f: f32) void {
-        s.seeking = true;
-        s.drag = f;
+    pub fn dragTo(s: *State, target: Drag.Target, f: f32) void {
+        s.drag = .{ .target = target, .frac = f };
     }
 
     pub fn dragEnd(s: *State) void {
-        s.seeking = false;
         s.drag = null;
+    }
+
+    /// Where `target` is dragged to, if it is.
+    pub fn dragOf(s: *const State, target: Drag.Target) ?f32 {
+        const d = s.drag orelse return null;
+        return if (d.target == target) d.frac else null;
     }
 };
 
-// ── host (scene view) ─────────────────────────────────────────────────────
+pub const Drag = struct {
+    pub const Target = enum { seek_bar, strip };
+    target: Target,
+    frac: f32,
+};
 
-pub fn prepare(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
-    const a: *App = @ptrCast(@alignCast(ctx));
-    const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
-    const size = .{ @as(f32, @floatFromInt(vt.area.extent.width)) / k, @as(f32, @floatFromInt(vt.area.extent.height)) / k };
-    a.ui.begin(size, k, sys.time.monotonicNs());
-    content(&a.ui, a);
-    a.ui.end();
-    // Vector pictures (spinner, icons) at their laid-out sizes, before drawing.
-    a.dev.heap.bind(cmd);
-    a.ui.renderPictures(&a.vectors, &a.dev.ctx, &a.dev.heap, vt.rec, cmd);
-    if (a.spectrum) {
-        if (a.analyser == null) a.analyser = App.Analyser.init(&a.dev.ctx) catch null;
-        if (a.analyser) |*an| {
-            an.frame(&a.dev.ctx, vt.rec, cmd, a.player);
-            a.ui.animating = true; // keep the bars moving
-        }
-    }
+// ── host (the shell's content) ────────────────────────────────────────────
+
+pub fn panelLabel(_: App.Panel) []const u8 {
+    return "Video";
 }
 
-pub fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
-    const a: *App = @ptrCast(@alignCast(ctx));
-    a.ui.draw(&a.quads, &a.atlas);
-    a.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("ui draw: {t}", .{e});
-}
-
+/// Any motion (pointer or pen) shows the controls.
 pub fn input(ctx: *anyopaque, e: scene.Event) void {
     const a: *App = @ptrCast(@alignCast(ctx));
     switch (e) {
-        .pointer_motion => |m| {
-            a.ui.feed(.{ .motion = .{ m.tx, m.ty } });
-            a.ui_state.poke();
-        },
-        .pointer_leave => a.ui.feed(.leave),
-        .pen => |p| {
-            a.ui.feed(.{ .pen = .{ .pos = .{ p.tx, p.ty }, .pressure = p.pressure, .tilt = p.tilt, .down = p.down, .near = p.near, .eraser = p.eraser, .buttons = p.buttons } });
-            a.ui_state.poke();
-        },
-        .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
-        .pointer_axis => |ax| if (ax.axis == 0) a.ui.feed(.{ .scroll = ax.value }),
-        .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
+        .pointer_motion, .pen => a.ui_state.poke(),
         else => {},
     }
 }
 
-/// Per frame (after composing): the view's cursor, and frames while animating.
+/// The controls are down: the shell hides its title bar and the cursor.
+pub fn idle(ctx: *anyopaque) bool {
+    return !controlsShown(@ptrCast(@alignCast(ctx)));
+}
+
+/// Each frame, before the content: the keys.
+pub fn frame(ctx: *anyopaque, u: *Ui) void {
+    const a: *App = @ptrCast(@alignCast(ctx));
+    for (u.keys()) |k| if (keymap(k.keysym, k.repeat, a.edit.on)) |act| a.act(act);
+}
+
+/// Per frame (before the shell's update): frames while the controls fade.
 pub fn update(a: *App) void {
-    const v = &a.osd.views.items[App.v_ui];
-    v.cursor = if (!controlsShown(a)) .hidden else std.meta.stringToEnum(@TypeOf(v.cursor), @tagName(a.ui.cursor())).?;
     if (controlsShown(a)) a.rt.loop.wakeAt(a.ui_state.osd_until);
-    if (a.ui.animating) a.rt.loop.wakeAt(sys.time.monotonicNs());
 }
 
 fn controlsShown(a: *const App) bool {
     const p = a.player;
-    return a.ui_state.seeking or a.menu != null or p.paused() or p.finished() or a.ui_state.over_controls or sys.time.monotonicNs() < a.ui_state.osd_until;
+    return a.ui_state.drag != null or a.menu != null or p.paused() or p.finished() or a.ui_state.over_controls or sys.time.monotonicNs() < a.ui_state.osd_until;
 }
 
 // ── composition ───────────────────────────────────────────────────────────
 
-fn content(u: *Ui, a: *App) void {
+pub fn content(ctx: *anyopaque, u: *Ui, _: App.Panel) void {
+    const a: *App = @ptrCast(@alignCast(ctx));
     const shown = controlsShown(a);
     const fade = u.animate(if (shown) 1 else 0, 180);
     a.ui_state.over_controls = false; // set again if the bar is composed
 
     // The whole window: click to pause, double-click for fullscreen, wheel = volume.
+    // A double-click's two clicks toggle pause twice: it ends as it was.
     const root = u.box(M.init().fillMaxSize().hoverable(), .{});
     defer root.end();
     if (root.interaction.clicked) a.act(if (a.menu != null) .close_menu else .toggle_pause);
-    if (root.interaction.double_clicked) {
-        a.act(.toggle_pause);
-        a.act(.toggle_fullscreen);
-    }
+    if (root.interaction.double_clicked) a.act(.toggle_fullscreen);
     if (root.interaction.scroll != 0) a.act(.{ .volume_by = if (root.interaction.scroll > 0) -0.05 else 0.05 });
-    for (u.keys()) |k| if (keymap(k.keysym, k.repeat, a.edit.on)) |act| a.act(act);
 
     subtitles(u, a, fade);
     drawingLayer(u, a);
-    if (a.spectrum) analyserBars(u, a);
+    if (a.spectrum) if (a.analyser) |an| {
+        // The audio analyser: bottom left, above the controls.
+        const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 20, .bottom = 110 }), .{ .content_align = .{ .start, .end } });
+        defer dock.end();
+        lui.meters.levelBars(u, M.init().size(360, 120), &an.level, u.theme.colors.primary);
+    };
     if (a.draw.on) drawToolbar(u, a);
     if (a.edit.on) editPanel(u, a);
     loading(u, a);
@@ -141,12 +126,12 @@ fn content(u: *Ui, a: *App) void {
         controls(u, a, fade);
         if (a.menu) |m| menu(u, a, m);
     }
-    if (a.page != .hidden) Debug.content(u, a);
-    toast(u, a);
+    a.dbg.content(u, a.player, a.shell.topInset() + 64);
 }
 
 fn title(u: *Ui, a: *App, fade: f32) void {
-    const top = u.column(M.init().fillMaxWidth().height(110).verticalGradient(.{ 0, 0, 0, 0.5 }, .{ 0, 0, 0, 0 }).padding(.xy(20, 16)).alphaOf(fade), .{});
+    // Below the shell's title bar.
+    const top = u.column(M.init().fillMaxWidth().height(110 + a.shell.topInset()).verticalGradient(.{ 0, 0, 0, 0.5 }, .{ 0, 0, 0, 0 }).padding(.{ .left = 20, .right = 20, .top = 16 + a.shell.topInset(), .bottom = 16 }).alphaOf(fade), .{});
     defer top.end();
     const r = u.row(.{}, .{ .spacing = 14, .cross = .center });
     defer r.end();
@@ -179,7 +164,7 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     if (w.iconButton(u, vol_icon, .{ .tooltip = "Mute (M)" }).clicked) a.act(.toggle_mute);
     const vol = w.slider(u, M.init().width(90).margin(.xy(4, 0)), if (a.muted) 0 else a.volume / 2, .{ .color = u.theme.colors.on_surface, .thumb = 12 });
     if (vol.dragged) |f| a.act(.{ .set_volume = f * 2 });
-    u.textf(M.init().margin(.{ .left = 14 }), .{}, "{f}  /  {f}", .{ Time{ .ns = p.position() }, Time{ .ns = p.duration() } });
+    u.textf(M.init().margin(.{ .left = 14 }), .{}, "{f}  /  {f}", .{ lui.format.Clock{ .ns = p.position() }, lui.format.Clock{ .ns = p.duration() } });
     u.spacer(M.init().weighted(1));
 
     var sb: [24]u8 = undefined;
@@ -193,7 +178,7 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     if (w.iconButton(u, icons.captions, .{ .tint = if (a.sub_choice == .off) u.theme.colors.on_surface_dim else null, .tooltip = "Subtitles (C)" }).clicked) a.act(.{ .toggle_menu = .subtitles });
     if (w.iconButton(u, icons.@"audio-lines", .{ .tooltip = "Audio track (A)" }).clicked) a.act(.{ .toggle_menu = .audio });
     if (w.iconButton(u, icons.camera, .{ .tooltip = "Screenshot (S)" }).clicked) a.act(.screenshot);
-    if (w.iconButton(u, if (a.fullscreen) icons.minimize else icons.maximize, .{ .tooltip = "Fullscreen (F)" }).clicked) a.act(.toggle_fullscreen);
+    if (w.iconButton(u, if (a.shell.win.fullscreen) icons.minimize else icons.maximize, .{ .tooltip = "Fullscreen (F)" }).clicked) a.act(.toggle_fullscreen);
 }
 
 /// The seek bar: scrubs (keyframes) while dragged, lands exactly where released;
@@ -205,12 +190,11 @@ fn seekBar(u: *Ui, a: *App) void {
     defer holder.end();
     // While dragging, the thumb stays where it's dragged: scrub landings are
     // keyframes (seconds apart), and showing those made the thumb jump back and forth.
-    const frac: f32 = (if (a.edit_dragging) null else a.ui_state.drag) orelse if (dur > 0) std.math.clamp(@as(f32, @floatFromInt(p.position())) / @as(f32, @floatFromInt(dur)), 0, 1) else 0;
+    const frac: f32 = a.ui_state.dragOf(.seek_bar) orelse if (dur > 0) std.math.clamp(@as(f32, @floatFromInt(p.position())) / @as(f32, @floatFromInt(dur)), 0, 1) else 0;
     const s = w.slider(u, M.init().fillMaxWidth(), frac, .{ .always_thumb = false, .thumb = 14 });
     const fd: f32 = @floatFromInt(dur);
     if (s.dragged) |f| {
-        a.ui_state.dragTo(f);
-        a.edit_dragging = false;
+        a.ui_state.dragTo(.seek_bar, f);
         a.act(.{ .seek_to = .{ .frac = f, .scrub = true } });
     }
     if (s.interaction.released) {
@@ -219,7 +203,7 @@ fn seekBar(u: *Ui, a: *App) void {
     }
     if ((s.interaction.hovered or s.interaction.pressed) and s.interaction.rect.w > 0) {
         var buf: [24]u8 = undefined;
-        const label: []const u8 = std.fmt.bufPrint(&buf, "{f}", .{Time{ .ns = @intFromFloat(s.interaction.fraction[0] * fd) }}) catch "";
+        const label: []const u8 = std.fmt.bufPrint(&buf, "{f}", .{lui.format.Clock{ .ns = @intFromFloat(s.interaction.fraction[0] * fd) }}) catch "";
         const x = s.interaction.fraction[0] * s.interaction.rect.w - 30;
         const bubble = u.box(M.init().height(28).padding(.xy(10, 0)).background(u.theme.colors.surface).rounded(6).floatingOver().offsetBy(std.math.clamp(x, 0, s.interaction.rect.w - 60), -34), .{ .content_align = .{ .center, .center } });
         defer bubble.end();
@@ -249,7 +233,7 @@ fn menu(u: *Ui, a: *App, which: App.Menu) void {
         .audio => {
             var buf: [32]media.tracks.Track = undefined;
             for (p.tracks.of(.audio, &buf)) |t| {
-                items[n] = .{ .label = std.fmt.allocPrint(fa, "{f}", .{TrackName{ .t = t }}) catch "", .selected = p.audioTrack() == t.index };
+                items[n] = .{ .label = std.fmt.allocPrint(fa, "{f}", .{lui.format.trackName(t)}) catch "", .selected = p.audioTrack() == t.index };
                 actions[n] = .{ .set_audio = t.index };
                 n += 1;
             }
@@ -264,7 +248,7 @@ fn menu(u: *Ui, a: *App, which: App.Menu) void {
                     .stream => |i| i == t.index,
                     else => false,
                 };
-                items[n] = .{ .label = std.fmt.allocPrint(fa, "{f}", .{TrackName{ .t = t }}) catch "", .selected = cur };
+                items[n] = .{ .label = std.fmt.allocPrint(fa, "{f}", .{lui.format.trackName(t)}) catch "", .selected = cur };
                 actions[n] = .{ .set_subs = .{ .stream = t.index } };
                 n += 1;
             }
@@ -302,30 +286,6 @@ fn subtitles(u: *Ui, a: *App, fade: f32) void {
     _ = u.text(M.init().fillWidth(0.8), line, .{ .size = 26, .wrap = true, .align_lines = .center, .outline = .{ 0, 0, 0, 0.85 } });
 }
 
-/// The audio analyser: log-spaced bars (dB), bottom left above the controls.
-fn analyserBars(u: *Ui, a: *App) void {
-    const an = a.analyser orelse return;
-    const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 20, .bottom = 110 }), .{ .content_align = .{ .start, .end } });
-    defer dock.end();
-    const D = struct {
-        level: [App.Analyser.bars]f32,
-        color: [4]f32,
-        fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
-            const d: *const @This() = @ptrCast(@alignCast(ctx));
-            p.rect(r, .{ 0, 0, 0, 0.45 }, 8);
-            const n: f32 = @floatFromInt(App.Analyser.bars);
-            const bw = (r.w - 16) / n;
-            for (d.level, 0..) |l, i| {
-                const h = @max(2, l * (r.h - 16));
-                p.rect(.{ .x = r.x + 8 + @as(f32, @floatFromInt(i)) * bw, .y = r.y + r.h - 8 - h, .w = bw - 2, .h = h }, d.color, 2);
-            }
-        }
-    };
-    const d = u.frameAllocator().create(D) catch return;
-    d.* = .{ .level = an.level, .color = u.theme.colors.primary };
-    _ = u.canvas(M.init().size(360, 120), .{ .ctx = d, .draw = D.draw });
-}
-
 /// Drawings on the picture: what this frame shows (lib/annotate's scene in a vector
 /// picture over the letterboxed video) and, in draw mode, an ink surface there —
 /// pen pressure from a tablet, the eraser end erases.
@@ -346,18 +306,26 @@ fn drawingLayer(u: *Ui, a: *App) void {
     const ink = w.ink(u, over);
     const t = a.frameTime();
     if (ink.eraser) {
+        // One gesture: one undoable erase.
+        if (ink.began) a.annotations.beginErase();
         const aspect = r[2] / @max(1, r[3]);
-        for (ink.points) |p| _ = a.annotations.eraseNear(t, p.at, a.draw.width * 2, aspect);
+        for (ink.points) |p| _ = a.annotations.eraseNear(t, p.at, a.draw.width * 2, aspect) catch |e| return a.say(icons.@"circle-alert", "Erase failed: {t}", .{e});
+        if (ink.ended) a.annotations.endErase();
         return;
     }
     if (ink.began) {
         const span = a.strokeSpan();
         a.annotations.begin(span[0], span[1], .{ .color = App.brush_colors[a.draw.color], .width = a.draw.width });
     }
+    // Every sample of the frame, in chunks.
     var buf: [256]annotate.Point = undefined;
-    const n = @min(buf.len, ink.points.len);
-    for (ink.points[0..n], buf[0..n]) |p, *q| q.* = .{ .at = p.at, .pressure = p.pressure };
-    a.annotations.add(buf[0..n]) catch {};
+    var rest = ink.points;
+    while (rest.len > 0) {
+        const n = @min(buf.len, rest.len);
+        for (rest[0..n], buf[0..n]) |p, *q| q.* = .{ .at = p.at, .pressure = p.pressure };
+        a.annotations.add(buf[0..n]) catch |e| return a.say(icons.@"circle-alert", "Drawing failed: {t}", .{e});
+        rest = rest[n..];
+    }
     if (ink.ended) {
         a.annotations.end() catch {};
         a.strokeEnded();
@@ -409,9 +377,9 @@ fn drawToolbar(u: *Ui, a: *App) void {
     if (w.iconButton(u, icons.undo, .{ .size = 34, .icon_size = 18, .tooltip = "Undo (Z)" }).clicked) a.act(.undo_drawing);
     if (w.iconButton(u, icons.redo, .{ .size = 34, .icon_size = 18, .tooltip = "Redo (Y)" }).clicked) a.act(.redo_drawing);
     if (w.iconButton(u, icons.eraser, .{ .size = 34, .icon_size = 18, .tooltip = "Delete what's shown, from here on (Delete)" }).clicked) a.act(.clear_frame_drawing);
-    if (a.export_job) |j| {
+    if (a.exports.progress(.drawn)) |f| {
         _ = u.icon(.{}, icons.hourglass, 18, u.theme.colors.primary);
-        w.meter(u, M.init().size(70, 6), j.progress(), u.theme.colors.primary, .{ 1, 1, 1, 0.15 });
+        w.meter(u, M.init().size(70, 6), f, u.theme.colors.primary, .{ 1, 1, 1, 0.15 });
         u.animating = true; // keep the progress moving
     } else if (w.iconButton(u, icons.@"file-video", .{ .size = 34, .icon_size = 18, .tooltip = "Export video with drawings (X)" }).clicked) a.act(.export_drawings);
     if (w.iconButton(u, icons.x, .{ .size = 34, .icon_size = 18, .tooltip = "Leave drawing (E)" }).clicked) a.act(.toggle_draw);
@@ -431,8 +399,8 @@ fn editPanel(u: *Ui, a: *App) void {
         const bar = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
         defer bar.end();
         _ = u.icon(.{}, icons.scissors, 18, u.theme.colors.primary);
-        const head: i64 = if (a.edit_dragging) if (a.ui_state.drag) |f| @intFromFloat(f * @as(f32, @floatFromInt(t.duration()))) else e.playhead() else e.playhead();
-        u.textf(M.init().margin(.xy(8, 0)), .{}, "{f}  /  {f}", .{ Time{ .ns = head }, Time{ .ns = t.duration() } });
+        const head: i64 = if (a.ui_state.dragOf(.strip)) |f| @intFromFloat(f * @as(f32, @floatFromInt(t.duration()))) else e.playhead();
+        u.textf(M.init().margin(.xy(8, 0)), .{}, "{f}  /  {f}", .{ lui.format.Clock{ .ns = head }, lui.format.Clock{ .ns = t.duration() } });
         u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} clip{s}", .{ t.clips.items.len, if (t.clips.items.len == 1) "" else "s" });
         u.spacer(M.init().weighted(1));
         const o: w.IconButtonOptions = .{ .size = 34, .icon_size = 18 };
@@ -451,11 +419,10 @@ fn editPanel(u: *Ui, a: *App) void {
         } else if (w.iconButton(u, icons.@"file-video", withTip(o, "Export the cut (X)")).clicked) a.act(.{ .edit = .export_cut });
         if (w.iconButton(u, icons.x, withTip(o, "Leave editing (R)")).clicked) a.act(.toggle_edit);
     }
-    const r = editor.strip.strip(u, e, M.init(), .{ .drag = if (a.edit_dragging) a.ui_state.drag else null });
+    const r = editor.strip.strip(u, e, M.init(), .{ .drag = a.ui_state.dragOf(.strip) });
     if (r.began_on) |c| a.act(.{ .edit = .{ .select = c } });
     if (r.dragging) |d| {
-        a.ui_state.dragTo(d.frac);
-        a.edit_dragging = true;
+        a.ui_state.dragTo(.strip, d.frac);
         a.act(.{ .edit = .{ .seek = .{ .t = d.t, .scrub = true } } });
     }
     if (r.released_at) |at| {
@@ -470,18 +437,13 @@ fn withTip(o: w.IconButtonOptions, tip: []const u8) w.IconButtonOptions {
     return x;
 }
 
-fn withAlpha(c: [4]f32, alpha: f32) [4]f32 {
-    return .{ c[0], c[1], c[2], alpha };
-}
-
-
 /// A spinner in the middle while a seek is landing (after 150 ms: quick seeks don't
 /// flash it).
 fn loading(u: *Ui, a: *App) void {
     const since = u.remember(i64, 0);
     const now = sys.time.monotonicNs();
     // Scrubbing: the moving picture is the feedback — no spinner, no dimming.
-    if (a.player.state != .landing or a.ui_state.seeking) {
+    if (a.player.state != .landing or a.ui_state.drag != null) {
         since.* = 0;
         _ = u.animate(0, 150);
         return;
@@ -495,60 +457,6 @@ fn loading(u: *Ui, a: *App) void {
     const disc = u.box(M.init().size(72, 72).circle().background(.{ 0, 0, 0, 0.45 }).alphaOf(t), .{ .content_align = .{ .center, .center } });
     defer disc.end();
     _ = u.lottie(M.init().size(48, 48), &a.spinner, .{});
-}
-
-fn toast(u: *Ui, a: *App) void {
-    const now = sys.time.monotonicNs();
-    const visible = now < a.toast.until and a.toast.len > 0;
-    const t = u.animate(if (visible) 1 else 0, 150);
-    if (t < 0.01 or a.toast.len == 0) return;
-    const dock = u.box(M.init().fillMaxSize().padding(.{ .top = 60 }), .{ .content_align = .{ .center, .start } });
-    defer dock.end();
-    const pill = u.row(M.init().height(38).padding(.{ .left = 14, .right = 18 }).background(u.theme.colors.surface).rounded(19).alphaOf(t).offsetBy(0, (1 - t) * -8), .{ .spacing = 10 });
-    defer pill.end();
-    _ = u.icon(.{}, a.toast.icon, 18, u.theme.colors.primary);
-    _ = u.text(.{}, a.toast.buf[0..a.toast.len], .{});
-}
-
-// ── formatting ────────────────────────────────────────────────────────────
-
-/// Media time formatted h:mm:ss / m:ss.
-pub const Time = struct {
-    ns: i64,
-    pub fn format(t: Time, wr: *std.Io.Writer) std.Io.Writer.Error!void {
-        const s: u64 = @intCast(@max(0, @divTrunc(t.ns, std.time.ns_per_s)));
-        if (s >= 3600) try wr.print("{d}:{d:0>2}:{d:0>2}", .{ s / 3600, (s / 60) % 60, s % 60 }) else try wr.print("{d}:{d:0>2}", .{ s / 60, s % 60 });
-    }
-};
-
-/// "English · Second (aac)" from a track's labels.
-pub const TrackName = struct {
-    t: media.tracks.Track,
-    pub fn format(n: TrackName, wr: *std.Io.Writer) std.Io.Writer.Error!void {
-        const t = n.t;
-        var any = false;
-        if (t.language.len > 0) {
-            try wr.print("{s}", .{languageName(t.language)});
-            any = true;
-        }
-        if (t.title.len > 0) {
-            try wr.print("{s}{s}", .{ if (any) " · " else "", t.title });
-            any = true;
-        }
-        if (!any) try wr.print("Track {d}", .{t.index});
-        try wr.print(" ({s})", .{t.codec});
-    }
-};
-
-fn languageName(code: []const u8) []const u8 {
-    const names = .{
-        .{ "eng", "English" }, .{ "fra", "French" },     .{ "fre", "French" },   .{ "deu", "German" },
-        .{ "ger", "German" },  .{ "spa", "Spanish" },    .{ "ita", "Italian" },  .{ "jpn", "Japanese" },
-        .{ "ara", "Arabic" },  .{ "por", "Portuguese" }, .{ "rus", "Russian" }, .{ "chi", "Chinese" },
-        .{ "zho", "Chinese" }, .{ "kor", "Korean" },
-    };
-    inline for (names) |n| if (std.mem.eql(u8, code, n[0])) return n[1];
-    return code;
 }
 
 // ── keys ──────────────────────────────────────────────────────────────────
@@ -613,7 +521,7 @@ pub fn keymap(keysym: u32, repeat: bool, editing: bool) ?App.Action {
         'y' => .redo_drawing,
         0xffff => if (repeat) null else .clear_frame_drawing, // Delete
         'x' => if (repeat) null else .export_drawings,
-        'q' => .quit,
+        'q' => if (repeat) null else .quit,
         else => null,
     };
 }

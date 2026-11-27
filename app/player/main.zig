@@ -32,9 +32,10 @@ pub fn main(init: std.process.Init) !u8 {
     defer rt.destroy();
 
     var a: App = undefined;
-    try a.init(rt, .{ .io = init.io, .env = init.environ_map, .files = args.files, .debug = args.debug, .subtitles = args.sub, .speed = args.speed });
+    rt.setProcess(init.io, init.environ_map, "play");
+    try a.init(rt, .{ .files = args.files, .debug = args.debug, .subtitles = args.sub, .speed = args.speed });
     defer a.deinit();
-    while (!a.win.shouldClose() and !a.quit and !rt.stopRequested()) {
+    while (!a.shell.takeCloseRequest() and !a.quit and !rt.stopRequested()) {
         try a.update();
         try rt.tick();
     }
@@ -43,5 +44,4 @@ pub fn main(init: std.process.Init) !u8 {
 
 test {
     _ = @import("Ui.zig");
-    _ = @import("Resume.zig");
 }

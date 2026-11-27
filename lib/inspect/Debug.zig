@@ -14,12 +14,13 @@ const M = lui.Modifier;
 const w = lui.widgets;
 const sys = rtm.sys;
 const vk = G.vk;
-const App = @import("App.zig");
 const icons = @import("icons");
 
 pub const Page = enum { hidden, playback, gpu, shaders, frame };
 pub const panel_width: f32 = 560;
-const media_slots = 8;
+
+/// What the panel reads: this model and the player it watches.
+const Ctx = struct { dbg: *Debug, player: *rtm.Player };
 
 const Plan = rtm.Video.Plan;
 const Event = struct { at: i64, len: u8, text: [72]u8 };
@@ -55,6 +56,12 @@ const Gpu = struct {
 /// stats: 0 video−audio, 1 audio queued, 2 frame queue, 3 queue lead,
 /// 4 GPU ms per draw submission, 5 GPU ms per decode/convert submission.
 const Bucket = struct { stats: [6]Stat = @splat(.{}), plans: [n_plans]u16 = @splat(0), clock_down: bool = false };
+
+page: Page = .hidden,
+/// Frame capture: requested → recording (until a drawn frame was submitted, at
+/// most 1 s) → stored in `frame`.
+capture: enum { idle, requested, recording } = .idle,
+capture_since: i64 = 0,
 
 hist: [n_buckets]Bucket = @splat(.{}),
 count: usize = 0,
@@ -127,7 +134,51 @@ fn eventsTick(d: *Debug, p: *rtm.Player, now: i64, clock_ok: bool) void {
     }
 }
 
-pub fn setFrame(d: *Debug, gpa: std.mem.Allocator, f: G.Trace.Frame, ctx: *const G.Context) void {
+/// The page shown (hidden: the overlay is off).
+pub fn nextPage(d: *Debug) void {
+    d.page = switch (d.page) {
+        .hidden => .playback,
+        .playback => .gpu,
+        .gpu => .shaders,
+        .shaders => .frame,
+        .frame => .hidden,
+    };
+}
+
+/// Record every command of the next displayed frame (the frame page shows it).
+pub fn requestCapture(d: *Debug) void {
+    d.capture = .requested;
+    d.page = .frame;
+}
+
+/// Per frame, before the runtime ticks: sample `p` while shown, and run a frame
+/// capture. A capture covers one displayed frame: from the request until a
+/// submission carrying a render pass went out (ticks without drawing just wait),
+/// capped at 1 s so a paused, undrawn window still ends it.
+pub fn update(d: *Debug, rt: *rtm.Runtime, p: *rtm.Player) !void {
+    if (d.page != .hidden) d.sample(p);
+    switch (d.capture) {
+        .idle => {},
+        .requested => {
+            G.Trace.beginCapture();
+            d.capture = .recording;
+            d.capture_since = sys.time.monotonicNs();
+        },
+        .recording => if (G.Trace.capturedFrame() or sys.time.monotonicNs() - d.capture_since > std.time.ns_per_s) {
+            d.capture = .idle;
+            const f = try G.Trace.endCapture(rt.gpa);
+            d.setFrame(rt.gpa, f, &p.video.device.ctx);
+        } else rt.loop.wakeAt(sys.time.monotonicNs() + 4 * std.time.ns_per_ms),
+    }
+}
+
+/// The overlay (when a page is shown), its top `top` px below the window's top.
+pub fn content(d: *Debug, u: *Ui, p: *rtm.Player, top: f32) void {
+    if (d.page == .hidden) return;
+    panelView(u, .{ .dbg = d, .player = p }, top);
+}
+
+fn setFrame(d: *Debug, gpa: std.mem.Allocator, f: G.Trace.Frame, ctx: *const G.Context) void {
     if (d.frame) |old| G.Trace.freeFrame(gpa, old);
     d.frame = f;
     d.selected = null;
@@ -243,16 +294,16 @@ fn recent(d: *const Debug, which: usize) ?f32 {
 /// graphs, GPU numbers and shader statistics (pages: playback · gpu · shaders; the
 /// tabs are clickable, D cycles). When the picture freezes, the red box / flat line
 /// shows which stage stopped.
-pub fn content(u: *Ui, a: *App) void {
+fn panelView(u: *Ui, a: Ctx, top: f32) void {
     // Below the title line.
-    const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 8, .top = 64, .right = 8, .bottom = 8 }), .{});
+    const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 8, .top = top, .right = 8, .bottom = 8 }), .{});
     defer dock.end();
     // Scrolls (wheel / its bar) when taller than the window; clipped to its corners.
     const panel = u.scrollColumn(M.init().width(panel_width).background(.{ 0.09, 0.095, 0.11, 0.95 }).rounded(12).padding(.all(10)).shadow(10), .{ .spacing = 10 });
     defer panel.end();
     header(u, a);
     const fa = u.frameAllocator();
-    switch (a.page) {
+    switch (a.dbg.page) {
         .hidden => {},
         .playback => {
             playbackTiles(u, a);
@@ -319,7 +370,7 @@ const page_tabs = [_]w.Tab{
     .{ .icon = icons.scan, .label = "Frame" },
 };
 
-fn header(u: *Ui, a: *App) void {
+fn header(u: *Ui, a: Ctx) void {
     const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 10 });
     defer r.end();
     const ib = u.box(M.init().size(32, 32).rounded(8).background(.{ 0.98, 0.56, 0.12, 0.18 }), .{ .content_align = .{ .center, .center } });
@@ -331,16 +382,16 @@ fn header(u: *Ui, a: *App) void {
         _ = u.text(.{}, "Debug", .{ .color = white });
         _ = u.text(.{}, "D next page · G capture a frame", .{ .color = dim, .face = .label });
     }
-    const cur = std.mem.indexOfScalar(Page, &pages, a.page) orelse 0;
-    if (w.tabBar(u, .{}, &page_tabs, cur)) |i| a.page = pages[i];
+    const cur = std.mem.indexOfScalar(Page, &pages, a.dbg.page) orelse 0;
+    if (w.tabBar(u, .{}, &page_tabs, cur)) |i| a.dbg.page = pages[i];
 }
 
 fn fmt(u: *Ui, comptime f: []const u8, args: anytype) []const u8 {
     return std.fmt.allocPrint(u.frameAllocator(), f, args) catch "?";
 }
 
-fn playbackTiles(u: *Ui, a: *App) void {
-    const db = &a.dbg;
+fn playbackTiles(u: *Ui, a: Ctx) void {
+    const db = a.dbg;
     const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 8 });
     defer r.end();
     const T = M.init().weighted(1);
@@ -348,11 +399,11 @@ fn playbackTiles(u: *Ui, a: *App) void {
     w.statTile(u, T, icons.film, fmt(u, "{d:.0} fps", .{db.rates[0]}), "decoded", blue);
     w.statTile(u, T, icons.monitor, fmt(u, "{d:.0} fps", .{db.rates[2]}), "presented", green);
     w.statTile(u, T, icons.@"audio-waveform", if (sync) |v| fmt(u, "{s}{d:.1} ms", .{ if (v >= 0) "+" else "−", @abs(v) }) else "–", "video − audio", if (sync) |v| (if (@abs(v) > 17) amber else green) else dim);
-    w.statTile(u, T, icons.layers, fmt(u, "{d}/{d}", .{ a.player.view.queue.len, media_slots }), "frames queued", purple);
+    w.statTile(u, T, icons.layers, fmt(u, "{d}/{d}", .{ a.player.view.queue.len, rtm.media.FrameQueue.capacity }), "frames queued", purple);
 }
 
-fn gpuTiles(u: *Ui, a: *App) void {
-    const db = &a.dbg;
+fn gpuTiles(u: *Ui, a: Ctx) void {
+    const db = a.dbg;
     const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 8 });
     defer r.end();
     const T = M.init().weighted(1);
@@ -381,24 +432,24 @@ fn label(u: *Ui, s: []const u8) void {
     _ = u.text(M.init().width(label_w), s, .{ .color = dim, .face = .label });
 }
 
-fn stateRow(u: *Ui, a: *App) void {
+fn stateRow(u: *Ui, a: Ctx) void {
     const r = u.row(.{}, .{ .spacing = 8 });
     defer r.end();
     label(u, "player");
     const cur = std.meta.activeTag(a.player.state);
     const states = .{ .{ "landing", icons.loader }, .{ "playing", icons.play }, .{ "paused", icons.pause }, .{ "ended", icons.square } };
     inline for (states, 0..) |st, i| {
-        const on = @intFromEnum(cur) == i;
+        const on = cur == @field(std.meta.Tag(rtm.Player.State), st[0]);
         const col = if (!on) off else if (i == 0) amber else if (i == 1) green else blue;
         _ = w.iconChip(u, M.init().width(104), st[1], st[0], col, if (on) dark else dim);
     }
 }
 
-fn pipeRow(u: *Ui, a: *App) void {
+fn pipeRow(u: *Ui, a: Ctx) void {
     const p = a.player;
     const v = p.view;
     const vs = p.video;
-    const db = &a.dbg;
+    const db = a.dbg;
     const now = sys.time.monotonicNs();
     const r = u.row(.{}, .{ .spacing = 8, .cross = .start });
     defer r.end();
@@ -413,9 +464,9 @@ fn pipeRow(u: *Ui, a: *App) void {
         if (i == 1) {
             // The frame queue: its slots, filled.
             const slots = u.row(M.init().fillMaxWidth().height(22).background(off).rounded(5).padding(.xy(3, 3)), .{ .spacing = 2 });
-            for (0..media_slots) |si| u.spacer(M.init().weighted(1).fillMaxHeight().background(if (si < v.queue.len) blue else .{ 0.25, 0.26, 0.3, 1 }).rounded(2));
+            for (0..rtm.media.FrameQueue.capacity) |si| u.spacer(M.init().weighted(1).fillMaxHeight().background(if (si < v.queue.len) blue else .{ 0.25, 0.26, 0.3, 1 }).rounded(2));
             slots.end();
-            u.textf(.{}, .{ .color = dim, .face = .label }, "{d}/{d} slots", .{ v.queue.len, media_slots });
+            u.textf(.{}, .{ .color = dim, .face = .label }, "{d}/{d} slots", .{ v.queue.len, rtm.media.FrameQueue.capacity });
         } else {
             const b = u.box(M.init().fillMaxWidth().height(22).background(if (stalled[i]) red else off).rounded(5), .{ .content_align = .{ .start, .center } });
             // Throughput vs the source frame rate: a full box keeps up.
@@ -437,7 +488,7 @@ fn pipeRow(u: *Ui, a: *App) void {
 }
 
 /// Why each vsync did or didn't draw, over the last second: weights = shares.
-fn vsyncRow(u: *Ui, a: *App) void {
+fn vsyncRow(u: *Ui, a: Ctx) void {
     const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 8 });
     defer r.end();
     label(u, "vsync");
@@ -456,7 +507,7 @@ fn vsyncRow(u: *Ui, a: *App) void {
 /// video frame is a tick at its offset from it, the frame on screen is the green
 /// mark. The legend says it in words: offset of what's on screen (and whether
 /// that's in sync), how many frames are queued and how far ahead decoding is.
-fn timeline(u: *Ui, a: *App) void {
+fn timeline(u: *Ui, a: Ctx) void {
     const p = a.player;
     const v = p.view;
     const vs = p.video;
@@ -537,7 +588,7 @@ const gpu_graphs = [_]Graph{
 };
 
 /// 15 s of 100 ms buckets: band = min…max, line = mean.
-fn graphs(u: *Ui, a: *App, list: []const Graph) void {
+fn graphs(u: *Ui, a: Ctx, list: []const Graph) void {
     for (list, 0..) |*gr, gi| {
         u.key(gi + 100);
         const col = u.column(M.init().fillMaxWidth(), .{ .spacing = 4 });
@@ -550,7 +601,7 @@ fn graphs(u: *Ui, a: *App, list: []const Graph) void {
             if (a.dbg.recent(gr.stat)) |m| u.textf(.{}, .{ .color = white, .face = .label }, "{d:.2} {s}", .{ m, gr.unit });
         }
         const d = u.frameAllocator().create(GraphDraw) catch @panic("oom");
-        d.* = .{ .dbg = &a.dbg, .g = gr };
+        d.* = .{ .dbg = a.dbg, .g = gr };
         _ = u.canvas(M.init().fillMaxWidth().height(gr.height), .{ .ctx = d, .draw = GraphDraw.draw });
     }
 }
@@ -601,8 +652,8 @@ const GraphDraw = struct {
     }
 };
 
-fn eventList(u: *Ui, a: *App) void {
-    const db = &a.dbg;
+fn eventList(u: *Ui, a: Ctx) void {
+    const db = a.dbg;
     const now = sys.time.monotonicNs();
     const ne = @min(db.n_events, db.events.len);
     if (ne == 0) {
@@ -625,8 +676,8 @@ fn eventList(u: *Ui, a: *App) void {
 
 /// What we record, per presented frame and per second (gpu.Trace: every
 /// command through our dispatch tables; FFmpeg's decode commands aren't in it).
-fn commandTable(u: *Ui, a: *App) void {
-    const db = &a.dbg;
+fn commandTable(u: *Ui, a: Ctx) void {
+    const db = a.dbg;
     const fps = @max(1, db.rates[2]); // presented frames per second
     const cols = [_]f32{ 150, 90, 90 };
     {
@@ -674,7 +725,7 @@ fn statRow(u: *Ui, name: []const u8, frac: ?f32, color: [4]f32, active: bool, co
     u.textf(M.init().weighted(1), .{ .color = if (active) white else dim, .face = .label, .wrap = true }, f, args);
 }
 
-fn gpuRows(u: *Ui, a: *App) void {
+fn gpuRows(u: *Ui, a: Ctx) void {
     const gs = a.dbg.gpu orelse return;
     const c = gs.ctx;
     const vf = @as(f32, @floatFromInt(c.vram_usage)) / @as(f32, @floatFromInt(@max(1, c.vram_budget)));
@@ -714,7 +765,7 @@ fn gpuRows(u: *Ui, a: *App) void {
 
 /// One row per distinct shader (instances counted): registers, occupancy by
 /// registers on this GPU class, shared memory, stack (spills), code size.
-fn shaderTable(u: *Ui, a: *App) void {
+fn shaderTable(u: *Ui, a: Ctx) void {
     const gs = a.dbg.gpu orelse return;
     const Row = struct { e: *const G.Shaders.Entry, n: u32 };
     var rows: [16]Row = undefined;
@@ -844,13 +895,13 @@ fn describe(d: *const Debug, c: G.Trace.Command, full: bool, gpa: std.mem.Alloca
 
 /// The frame inspector: capture one frame's commands (G), see where GPU time went
 /// on a timeline, browse the commands grouped by command buffer, inspect one.
-fn frameView(u: *Ui, a: *App) void {
-    const d = &a.dbg;
+fn frameView(u: *Ui, a: Ctx) void {
+    const d = a.dbg;
     const fa = u.frameAllocator();
     {
         const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 10 });
         defer head.end();
-        if (w.textButton(u, if (a.capture == .idle) "Capture frame (G)" else "capturing…", .{ .color = u.theme.colors.primary }).clicked) a.act(.capture_frame);
+        if (w.textButton(u, if (a.dbg.capture == .idle) "Capture frame (G)" else "capturing…", .{ .color = u.theme.colors.primary }).clicked) a.dbg.requestCapture();
         if (d.frame) |f| {
             var timed: usize = 0;
             for (f.commands) |c| timed += @intFromBool(c.gpu != null);

@@ -16,26 +16,28 @@ pub fn deinit(e: *Edit) void {
     if (e.session) |*s| s.deinit();
 }
 
-/// The file changed: its session goes (an export finishes first).
-pub fn reset(e: *Edit) void {
-    if (e.session) |*s| s.deinit();
+/// The file changed: its session goes; a running export carries on in `exports`.
+pub fn reset(e: *Edit, exports: *editor.Exports) void {
+    if (e.session) |*s| {
+        if (s.detachJob()) |j| exports.add(.{ .cut = j });
+        s.deinit();
+    }
     e.session = null;
 }
 
 pub fn toggle(e: *Edit, a: *App) !void {
-    e.on = !e.on;
-    if (e.on) {
+    if (!e.on) {
         if (e.session) |*s| try s.resumeCut() else {
             const gpa = a.rt.gpa;
-            const dir = try std.fs.path.join(gpa, &.{ a.home, "Videos", "nurnami" });
+            const dir = try a.videosDir();
             defer gpa.free(dir);
-            std.Io.Dir.cwd().createDirPath(a.io, dir) catch {};
-            e.session = try editor.Session.init(gpa, &a.dev.ctx, &a.dev.heap, a.player, dir, .{ .ctx = a, .say = say });
+            e.session = try editor.Session.init(gpa, &a.shell.dev.ctx, &a.shell.dev.heap, a.player, dir, .{ .ctx = a, .say = say });
         }
     } else if (e.session) |*s| {
         // The whole file again, at the frame on screen.
         try a.player.clearEditList(s.frameSource());
     }
+    e.on = !e.on;
     a.say(icons.scissors, "{s}", .{if (e.on) "Editing: B split · I/O trim · Delete remove · −/= move · Z/Y undo · X export" else "Editing off"});
 }
 

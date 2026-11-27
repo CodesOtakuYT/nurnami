@@ -95,7 +95,6 @@ const libs = [_]Lib{
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container", "geom" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp", "thumb.comp", "fit.comp", "composite.comp", "wave_peaks.comp", "wave_draw.comp" }, .assets = &.{.test_media} },
     .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats", "media" }, .c_from = "pipewire", .shaders = &.{"yuy2.comp"} },
     .{ .name = "annotate", .deps = &.{ "sys", "gpu", "media", "vector" }, .c_from = "container", .assets = &.{.test_media} },
-    .{ .name = "ml", .deps = &.{"gpu"} },
     // Editing: a cut timeline (clips, edits, undo) — pure data, no GPU.
     .{ .name = "timeline", .deps = &.{} },
     .{ .name = "fft", .deps = &.{"gpu"}, .shaders = &.{ "fft.comp", "fft_load.comp", "fft_spectrum.comp" } },
@@ -108,7 +107,9 @@ const libs = [_]Lib{
     .{ .name = "runtime", .deps = &.{ "sys", "gpu", "platform", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" }, .assets = &.{.test_media} },
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
     // L6 — an app's window with panels, interface, toasts, drops (apps wire it).
-    .{ .name = "shell", .deps = &.{ "runtime", "ui" } },
+    .{ .name = "shell", .deps = &.{ "runtime", "ui" }, .assets = &.{.test_fonts} },
+    // The debug overlay for a Player and the GPU.
+    .{ .name = "inspect", .deps = &.{ "runtime", "ui" }, .assets = &.{ .fonts, .icons } },
     .{ .name = "rundash", .deps = &.{ "runtime", "ui", "shell", "runs", "sysmon" }, .assets = &.{ .fonts, .icons } },
     .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container", "shell" }, .c_from = "container", .assets = &.{ .test_media, .test_fonts, .fonts, .icons } },
 };
@@ -326,10 +327,10 @@ pub fn build(b: *std.Build) void {
     // build proves the libraries are decoupled.
     const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8, assets: []const Asset = &.{} };
     const exes = [_]Exe{
-        .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"}, .assets = &.{ .test_fonts, .test_media } },
+        .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{ "runtime", "ui", "shell" }, .assets = &.{ .test_fonts, .test_media } },
         .{ .name = "nurnami-edit", .path = "app/editor/main.zig", .step = "edit", .desc = "Cut editor: zig build edit -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor" } },
-        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor" }, .assets = &.{ .test_fonts, .icons } },
-        .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"}, .assets = &.{ .test_fonts, .test_media } },
+        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor", "shell", "inspect" }, .assets = &.{ .test_fonts, .icons } },
+        .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{ "runtime", "ui", "shell" }, .assets = &.{ .test_fonts, .test_media } },
         .{ .name = "nurnami-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text", "sys" }, .assets = &.{ .test_fonts, .test_media, .pix } },
         .{ .name = "nurnami-ctl", .path = "tools/ctl/main.zig", .step = "ctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats", "sys" }, .assets = &.{.pix} },
         .{ .name = "nurnami-probe", .path = "tools/probe/main.zig", .step = "probe", .desc = "What's in a media file (container only): zig build probe -- <file>", .deps = &.{ "container", "sys" } },

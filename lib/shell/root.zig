@@ -21,6 +21,17 @@ const vk = gpu.vk;
 const lui = @import("ui");
 const Ui = lui.Ui;
 const M = lui.Modifier;
+const input_feed = @import("input.zig").feed;
+/// scene input → lib/ui input, for every host of an interface.
+pub const input = @import("input.zig");
+
+test {
+    _ = input;
+}
+
+/// How the window's area is used: docked panels the user arranges, or one
+/// content filling the window (a player, a demo) with the title bar over it.
+pub const Mode = enum { dock, single };
 
 pub fn Shell(comptime Panel: type) type {
     return struct {
@@ -38,13 +49,23 @@ pub fn Shell(comptime Panel: type) type {
             busy: ?*const fn (ctx: *anyopaque) bool = null,
             /// Above the panels: dialogs, banners.
             overlay: ?*const fn (ctx: *anyopaque, u: *Ui) void = null,
+            /// GPU work recorded after the interface's pictures, heap bound, with
+            /// the view's target (an analyser's transform …).
+            prepare_view: ?*const fn (ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void = null,
+            /// Each input event, before the interface gets it (a player shows its
+            /// controls on any motion).
+            input: ?*const fn (ctx: *anyopaque, e: scene.Event) void = null,
+            /// Nothing to show over the content now (a video playing untouched):
+            /// the title bar and the cursor hide.
+            idle: ?*const fn (ctx: *anyopaque) bool = null,
         };
 
         pub const Options = struct {
             title: [:0]const u8,
+            mode: Mode = .dock,
             /// The panels' default arrangement (laid out at start, and again on
-            /// "Reset layout").
-            layout: *const fn (d: *lui.Dock(Panel)) void,
+            /// "Reset layout"); none in `.single` mode (the content is `first_focus`).
+            layout: ?*const fn (d: *lui.Dock(Panel)) void = null,
             size: [2]u32 = .{ 1600, 900 },
             background: [4]f32 = .{ 0.012, 0.012, 0.016, 1 },
             font: []const u8,
@@ -72,7 +93,8 @@ pub fn Shell(comptime Panel: type) type {
         overlay_layout: flex.Node,
         title_buf: [256]u8 = undefined,
         title_len: usize = 0,
-        layout: *const fn (d: *lui.Dock(Panel)) void = undefined,
+        layout: ?*const fn (d: *lui.Dock(Panel)) void = null,
+        mode: Mode = .dock,
         /// The title bar: a press on it (a drag past a few px moves the window),
         /// the last press (two quick ones maximize).
         bar_press: ?[2]f32 = null,
@@ -105,9 +127,11 @@ pub fn Shell(comptime Panel: type) type {
             const fill = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
             s.overlay_layout.add(fill);
             s.overlay.layout = s.overlay_layout;
-            _ = try s.overlay.addView(.{ .node = fill, .handler = .{ .ctx = s, .prepare = prepare, .render = render, .input = input } });
+            _ = try s.overlay.addView(.{ .node = fill, .handler = .{ .ctx = s, .prepare = prepare, .render = render, .input = onInput } });
             s.layout = o.layout;
-            s.layout(&s.dock);
+            s.mode = o.mode;
+            std.debug.assert((o.mode == .dock) == (o.layout != null));
+            if (s.layout) |l| l(&s.dock);
         }
 
         /// Native layers (players …) went first (they live in the window's tree).
@@ -152,13 +176,23 @@ pub fn Shell(comptime Panel: type) type {
             s.win.setTitle(z);
         }
 
-        /// A message shown for a moment at the top.
+        /// A message shown for a moment at the top (too long: cut with an ellipsis).
         pub fn toast(s: *Self, icon: []const u8, comptime f: []const u8, args: anytype) void {
             const t = &s.toast_state;
             t.icon = icon;
-            const msg = std.fmt.bufPrint(&t.buf, f, args) catch t.buf[0..0];
-            t.len = msg.len;
-            t.until = sys.time.monotonicNs() + 1800 * std.time.ns_per_ms;
+            t.len = lui.format.fitted(&t.buf, f, args).len;
+            t.until = sys.time.monotonicNs() + toast_ns;
+        }
+
+        pub const toast_ns = 1800 * std.time.ns_per_ms;
+
+        /// The content's area in `.single` mode (logical units): the whole window.
+        fn singleRect(s: *const Self) Ui.Rect {
+            return .{ .x = 0, .y = 0, .w = s.ui.size[0], .h = s.ui.size[1] };
+        }
+
+        fn isIdle(s: *const Self) bool {
+            return if (s.host.idle) |f| f(s.host.ctx) else false;
         }
 
         /// Files dropped on the window since last time (caller frees each and the list).
@@ -169,19 +203,22 @@ pub fn Shell(comptime Panel: type) type {
         /// Per frame, before the runtime ticks: native layers follow their panels,
         /// the cursor follows the interface, frames keep coming while anything moves.
         pub fn update(s: *Self) void {
-            if (s.dock.reset_asked) {
+            if (s.dock.reset_asked) if (s.layout) |l| {
                 s.dock.reset();
-                s.layout(&s.dock);
-            }
+                l(&s.dock);
+            };
             for (s.cells.items) |*c| {
-                const r = s.dock.rectOf(c.panel) orelse Ui.Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
+                const r = switch (s.mode) {
+                    .dock => s.dock.rectOf(c.panel) orelse Ui.Rect{ .x = 0, .y = 0, .w = 1, .h = 1 },
+                    .single => s.singleRect(),
+                };
                 const at: [4]f32 = .{ r.x, r.y, @max(1, r.w), @max(1, r.h - c.bottom) };
                 if (std.meta.eql(at, c.at)) continue;
                 c.at = at;
                 c.node.setStyle(.{ .absolute = true, .inset = .{ .left = at[0], .top = at[1] }, .width = .{ .points = at[2] }, .height = .{ .points = at[3] } });
             }
             const v = &s.overlay.views.items[0];
-            v.cursor = std.meta.stringToEnum(@TypeOf(v.cursor), @tagName(s.ui.cursor())).?;
+            v.cursor = if (s.isIdle()) .hidden else std.meta.stringToEnum(@TypeOf(v.cursor), @tagName(s.ui.cursor())).?;
             const now = sys.time.monotonicNs();
             const busy = if (s.host.busy) |b| b(s.host.ctx) else false;
             if (s.ui.animating or busy or now < s.toast_state.until) s.rt.loop.wakeAt(now + 16 * std.time.ns_per_ms);
@@ -199,6 +236,7 @@ pub fn Shell(comptime Panel: type) type {
             if (s.host.prepare) |p| p(s.host.ctx, cmd);
             s.dev.heap.bind(cmd);
             s.ui.renderPictures(&s.vectors, &s.dev.ctx, &s.dev.heap, vt.rec, cmd);
+            if (s.host.prepare_view) |p| p(s.host.ctx, cmd, vt);
         }
 
         fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
@@ -207,24 +245,14 @@ pub fn Shell(comptime Panel: type) type {
             s.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("ui draw: {t}", .{e});
         }
 
-        fn input(ctx: *anyopaque, e: scene.Event) void {
+        fn onInput(ctx: *anyopaque, e: scene.Event) void {
             const s: *Self = @ptrCast(@alignCast(ctx));
-            switch (e) {
-                .pointer_motion => |m| s.ui.feed(.{ .motion = .{ m.tx, m.ty } }),
-                .pointer_leave => s.ui.feed(.leave),
-                // BTN_LEFT presses; BTN_MIDDLE pans views (it presses nothing).
-                .pointer_button => |b| if (b.button == 273) s.ui.feed(.{ .secondary = b.pressed }) else if (b.button == 274) s.ui.feed(.{ .middle = b.pressed }) else if (b.button == 272) s.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
-                // Shift turns the wheel sideways.
-                .pointer_axis => |ax| {
-                    s.ui.feed(.{ .wheel_mods = .{ .ctrl = ax.mods.ctrl, .shift = ax.mods.shift, .alt = ax.mods.alt } });
-                    s.ui.feed(if (ax.axis == 0 and !ax.mods.shift) .{ .scroll = ax.value } else .{ .scroll_x = ax.value });
-                },
-                .key => |k| if (k.pressed) s.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
-                else => {},
-            }
+            if (s.host.input) |f| f(s.host.ctx, e);
+            input_feed(&s.ui, e);
         }
 
         fn compose(s: *Self, u: *Ui) void {
+            if (s.mode == .single) return s.composeSingle(u);
             const root = u.column(M.init().fillMaxSize(), .{});
             defer root.end();
             if (!s.win.fullscreen) s.titleBar(u);
@@ -239,6 +267,36 @@ pub fn Shell(comptime Panel: type) type {
             s.drawToast(u);
             // An open context menu, over everything.
             lui.widgets.contextLayer(u);
+        }
+
+        /// `.single`: the content fills the window; the title bar lies over its
+        /// top (hidden fullscreen, and while idle).
+        fn composeSingle(s: *Self, u: *Ui) void {
+            const root = u.box(M.init().fillMaxSize(), .{});
+            defer root.end();
+            {
+                const body = u.box(M.init().fillMaxSize(), .{});
+                defer body.end();
+                s.host.frame(s.host.ctx, u);
+                s.host.content(s.host.ctx, u, s.focus);
+            }
+            if (!s.win.fullscreen) {
+                const shown = u.animate(if (s.isIdle()) 0 else 1, 180);
+                if (shown > 0.01) {
+                    const top = u.box(M.init().fillMaxWidth().floatingOver().alphaOf(shown), .{});
+                    defer top.end();
+                    s.titleBar(u);
+                }
+                if (!s.win.maximized) s.resizeEdges(u);
+            }
+            if (s.host.overlay) |o| o(s.host.ctx, u);
+            s.drawToast(u);
+            lui.widgets.contextLayer(u);
+        }
+
+        /// Where the content's own top controls start (below the title bar).
+        pub fn topInset(s: *const Self) f32 {
+            return if (s.win.fullscreen) 0 else bar_h;
         }
 
         pub const bar_h = 30;

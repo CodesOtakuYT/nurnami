@@ -49,13 +49,24 @@ pub const Stroke = struct {
     /// The points as drawn on the frame at `t`: moved along the track when there
     /// is one (its last frame at or before `t`; after its end, the last place).
     pub fn pointsAt(s: *const Stroke, t: i64, buf: []Point) []const Point {
-        const tr = s.track orelse return s.points;
-        if (tr.frames.len == 0 or t < tr.frames[0]) return s.points;
+        const f = s.trackFrame(t) orelse return s.points;
+        const n = @min(buf.len, s.points.len);
+        for (buf[0..n], s.points[0..n], s.track.?.at[f * s.points.len ..][0..n]) |*o, p, at| o.* = .{ .at = at, .pressure = p.pressure };
+        return buf[0..n];
+    }
+
+    /// The track frame shown at `t` (null: the points as drawn).
+    pub fn trackFrame(s: *const Stroke, t: i64) ?usize {
+        const tr = s.track orelse return null;
+        if (tr.frames.len == 0 or t < tr.frames[0]) return null;
         var f: usize = 0;
         while (f + 1 < tr.frames.len and tr.frames[f + 1] <= t) f += 1;
-        const n = @min(buf.len, s.points.len);
-        for (buf[0..n], s.points[0..n], tr.at[f * s.points.len ..][0..n]) |*o, p, at| o.* = .{ .at = at, .pressure = p.pressure };
-        return buf[0..n];
+        return f;
+    }
+
+    /// Point `i` where it is on track frame `f` (`trackFrame`; no copy of the others).
+    pub fn pointAt(s: *const Stroke, f: ?usize, i: usize) [2]f32 {
+        return if (f) |k| s.track.?.at[k * s.points.len + i] else s.points[i].at;
     }
 };
 
@@ -77,11 +88,40 @@ pub const Track = struct {
     }
 };
 
+/// One undoable edit: the strokes it put in (`in`), took out (`out`), and the
+/// spans it shortened. Applied, the `out` strokes are held here; undone, the `in`
+/// ones are. Undo and redo are the same swap.
+const Edit = struct {
+    in: std.ArrayList(u64) = .empty,
+    out: std.ArrayList(u64) = .empty,
+    trims: std.ArrayList(struct { id: u64, from: i64, to: i64 }) = .empty,
+    held: std.ArrayList(Stroke) = .empty,
+    applied: bool = true,
+
+    fn deinit(e: *Edit, gpa: std.mem.Allocator) void {
+        for (e.held.items) |s| s.deinit(gpa);
+        e.held.deinit(gpa);
+        e.in.deinit(gpa);
+        e.out.deinit(gpa);
+        e.trims.deinit(gpa);
+    }
+
+    fn empty(e: *const Edit) bool {
+        return e.in.items.len == 0 and e.out.items.len == 0 and e.trims.items.len == 0;
+    }
+};
+
 pub const Annotations = struct {
     gpa: std.mem.Allocator,
+    /// Shown strokes, in drawing order (by id).
     strokes: std.ArrayList(Stroke) = .empty,
-    /// Undone strokes, most recent last (a new stroke clears it).
-    undone: std.ArrayList(Stroke) = .empty,
+    /// Edits, most recent last; undone ones (a new edit clears them).
+    history: std.ArrayList(Edit) = .empty,
+    undone: std.ArrayList(Edit) = .empty,
+    /// An eraser gesture in progress (`beginErase`): its removals are one edit.
+    erasing: bool = false,
+    /// The top of `history` is that gesture's edit.
+    erase_open: bool = false,
     /// The stroke being drawn (not yet committed).
     current: ?struct { t0: i64, t1: i64, brush: Brush, points: std.ArrayList(Point) } = null,
     /// Bumped on every change: displays re-render when it moves.
@@ -95,10 +135,47 @@ pub const Annotations = struct {
 
     pub fn deinit(a: *Annotations) void {
         for (a.strokes.items) |s| s.deinit(a.gpa);
-        for (a.undone.items) |s| s.deinit(a.gpa);
         a.strokes.deinit(a.gpa);
+        for (a.history.items) |*e| e.deinit(a.gpa);
+        a.history.deinit(a.gpa);
+        a.clearUndone();
         a.undone.deinit(a.gpa);
         if (a.current) |*c| c.points.deinit(a.gpa);
+    }
+
+    /// A new edit on top of the history (the undone ones go).
+    fn record(a: *Annotations, e: Edit) !void {
+        try a.history.append(a.gpa, e);
+        a.erase_open = false;
+        a.clearUndone();
+    }
+
+    fn indexOf(a: *const Annotations, id: u64) ?usize {
+        for (a.strokes.items, 0..) |s, i| if (s.id == id) return i;
+        return null;
+    }
+
+    /// Undo or redo `e`: what it put in comes out (held), what it holds goes back.
+    fn swap(a: *Annotations, e: *Edit) !void {
+        const take = if (e.applied) e.in.items else e.out.items;
+        try a.strokes.ensureUnusedCapacity(a.gpa, e.held.items.len);
+        var held: std.ArrayList(Stroke) = .empty;
+        errdefer held.deinit(a.gpa);
+        try held.ensureTotalCapacity(a.gpa, take.len);
+        for (take) |id| if (a.indexOf(id)) |i| held.appendAssumeCapacity(a.strokes.orderedRemove(i));
+        a.strokes.appendSliceAssumeCapacity(e.held.items);
+        e.held.deinit(a.gpa);
+        e.held = held;
+        for (e.trims.items) |tr| if (a.indexOf(tr.id)) |i| {
+            a.strokes.items[i].t1 = if (e.applied) tr.from else tr.to;
+        };
+        e.applied = !e.applied;
+        std.mem.sort(Stroke, a.strokes.items, {}, struct {
+            fn lt(_: void, x: Stroke, y: Stroke) bool {
+                return x.id < y.id;
+            }
+        }.lt);
+        a.version += 1;
     }
 
     /// Start a stroke shown on [t0, t1).
@@ -121,9 +198,18 @@ pub const Annotations = struct {
             c.points.deinit(a.gpa);
             return;
         }
+        const points = c.points.toOwnedSlice(a.gpa) catch |e| {
+            c.points.deinit(a.gpa);
+            return e;
+        };
+        errdefer a.gpa.free(points);
+        var e: Edit = .{};
+        errdefer e.deinit(a.gpa);
+        try e.in.append(a.gpa, a.next_id + 1);
+        try a.strokes.ensureUnusedCapacity(a.gpa, 1);
+        try a.record(e);
         a.next_id += 1;
-        try a.strokes.append(a.gpa, .{ .id = a.next_id, .t0 = c.t0, .t1 = c.t1, .brush = c.brush, .points = try c.points.toOwnedSlice(a.gpa) });
-        a.clearUndone();
+        a.strokes.appendAssumeCapacity(.{ .id = a.next_id, .t0 = c.t0, .t1 = c.t1, .brush = c.brush, .points = points });
         a.version += 1;
     }
 
@@ -133,17 +219,24 @@ pub const Annotations = struct {
         a.current = null;
     }
 
+    /// Take back the last edit (a stroke, an erase, a delete-from-here).
     pub fn undo(a: *Annotations) !bool {
-        const s = a.strokes.pop() orelse return false;
-        try a.undone.append(a.gpa, s);
-        a.version += 1;
+        a.endErase();
+        if (a.history.items.len == 0) return false;
+        try a.undone.ensureUnusedCapacity(a.gpa, 1);
+        const e = &a.history.items[a.history.items.len - 1];
+        try a.swap(e);
+        a.undone.appendAssumeCapacity(a.history.pop().?);
         return true;
     }
 
     pub fn redo(a: *Annotations) !bool {
-        const s = a.undone.pop() orelse return false;
-        try a.strokes.append(a.gpa, s);
-        a.version += 1;
+        a.endErase();
+        if (a.undone.items.len == 0) return false;
+        try a.history.ensureUnusedCapacity(a.gpa, 1);
+        const e = &a.undone.items[a.undone.items.len - 1];
+        try a.swap(e);
+        a.history.appendAssumeCapacity(a.undone.pop().?);
         return true;
     }
 
@@ -153,47 +246,72 @@ pub const Annotations = struct {
     /// Delete what is shown at `t` from `t` on: strokes that started earlier end
     /// here (earlier frames keep them); strokes that start at `t` go. Returns how
     /// many were affected.
-    pub fn clearAt(a: *Annotations, t: i64) usize {
+    /// One undoable edit.
+    pub fn clearAt(a: *Annotations, t: i64) !usize {
+        a.endErase();
+        var e: Edit = .{};
+        errdefer e.deinit(a.gpa);
+        // Decide everything first (allocations), then change the strokes.
+        for (a.strokes.items) |s| if (s.t0 <= t and t < s.t1) {
+            if (s.t0 < t) try e.trims.append(a.gpa, .{ .id = s.id, .from = s.t1, .to = t }) else try e.out.append(a.gpa, s.id);
+        };
+        const n = e.trims.items.len + e.out.items.len;
+        if (n == 0) {
+            e.deinit(a.gpa);
+            return 0;
+        }
+        try e.held.ensureTotalCapacity(a.gpa, e.out.items.len);
+        try a.history.ensureUnusedCapacity(a.gpa, 1);
+        for (e.trims.items) |tr| a.strokes.items[a.indexOf(tr.id).?].t1 = tr.to;
+        for (e.out.items) |id| e.held.appendAssumeCapacity(a.strokes.orderedRemove(a.indexOf(id).?));
+        a.history.appendAssumeCapacity(e);
+        a.clearUndone();
+        a.version += 1;
+        return n;
+    }
+
+    /// An eraser gesture starts: what it removes until `endErase` undoes as one.
+    pub fn beginErase(a: *Annotations) void {
+        a.endErase();
+        a.erasing = true;
+    }
+
+    pub fn endErase(a: *Annotations) void {
+        a.erasing = false;
+        a.erase_open = false;
+    }
+
+    /// Remove strokes shown at `t` passing within `radius` (frame fraction of the
+    /// height; `aspect` = width / height) of `at` — the pen's eraser end. Undoable
+    /// (one edit per gesture, see `beginErase`, else per call).
+    pub fn eraseNear(a: *Annotations, t: i64, at: [2]f32, radius: f32, aspect: f32) !usize {
         var n: usize = 0;
         var i: usize = 0;
         while (i < a.strokes.items.len) {
             const s = &a.strokes.items[i];
-            if (s.t0 <= t and t < s.t1) {
-                n += 1;
-                if (s.t0 < t) {
-                    s.t1 = t;
-                } else {
-                    s.deinit(a.gpa);
-                    _ = a.strokes.orderedRemove(i);
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        if (n > 0) a.version += 1;
-        return n;
-    }
-
-    /// Remove strokes shown at `t` passing within `radius` (frame fraction of the
-    /// height; `aspect` = width / height) of `at` — the pen's eraser end.
-    pub fn eraseNear(a: *Annotations, t: i64, at: [2]f32, radius: f32, aspect: f32) usize {
-        var n: usize = 0;
-        var i: usize = 0;
-        while (i < a.strokes.items.len) {
-            const s = a.strokes.items[i];
             // Where it is on this frame (tracked strokes move).
-            const buf = a.gpa.alloc(Point, s.points.len) catch return n;
-            defer a.gpa.free(buf);
-            const hit = s.t0 <= t and t < s.t1 and for (s.pointsAt(t, buf)) |p| {
-                const dx = (p.at[0] - at[0]) * aspect;
-                const dy = p.at[1] - at[1];
+            const f = s.trackFrame(t);
+            const hit = s.t0 <= t and t < s.t1 and for (0..s.points.len) |k| {
+                const p = s.pointAt(f, k);
+                const dx = (p[0] - at[0]) * aspect;
+                const dy = p[1] - at[1];
                 if (dx * dx + dy * dy <= radius * radius) break true;
             } else false;
-            if (hit) {
-                s.deinit(a.gpa);
-                _ = a.strokes.orderedRemove(i);
-                n += 1;
-            } else i += 1;
+            if (!hit) {
+                i += 1;
+                continue;
+            }
+            // Into the gesture's edit (made on its first removal).
+            if (!a.erase_open) {
+                try a.record(.{});
+                a.erase_open = a.erasing;
+            }
+            const top = &a.history.items[a.history.items.len - 1];
+            try top.out.ensureUnusedCapacity(a.gpa, 1);
+            try top.held.ensureUnusedCapacity(a.gpa, 1);
+            top.out.appendAssumeCapacity(s.id);
+            top.held.appendAssumeCapacity(a.strokes.orderedRemove(i));
+            n += 1;
         }
         if (n > 0) a.version += 1;
         return n;
@@ -213,7 +331,8 @@ pub const Annotations = struct {
             a.version += 1;
             return;
         };
-        for (a.undone.items) |*s| if (s.id == id) {
+        // Held by an edit (undone, or erased): it keeps the track for its return.
+        for ([_][]Edit{ a.history.items, a.undone.items }) |edits| for (edits) |*e| for (e.held.items) |*s| if (s.id == id) {
             if (s.track) |old| old.deinit(a.gpa);
             s.track = track;
             return;
@@ -261,7 +380,7 @@ pub const Annotations = struct {
     }
 
     fn clearUndone(a: *Annotations) void {
-        for (a.undone.items) |s| s.deinit(a.gpa);
+        for (a.undone.items) |*e| e.deinit(a.gpa);
         a.undone.clearRetainingCapacity();
     }
 };
@@ -418,7 +537,13 @@ pub const ExportJob = struct {
     pub fn start(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, a: *const Annotations, in: []const u8, out: []const u8) !*ExportJob {
         const j = try gpa.create(ExportJob);
         errdefer gpa.destroy(j);
-        j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .snapshot = try a.clone(gpa), .in = try gpa.dupe(u8, in), .out = try gpa.dupe(u8, out) };
+        var snapshot = try a.clone(gpa);
+        errdefer snapshot.deinit();
+        const in_owned = try gpa.dupe(u8, in);
+        errdefer gpa.free(in_owned);
+        const out_owned = try gpa.dupe(u8, out);
+        errdefer gpa.free(out_owned);
+        j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .snapshot = snapshot, .in = in_owned, .out = out_owned };
         j.thread = try std.Thread.spawn(.{}, run, .{j});
         return j;
     }
@@ -483,21 +608,52 @@ test "strokes: per-frame spans, undo/redo, clear, erase" {
     try std.testing.expect(!a.drawnIn(300, 399));
     try std.testing.expect(try a.redo());
     try std.testing.expect(a.drawnIn(300, 399));
-    try std.testing.expectEqual(@as(usize, 1), a.eraseNear(350, .{ 0.51, 0.5 }, 0.02, 1));
+    try std.testing.expectEqual(@as(usize, 1), try a.eraseNear(350, .{ 0.51, 0.5 }, 0.02, 1));
+    // Erasing undoes (the stroke comes back), and redoes.
+    try std.testing.expect(!a.drawnIn(300, 399));
+    try std.testing.expect(try a.undo());
+    try std.testing.expect(a.drawnIn(300, 399));
+    try std.testing.expect(try a.redo());
+    try std.testing.expect(!a.drawnIn(300, 399));
     // Clearing mid-span ends the stroke there; earlier frames keep it.
-    try std.testing.expectEqual(@as(usize, 1), a.clearAt(150));
+    try std.testing.expectEqual(@as(usize, 1), try a.clearAt(150));
     try std.testing.expect(a.drawnIn(100, 149));
     try std.testing.expect(!a.drawnIn(150, 1000));
-    try std.testing.expectEqual(@as(usize, 1), a.clearAt(100)); // at its first frame: gone
+    // Undone: the whole span again.
+    try std.testing.expect(try a.undo());
+    try std.testing.expect(a.drawnIn(150, 199));
+    try std.testing.expect(try a.redo());
+    try std.testing.expect(!a.drawnIn(150, 1000));
+    try std.testing.expectEqual(@as(usize, 1), try a.clearAt(100)); // at its first frame: gone
     try std.testing.expect(!a.drawnIn(0, 1000));
+    try std.testing.expect(try a.undo());
+    try std.testing.expect(a.drawnIn(100, 149));
+    try std.testing.expect(try a.redo());
     // Until deleted.
     a.begin(500, Annotations.forever, red);
     try a.add(&.{.{ .at = .{ 0.5, 0.5 } }});
     try a.end();
     try std.testing.expect(a.drawnIn(1_000_000_000_000, 1_000_000_000_001));
-    _ = a.clearAt(700);
+    _ = try a.clearAt(700);
     try std.testing.expect(a.drawnIn(600, 600) and !a.drawnIn(700, 700));
-    _ = a.clearAt(500);
+    _ = try a.clearAt(500);
+    // One eraser gesture over two strokes: one undo brings both back.
+    for ([_]f32{ 0.3, 0.6 }) |x| {
+        a.begin(0, 10, red);
+        try a.add(&.{.{ .at = .{ x, 0.5 } }});
+        try a.end();
+    }
+    a.beginErase();
+    try std.testing.expectEqual(@as(usize, 1), try a.eraseNear(5, .{ 0.3, 0.5 }, 0.02, 1));
+    try std.testing.expectEqual(@as(usize, 1), try a.eraseNear(5, .{ 0.6, 0.5 }, 0.02, 1));
+    a.endErase();
+    try std.testing.expect(!a.drawnIn(5, 5));
+    try std.testing.expect(try a.undo());
+    try std.testing.expectEqual(@as(usize, 2), a.strokes.items.len);
+    try std.testing.expect(a.strokes.items[0].id < a.strokes.items[1].id); // drawing order kept
+    try std.testing.expect(try a.undo()); // then the strokes themselves
+    try std.testing.expect(try a.undo());
+    try std.testing.expect(!a.drawnIn(5, 5));
     // Pressure: one filled outline for a smooth stroke, whatever the sample count;
     // a pen resting in place (repeated samples) adds nothing.
     a.begin(0, 10, red);
