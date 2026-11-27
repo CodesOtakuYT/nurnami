@@ -124,7 +124,7 @@ fn bin(u: *Ui, a: *App) void {
     const list = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 2 });
     defer list.end();
     for (pr.sources.items, 0..) |src, i| {
-        if (src.text != null or src.camera) continue; // titles and the camera live on the timeline
+        if (src.text != null) continue; // titles live on the timeline
         u.key(i + 1);
         const on = if (a.bin_selected) |b| b == i else false;
         const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 6)).rounded(8).background(if (on) .{ 1, 1, 1, 0.03 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 10, .cross = .center });
@@ -823,7 +823,7 @@ fn panel(u: *Ui, a: *App) void {
             u.textf(M.init().margin(.xy(8, 0)), .{ .face = .label, .color = u.theme.colors.primary }, "Exporting {d:.0}%", .{f * 100});
             u.animating = true; // keep the percentage moving
         } else if (w.textButton(u, "Export", .{ .icon = icons.@"file-video", .tooltip = "Render the project to an MP4 next to its first file (Ctrl+E)" }).clicked) a.act(.{ .edit = .export_project });
-        if (w.textButton(u, "Camera", .{ .icon = icons.webcam, .tooltip = "Add the live camera at the playhead (PipeWire)" }).clicked) a.act(.{ .edit = .add_camera });
+        if (w.textButton(u, "Camera", .{ .icon = icons.webcam, .tooltip = "Record from the camera (into the media bin)" }).clicked) a.act(.camera_open);
     }
     const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } };
     const r = editor.tracks.tracks(u, s, &a.view, M.init(), topts);
@@ -861,11 +861,49 @@ fn toast(u: *Ui, a: *App) void {
 
 // ── source monitor ────────────────────────────────────────────────────────
 
+/// The camera open in the source monitor: its live picture, Record / Stop (the
+/// take goes into the media bin), Close.
+fn cameraMonitor(u: *Ui, a: *App, cam: *editor.CameraRecorder) void {
+    u.animating = true; // live
+    {
+        const pic = u.box(M.init().fillMaxWidth().weighted(1).background(.{ 0, 0, 0, 1 }), .{ .content_align = .{ .center, .center } });
+        defer pic.end();
+        if (cam.preview()) |pv| {
+            const Pv = struct {
+                tex: u32,
+                aspect: f32,
+                fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+                    const v: *const @This() = @ptrCast(@alignCast(ctx));
+                    const w_ = @min(r.w, r.h * v.aspect);
+                    const h_ = w_ / v.aspect;
+                    p.image(.{ .x = r.x + (r.w - w_) / 2, .y = r.y + (r.h - h_) / 2, .w = w_, .h = h_ }, v.tex, .{ 0, 0, 1, 1 }, 0);
+                }
+            };
+            const v = u.frameAllocator().create(Pv) catch return;
+            v.* = .{ .tex = pv.tex, .aspect = @as(f32, @floatFromInt(pv.size[0])) / @as(f32, @floatFromInt(@max(1, pv.size[1]))) };
+            _ = u.canvas(M.init().fillMaxSize(), .{ .ctx = v, .draw = Pv.draw });
+        } else _ = u.text(.{}, "Waiting for the camera…", .{ .color = u.theme.colors.on_surface_dim });
+    }
+    const bar = u.row(M.init().fillMaxWidth().height(44).background(u.theme.colors.surface).padding(.xy(8, 4)), .{ .spacing = 8, .cross = .center });
+    defer bar.end();
+    const recording = cam.state() == .recording;
+    if (recording) {
+        if (w.textButton(u, "Stop", .{ .icon = icons.square, .tooltip = "Stop: the take goes into the media bin" }).clicked) a.act(.camera_stop);
+        u.spacer(M.init().size(10, 10).circle().background(.{ 0.95, 0.2, 0.2, 1 }));
+        const sec = cam.recorded();
+        u.textf(.{}, .{ .face = .title }, "{d}:{d:0>2}", .{ @as(u64, @intFromFloat(sec)) / 60, @as(u64, @intFromFloat(sec)) % 60 });
+    } else if (w.textButton(u, "Record", .{ .icon = icons.circle, .tooltip = "Record the camera and the microphone" }).clicked) a.act(.camera_record);
+    u.spacer(M.init().weighted(1));
+    if (cam.preview()) |pv| u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{d}×{d}", .{ pv.size[0], pv.size[1] });
+    if (w.textButton(u, "Close", .{ .icon = icons.x, .tooltip = "Close the camera" }).clicked) a.act(.camera_close);
+}
+
 /// The bin file chosen, playing in its own player above these controls: play,
 /// step, a scrub bar with the marked span, mark in / out, insert / overwrite.
 fn sourceMonitor(u: *Ui, a: *App) void {
     const col = u.column(M.init().fillMaxSize(), .{});
     defer col.end();
+    if (a.camera) |cam| return cameraMonitor(u, a, cam);
     const src = a.source orelse {
         const msg = u.box(M.init().fillMaxSize(), .{ .content_align = .{ .center, .center } });
         defer msg.end();

@@ -34,6 +34,12 @@ pub const Action = union(enum) {
     toggle_loop,
     /// The program monitor back to the whole frame.
     fit_view,
+    /// The camera in the source monitor (a preview to record from), and out.
+    camera_open,
+    camera_close,
+    /// Recording from it: start; stop (the file goes into the media bin).
+    camera_record,
+    camera_stop,
     /// Timeline zoom: ×factor about the playhead; 0 = fit the project.
     zoom: f32,
     edit: editor.ProjectSession.Op,
@@ -67,6 +73,8 @@ source_cell: flex.Node = undefined,
 /// frame (replacing a player destroys its layer, which can't happen while the
 /// frame is being prepared).
 source_pending: ?u32 = null,
+/// The camera, open in the source monitor (to record from).
+camera: ?*editor.CameraRecorder = null,
 /// A title's words being edited in place (double-click on it in the program
 /// monitor): applied on Enter or when the field loses focus, dropped on Esc.
 title_edit: ?struct { clip: u64, buf: lui.widgets.TextBuffer = .{}, frames: u32 = 0 } = null,
@@ -150,6 +158,10 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
 }
 
 pub fn deinit(a: *App) void {
+    if (a.camera) |c| {
+        a.cameraStop() catch {};
+        c.destroy();
+    }
     if (a.source) |src| src.player.destroy();
     a.session.deinit();
     a.win.destroy(); // the player and the overlay live in its tree
@@ -214,6 +226,32 @@ fn actOrFail(a: *App, action: Action) !void {
         .seek_by_s => |s| try p.seek(p.position() + @as(i64, @intFromFloat(s * std.time.ns_per_s)), .exact),
         .seek_to => |f| try p.seek(@intFromFloat(std.math.clamp(f, 0, 1) * @as(f32, @floatFromInt(p.duration()))), .exact),
         .fit_view => a.player().fitView(),
+        .camera_open => if (a.camera == null) {
+            // The source monitor shows the camera instead of a file.
+            if (a.source) |src| {
+                src.player.destroy();
+                a.source = null;
+            }
+            a.camera = editor.CameraRecorder.start(a.rt.gpa, a.rt, a.win.root.device) catch |e| {
+                a.toastf(icons.@"circle-alert", "No camera: {t}", .{e});
+                return;
+            };
+        },
+        .camera_close => if (a.camera) |c| {
+            if (c.state() == .recording) try a.cameraStop();
+            c.destroy();
+            a.camera = null;
+        },
+        .camera_record => if (a.camera) |c| {
+            const path = try a.session.freshPath("{s}", "camera");
+            c.record(path) catch |e| {
+                a.rt.gpa.free(path);
+                a.toastf(icons.@"circle-alert", "Can't record: {t}", .{e});
+                return;
+            };
+            a.toastf(icons.circle, "Recording {s}", .{std.fs.path.basename(path)});
+        },
+        .camera_stop => try a.cameraStop(),
         .toggle_loop => {
             a.loop = !a.loop;
             try p.setLooping(a.loop);
@@ -288,6 +326,19 @@ fn openSource(a: *App, i: u32) !void {
     a.source = .{ .player = p, .file = i };
 }
 
+/// The recording finished and into the media bin.
+fn cameraStop(a: *App) !void {
+    const c = a.camera orelse return;
+    if (c.state() != .recording) return;
+    const path = c.stop() catch |e| {
+        a.toastf(icons.@"circle-alert", "Recording failed: {t}", .{e});
+        return;
+    };
+    defer a.rt.gpa.free(path);
+    _ = try a.session.importFiles(&.{path});
+    a.toastf(icons.@"circle-check", "Recorded {s} — in the media bin", .{std.fs.path.basename(path)});
+}
+
 fn noTransform(_: *anyopaque, _: usize, _: i64) media.Composite.Transform {
     return .{};
 }
@@ -308,6 +359,11 @@ fn placeCell(a: *App, cell: flex.Node, p: Panel, last: *[4]f32) void {
 /// dropped on the window go into the bin.
 pub fn update(a: *App) !void {
     a.session.poll();
+    if (a.camera) |c| _ = c.update() catch |e| {
+        a.toastf(icons.@"circle-alert", "Camera: {t}", .{e});
+        c.destroy();
+        a.camera = null;
+    };
     if (a.source_pending) |i| {
         a.source_pending = null;
         a.openSource(i) catch |e| a.toastf(icons.@"circle-alert", "Can't open it: {t}", .{e});

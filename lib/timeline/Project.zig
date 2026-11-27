@@ -25,8 +25,6 @@ pub const Source = struct {
     has_video: bool,
     has_audio: bool,
     text: ?TextStyle = null,
-    /// A live camera (its picture whatever it sees now; any length).
-    camera: bool = false,
 };
 
 /// How a text clip's words look: size (a fraction of the canvas height), colour
@@ -363,7 +361,7 @@ pub fn clone(p: *const Project, gpa: std.mem.Allocator) !Project {
 
 /// Register a file (shared by path). Not an edit: sources outlive their clips.
 pub fn addSource(p: *Project, s: struct { path: []const u8, duration: i64, has_video: bool, has_audio: bool }) !SourceId {
-    for (p.sources.items, 0..) |x, i| if (x.text == null and !x.camera and std.mem.eql(u8, x.path, s.path)) return @intCast(i);
+    for (p.sources.items, 0..) |x, i| if (x.text == null and std.mem.eql(u8, x.path, s.path)) return @intCast(i);
     try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, s.path), .duration = s.duration, .has_video = s.has_video, .has_audio = s.has_audio });
     return @intCast(p.sources.items.len - 1);
 }
@@ -372,13 +370,6 @@ pub fn addSource(p: *Project, s: struct { path: []const u8, duration: i64, has_v
 pub fn addText(p: *Project, words: []const u8, style: TextStyle) !SourceId {
     for (p.sources.items, 0..) |x, i| if (x.text) |st| if (std.meta.eql(st, style) and std.mem.eql(u8, x.path, words)) return @intCast(i);
     try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, words), .duration = text_duration, .has_video = true, .has_audio = false, .text = style });
-    return @intCast(p.sources.items.len - 1);
-}
-
-/// The live camera source (one per project).
-pub fn addCamera(p: *Project) !SourceId {
-    for (p.sources.items, 0..) |x, i| if (x.camera) return @intCast(i);
-    try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, "Camera"), .duration = text_duration, .has_video = true, .has_audio = false, .camera = true });
     return @intCast(p.sources.items.len - 1);
 }
 

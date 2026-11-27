@@ -4,15 +4,21 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-// A camera's packed YUY2 frame (Y0 U Y1 V per pixel pair; BT.601, limited
-// range, sRGB transfer) into R'G'B'A — still sRGB-encoded, as decoded video
+// A camera's frame — packed YUY2 (Y0 U Y1 V per pixel pair; BT.601 limited
+// range) or decoded JPEG planes (BT.601 full range); sRGB transfer — into R'G'B'A — still sRGB-encoded, as decoded video
 // lanes are (the composite works in the lanes' encoding) —, fitted (contain)
 // and centred in the output, transparent around; optionally mirrored. Nearest
 // pixel pairs, chroma shared by each pair.
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(descriptor_heap) uniform writeonly image2D images[];
 layout(buffer_reference, scalar) readonly buffer Words { uint w[]; };
-layout(push_constant, scalar) uniform Push { uint64_t src; uvec2 src_size; uint stride; uint dst; uvec2 dst_size; uint mirror; } p;
+layout(push_constant, scalar) uniform Push { uint64_t src; uvec2 src_size; uint stride; uint dst; uvec2 dst_size; uint mirror; uint planar; uvec2 shift; uint chroma_stride; uint u_off; uint v_off; uint linear; } p;
+
+float decode(float v) { // sRGB → linear
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+uint byteAt(uint o) { return (Words(p.src).w[o >> 2u] >> ((o & 3u) * 8u)) & 0xffu; }
 
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
@@ -29,15 +35,28 @@ void main() {
     uint x = uint(q.x);
     uint y = uint(q.y);
     if (p.mirror != 0u) x = p.src_size.x - 1u - x;
-    // A pixel pair is one 32-bit word (rows are 4-byte aligned: even widths).
-    uint word = Words(p.src).w[(y * p.stride + (x & ~1u) * 2u) / 4u];
-    float Y = float((word >> ((x & 1u) * 16u)) & 0xffu);
-    float U = float((word >> 8u) & 0xffu) - 128.0;
-    float V = float(word >> 24u) - 128.0;
-    float yy = (Y - 16.0) * (255.0 / 219.0);
-    vec3 rgb = vec3(yy + 1.402 * (255.0 / 224.0) * V,
-                    yy - 0.344136 * (255.0 / 224.0) * U - 0.714136 * (255.0 / 224.0) * V,
-                    yy + 1.772 * (255.0 / 224.0) * U) / 255.0;
+    float Y, U, V, yk, ck;
+    if (p.planar != 0u) {
+        // JPEG: planar, full range.
+        uint co = (y >> p.shift.y) * p.chroma_stride + (x >> p.shift.x);
+        Y = float(byteAt(y * p.stride + x));
+        U = float(byteAt(p.u_off + co)) - 128.0;
+        V = float(byteAt(p.v_off + co)) - 128.0;
+        yk = Y;
+        ck = 1.0;
+    } else {
+        // YUY2: a pixel pair is one 32-bit word (rows 4-byte aligned), limited range.
+        uint word = Words(p.src).w[(y * p.stride + (x & ~1u) * 2u) / 4u];
+        Y = float((word >> ((x & 1u) * 16u)) & 0xffu);
+        U = float((word >> 8u) & 0xffu) - 128.0;
+        V = float(word >> 24u) - 128.0;
+        yk = (Y - 16.0) * (255.0 / 219.0);
+        ck = 255.0 / 224.0;
+    }
+    vec3 rgb = vec3(yk + 1.402 * ck * V,
+                    yk - 0.344136 * ck * U - 0.714136 * ck * V,
+                    yk + 1.772 * ck * U) / 255.0;
     rgb = clamp(rgb, 0.0, 1.0);
+    if (p.linear != 0u) rgb = vec3(decode(rgb.r), decode(rgb.g), decode(rgb.b));
     imageStore(images[p.dst], ivec2(id), vec4(rgb, 1.0));
 }

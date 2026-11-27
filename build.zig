@@ -68,7 +68,6 @@ const libs = [_]Lib{
         },
     },
     .{ .name = "pipewire", .deps = &.{"sys"}, .c_libs = &.{"libpipewire-0.3"} },
-    .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats" }, .c_from = "pipewire", .shaders = &.{"yuy2.comp"} },
     .{ .name = "audio", .deps = &.{ "sys", "formats", "pipewire" }, .c_from = "pipewire" },
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak" }, .vendored = &.{"sheenbidi"} },
@@ -78,6 +77,7 @@ const libs = [_]Lib{
     .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_bin.comp", "vector_flatten.comp", "vector_measure.comp", "vector_stroke.comp", "vector_raster.comp" } },
     .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp", "thumb.comp", "fit.comp", "composite.comp", "wave_peaks.comp", "wave_draw.comp" } },
+    .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats", "media" }, .c_from = "pipewire", .shaders = &.{"yuy2.comp"} },
     .{ .name = "annotate", .deps = &.{ "sys", "gpu", "media", "vector" }, .c_from = "container" },
     .{ .name = "ml", .deps = &.{"gpu"} },
     // Editing: a cut timeline (clips, edits, undo) — pure data, no GPU.

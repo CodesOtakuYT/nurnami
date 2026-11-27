@@ -14,7 +14,6 @@ const gpu = rtm.gpu;
 const TextLayers = @import("TextLayers.zig");
 const Scene = @import("Scene.zig");
 const Export = @import("Export.zig");
-const capture = @import("capture");
 const Project = @import("timeline").Project;
 const Session = @import("Session.zig");
 
@@ -75,8 +74,6 @@ pub const Op = union(enum) {
     jump_key: i32,
     /// The project rendered to a file (next to its first file: <name>-edit-N.mp4).
     export_project,
-    /// The live camera (10 s) at the playhead, on top of every picture.
-    add_camera,
     /// A title (5 s) at the playhead, on top of every picture.
     add_text: []const u8,
     /// A text clip's words and look.
@@ -124,11 +121,6 @@ lanes: std.ArrayList(Lane) = .empty,
 dissolves: std.ArrayList(Dissolve) = .empty,
 /// Text clips' pictures.
 texts: TextLayers,
-/// The live camera, while a camera clip is on the timeline (and its picture,
-/// canvas-sized; the frame it holds).
-camera: ?*capture.Camera = null,
-cam_img: ?struct { id: gpu.ImageId, storage: gpu.Heap.Index, sampled: gpu.Heap.Index } = null,
-cam_seq: u64 = 0,
 rt: *rtm.Runtime,
 device: *rtm.Device,
 /// The export running, and where it writes (owned).
@@ -356,53 +348,6 @@ fn isText(s: *const ProjectSession, src: Project.SourceId) bool {
     return s.project.sources.items[src].text != null;
 }
 
-fn isCamera(s: *const ProjectSession, src: Project.SourceId) bool {
-    return s.project.sources.items[src].camera;
-}
-
-/// Drawn by the session, not decoded (titles, the camera).
-fn isOwnPicture(s: *const ProjectSession, src: Project.SourceId) bool {
-    return s.isText(src) or s.isCamera(src);
-}
-
-fn hasCameraClip(s: *const ProjectSession) bool {
-    for (s.project.tracks.items) |*t| for (t.clips.items) |c| if (s.isCamera(c.source)) return true;
-    return false;
-}
-
-/// The camera streaming (PipeWire's default camera), if not already.
-fn startCamera(s: *ProjectSession) !void {
-    if (s.camera != null) return;
-    const core = try s.rt.pipewireSession();
-    const cam = try s.gpa.create(capture.Camera);
-    errdefer s.gpa.destroy(cam);
-    try cam.init(s.gpa, s.ctx, core, null);
-    cam.on_frame = .{ .ctx = s, .f = cameraFrame };
-    s.camera = cam;
-    s.cam_seq = 0;
-}
-
-/// Off (its light too) — once no clip shows it. The GPU may still be reading
-/// its last frame: the device goes idle first.
-fn stopCamera(s: *ProjectSession) void {
-    const cam = s.camera orelse return;
-    s.ctx.device.deviceWaitIdle() catch {};
-    cam.deinit();
-    s.gpa.destroy(cam);
-    s.camera = null;
-    if (s.cam_img) |m| {
-        s.heap.release(m.storage);
-        s.heap.release(m.sampled);
-        s.ctx.resources.destroy(s.ctx, .image, m.id);
-        s.cam_img = null;
-    }
-}
-
-fn cameraFrame(ctx: *anyopaque) void {
-    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
-    s.player.invalidate(); // composite the new picture
-}
-
 /// The compositor asks: lane `lane`'s own picture at `t` — a title's, if one is there.
 fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
@@ -412,7 +357,6 @@ fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
     const tr = &s.project.tracks.items[s.lanes.items[lane].track];
     const i = tr.clipAt(tl) orelse return null;
     const src = tr.clips.items[i].source;
-    if (s.isCamera(src)) return if (s.cam_img) |m| (if (s.cam_seq > 0) m.sampled else null) else null;
     if (!s.isText(src)) return null;
     return s.texts.image(src);
 }
@@ -420,19 +364,6 @@ fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
 /// Before compositing: every title in the project drawn (once each).
 fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
-    // The camera's newest frame into its picture.
-    if (s.camera) |cam| if (cam.seq != s.cam_seq) {
-        if (s.cam_img == null) {
-            const id = try p.ctx.resources.createImage(p.ctx, "editor: camera picture", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = s.canvas[0], .height = s.canvas[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
-            const img = p.ctx.resources.get(.image, id);
-            img.initBarrier(p.cmd, gpu.Scope.compute_write);
-            s.cam_img = .{ .id = id, .storage = try p.heap.image(p.ctx, .storage, img.handle, img.format), .sampled = try p.heap.image(p.ctx, .sampled, img.handle, img.format) };
-        }
-        p.heap.bind(p.cmd);
-        gpu.barrier(p.cmd, gpu.Scope.compute_sample, gpu.Scope.compute_write);
-        if (cam.record(p.cmd, s.cam_img.?.storage, s.canvas, false)) s.cam_seq = cam.seq;
-        gpu.barrier(p.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
-    };
     for (s.project.tracks.items) |*t| if (t.kind == .video) for (t.clips.items) |c| if (s.isText(c.source)) {
         try s.texts.ensure(p.ctx, p.heap, p.rec, p.cmd, &s.project, c.source);
     };
@@ -459,28 +390,35 @@ pub fn poll(s: *ProjectSession) void {
     s.exporting = null;
 }
 
+/// A new file's path next to the project's first file: `fmt` (one {s}: `arg`)
+/// then "-N.mp4", N the first not taken. Caller owns it.
+pub fn freshPath(s: *const ProjectSession, comptime fmt: []const u8, arg: []const u8) ![]u8 {
+    const gpa = s.gpa;
+    const first = for (s.project.sources.items) |x| {
+        if (x.text == null) break x.path;
+    } else ".";
+    const dir = std.fs.path.dirname(first) orelse ".";
+    var n: u32 = 1;
+    while (true) : (n += 1) {
+        const p = try std.fmt.allocPrint(gpa, "{s}/" ++ fmt ++ "-{d}.mp4", .{ dir, arg, n });
+        const pz = try gpa.dupeSentinel(u8, p, 0);
+        defer gpa.free(pz);
+        const linux = std.os.linux;
+        if (linux.errno(linux.faccessat(linux.AT.FDCWD, pz, linux.F_OK, 0)) != .SUCCESS) return p; // free
+        gpa.free(p);
+    }
+}
+
 /// The project as it is now, rendered on another thread.
 fn startExport(s: *ProjectSession) !void {
     if (s.exporting != null) return s.sayf(.refused, "Already exporting", .{});
     const gpa = s.gpa;
     const total = s.project.duration();
     if (total <= 0) return s.sayf(.refused, "Nothing to export", .{});
-    if (s.hasCameraClip()) s.sayf(.nothing, "The live camera isn't exported (it shows nothing)", .{});
-    // Next to the first file, a name not taken yet.
     const first = for (s.project.sources.items) |x| {
-        if (x.text == null and !x.camera) break x.path;
+        if (x.text == null) break x.path;
     } else return s.sayf(.refused, "Nothing to export", .{});
-    const dir = std.fs.path.dirname(first) orelse ".";
-    const stem = std.fs.path.stem(first);
-    var n: u32 = 1;
-    const out = while (true) : (n += 1) {
-        const p = try std.fmt.allocPrint(gpa, "{s}/{s}-edit-{d}.mp4", .{ dir, stem, n });
-        const pz = try gpa.dupeSentinel(u8, p, 0);
-        defer gpa.free(pz);
-        const linux = std.os.linux;
-        if (linux.errno(linux.faccessat(linux.AT.FDCWD, pz, linux.F_OK, 0)) != .SUCCESS) break p; // free
-        gpa.free(p);
-    };
+    const out = try s.freshPath("{s}-edit", std.fs.path.stem(first));
     errdefer gpa.free(out);
     const b = try s.build(); // also fills lanes/dissolves as exported
     var b_owned = true;
@@ -521,18 +459,6 @@ fn startExport(s: *ProjectSession) !void {
     s.sayf(.exporting, "Exporting {s}…", .{std.fs.path.basename(out)});
 }
 
-/// The camera source, with the per-source lists the session keeps.
-fn cameraSource(s: *ProjectSession) !Project.SourceId {
-    const before = s.project.sources.items.len;
-    const id = try s.project.addCamera();
-    if (id >= before) {
-        try s.thumbs.append(s.gpa, null);
-        try s.sizes.append(s.gpa, s.canvas);
-        try s.waves.append(s.gpa, null);
-    }
-    return id;
-}
-
 /// A text source, with the per-source lists the session keeps.
 fn textSource(s: *ProjectSession, words: []const u8, style: Project.TextStyle) !Project.SourceId {
     const before = s.project.sources.items.len;
@@ -550,7 +476,6 @@ pub fn deinit(s: *ProjectSession) void {
     if (s.exporting) |e| e.destroy(); // stops it
     if (s.export_path) |p| s.gpa.free(p);
     s.texts.deinit(s.ctx, s.heap);
-    s.stopCamera();
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
     s.thumbs.deinit(s.gpa);
     s.sizes.deinit(s.gpa);
@@ -600,7 +525,7 @@ const Built = struct {
 /// past its out, b before its in); 0: none.
 fn dissolveHalf(s: *const ProjectSession, a: Project.Clip, b: Project.Clip) i64 {
     if (a.xf.dissolve <= 0 or b.at != a.end()) return 0;
-    if (s.isOwnPicture(a.source) or s.isOwnPicture(b.source)) return 0; // titles and the camera fade instead
+    if (s.isText(a.source) or s.isText(b.source)) return 0; // titles fade instead
     const want: i64 = @intFromFloat(a.xf.dissolve * 0.5e9);
     const after = s.project.sources.items[a.source].duration - a.out;
     const half = @min(want, @min(after, b.in));
@@ -652,7 +577,7 @@ fn build(s: *ProjectSession) !Built {
             // Audio crossfade: the outgoing part fades out over the dissolve.
             // A title isn't decoded: its lane plays nothing there (the
             // compositor shows its picture, imageAt).
-            if (s.isOwnPicture(c.source)) {
+            if (s.isText(c.source)) {
                 try main.append(gpa, .{ .source = gap, .in = 0, .out = c.len() });
                 cursor = c.end();
                 continue;
@@ -701,8 +626,6 @@ fn build(s: *ProjectSession) !Built {
 
 /// The player plays the project as it is now, landing at timeline time `at`.
 fn sync(s: *ProjectSession, at: i64) !void {
-    if (s.camera != null and !s.hasCameraClip()) s.stopCamera();
-    if (s.camera == null and s.hasCameraClip()) s.startCamera() catch |e| s.sayf(.failed, "No camera: {t}", .{e});
     const b = try s.build();
     defer b.deinit(s.gpa);
     const files = try s.paths();
@@ -958,10 +881,9 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
         .export_project => try s.startExport(),
-        .add_camera, .add_text => {
-            const camera = op == .add_camera;
-            const src = if (camera) try s.cameraSource() else try s.textSource(op.add_text, .{});
-            const len: i64 = @as(i64, if (camera) 10 else 5) * std.time.ns_per_s;
+        .add_text => |words| {
+            const src = try s.textSource(words, .{});
+            const len: i64 = 5 * std.time.ns_per_s;
             // The topmost video track if free there, else a new one on top.
             var top: ?usize = null;
             for (p.tracks.items, 0..) |*t, i| if (t.kind == .video) {
@@ -977,7 +899,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             p.apply(.{ .place = .{ .track = track, .source = src, .in = 0, .out = len, .at = head } }) catch |e| return s.refused(e);
             s.setSelection(&.{p.tracks.items[track].clips.items[p.tracks.items[track].clipAt(head).?].id});
             try s.sync(head);
-            s.sayf(.moved, "Added {s}", .{if (camera) "the camera" else "a title"});
+            s.sayf(.moved, "Added a title", .{});
         },
         .set_text => |x| {
             const src = try s.textSource(x.words, x.style);
@@ -1307,8 +1229,7 @@ pub fn clipBox(s: *const ProjectSession, source: Project.SourceId, xf: Project.T
         const h = e[1] * xf.scale;
         return .{ (cs[0] - w) / 2 + xf.x * cs[0], (cs[1] - h) / 2 + xf.y * cs[1], w, h };
     }
-    // The camera: its negotiated size once streaming.
-    const sz = if (s.isCamera(source)) (if (s.camera) |cam| (if (cam.size[0] > 0) cam.size else s.canvas) else s.canvas) else s.sizes.items[source];
+    const sz = s.sizes.items[source];
     const ss: [2]f32 = .{ @floatFromInt(@max(1, sz[0])), @floatFromInt(@max(1, sz[1])) };
     const k = @min(cs[0] / ss[0], cs[1] / ss[1]) * xf.scale;
     const w = ss[0] * k;

@@ -1,26 +1,32 @@
 //! A camera from PipeWire (a `Video/Source` node — the session's default camera,
 //! or a named one) as GPU-readable frames.
 //!
-//! Webcams give packed YUY2 in plain memory (no dma-bufs), so each newest frame
-//! is copied once into a mapped GPU buffer slot (a ring: the GPU may still read
-//! the previous ones) and the PipeWire buffer goes straight back; a compute
+//! Webcams give Motion-JPEG (preferred: full HD at 30 fps over USB 2) or packed
+//! YUY2, in plain memory (no dma-bufs). A YUY2 frame is copied once into a mapped
+//! GPU buffer slot (a ring: the GPU may still read the previous ones); a JPEG is
+//! copied out and decoded on a worker thread (CPU: libavcodec), its planes
+//! written into the next slot and published to the loop's thread at its next
+//! `process`. Every PipeWire buffer goes straight back. A compute
 //! shader (`record`) turns it into R'G'B' (sRGB-encoded, as decoded video is), fitted into the consumer's
 //! image. Only the newest frame matters: older ones are dropped unread.
 //!
-//! Negotiation: offer YUY2 at sizes up to 1920×1080 (default 1280×720) and up to
-//! 60 fps (default 30) → the producer fixes one → we ask for mappable memory
-//! buffers → streaming.
+//! Negotiation: offer MJPEG then YUY2 at sizes up to 1920×1080 (default full HD)
+//! and up to 60 fps (default 30) → the producer fixes one → we ask for mappable
+//! memory buffers → streaming.
 const Camera = @This();
 const std = @import("std");
 const gpu = @import("gpu");
 const pipewire = @import("pipewire");
 const pod = pipewire.pod;
 const c = @import("c");
+const sys = @import("sys");
+const media = @import("media");
 const spirv = @import("spirv");
 const vk = gpu.vk;
 const log = std.log.scoped(.camera);
 
 pub const State = enum { negotiating, streaming, failed };
+pub const Format = enum(u32) { yuy2 = 0, mjpg = 1 };
 
 /// GPU buffer slots for frames (the newest, and ones the GPU may be reading).
 const ring = 4;
@@ -31,6 +37,23 @@ stream: *c.struct_pw_stream,
 hook: c.struct_spa_hook = undefined,
 state: State = .negotiating,
 size: [2]u32 = .{ 0, 0 },
+format: Format = .yuy2,
+/// The published frame's chroma subsampling (planar: log2 x, y).
+shift: [2]u32 = .{ 1, 0 },
+/// MJPEG: the worker decoding frames (and what it hands over).
+worker: ?std.Thread = null,
+work_ev: ?sys.EventFd = null,
+stop: std.atomic.Value(bool) = .init(false),
+lock: sys.SpinLock = .{},
+/// The newest compressed frame not taken by the worker yet (under `lock`).
+pending: std.ArrayList(u8) = .empty,
+has_pending: bool = false,
+/// Decoded by the worker: slot and its chroma shift, published as `done_seq`.
+done_slot: std.atomic.Value(u32) = .init(0),
+done_shift: std.atomic.Value(u32) = .init(0),
+done_seq: std.atomic.Value(u64) = .init(0),
+/// The worker's next slot (it owns it).
+write_slot: usize = 0,
 stride: u32 = 0,
 /// Frame slots (allocated on negotiation, `slot_bytes` each).
 frames: ?gpu.Resources.BufferId = null,
@@ -53,22 +76,34 @@ pub fn init(self: *Camera, gpa: std.mem.Allocator, ctx: *const gpu.Context, core
     if (target) |t| _ = c.pw_properties_set(props, c.PW_KEY_TARGET_OBJECT, t.ptr);
     self.stream = c.pw_stream_new(core.core, "nurnami camera", props) orelse return error.PipeWire;
     c.pw_stream_add_listener(self.stream, &self.hook, &events, self);
-    var buf: [2048]u8 align(8) = undefined;
+    var buf: [4096]u8 align(8) = undefined;
     var b = pod.Builder.init(&buf);
-    var params = [_][*c]const c.struct_spa_pod{try b.object(.{ .type = c.SPA_TYPE_OBJECT_Format, .id = c.SPA_PARAM_EnumFormat, .props = &.{
-        .{ .key = c.SPA_FORMAT_mediaType, .value = .id(c.SPA_MEDIA_TYPE_video) },
-        .{ .key = c.SPA_FORMAT_mediaSubtype, .value = .id(c.SPA_MEDIA_SUBTYPE_raw) },
-        .{ .key = c.SPA_FORMAT_VIDEO_format, .value = .id(c.SPA_VIDEO_FORMAT_YUY2) },
-        .{ .key = c.SPA_FORMAT_VIDEO_size, .value = .{ .choice = .{ .range = .{ .{ .rectangle = .{ .width = 1280, .height = 720 } }, .{ .rectangle = .{ .width = 1, .height = 1 } }, .{ .rectangle = .{ .width = 1920, .height = 1080 } } } } } },
-        .{ .key = c.SPA_FORMAT_VIDEO_framerate, .value = .{ .choice = .{ .range = .{ .{ .fraction = .{ .num = 30, .denom = 1 } }, .{ .fraction = .{ .num = 0, .denom = 1 } }, .{ .fraction = .{ .num = 60, .denom = 1 } } } } } },
-    } })};
-    if (c.pw_stream_connect(self.stream, c.SPA_DIRECTION_INPUT, c.PW_ID_ANY, c.PW_STREAM_FLAG_AUTOCONNECT | c.PW_STREAM_FLAG_MAP_BUFFERS, &params, 1) < 0) return error.PipeWireConnect;
+    const size: pod.Prop = .{ .key = c.SPA_FORMAT_VIDEO_size, .value = .{ .choice = .{ .range = .{ .{ .rectangle = .{ .width = 1920, .height = 1080 } }, .{ .rectangle = .{ .width = 1, .height = 1 } }, .{ .rectangle = .{ .width = 1920, .height = 1080 } } } } } };
+    const rate: pod.Prop = .{ .key = c.SPA_FORMAT_VIDEO_framerate, .value = .{ .choice = .{ .range = .{ .{ .fraction = .{ .num = 30, .denom = 1 } }, .{ .fraction = .{ .num = 0, .denom = 1 } }, .{ .fraction = .{ .num = 60, .denom = 1 } } } } } };
+    var params = [_][*c]const c.struct_spa_pod{
+        try b.object(.{ .type = c.SPA_TYPE_OBJECT_Format, .id = c.SPA_PARAM_EnumFormat, .props = &.{
+            .{ .key = c.SPA_FORMAT_mediaType, .value = .id(c.SPA_MEDIA_TYPE_video) },
+            .{ .key = c.SPA_FORMAT_mediaSubtype, .value = .id(c.SPA_MEDIA_SUBTYPE_mjpg) },
+            size,
+            rate,
+        } }),
+        try b.object(.{ .type = c.SPA_TYPE_OBJECT_Format, .id = c.SPA_PARAM_EnumFormat, .props = &.{
+            .{ .key = c.SPA_FORMAT_mediaType, .value = .id(c.SPA_MEDIA_TYPE_video) },
+            .{ .key = c.SPA_FORMAT_mediaSubtype, .value = .id(c.SPA_MEDIA_SUBTYPE_raw) },
+            .{ .key = c.SPA_FORMAT_VIDEO_format, .value = .id(c.SPA_VIDEO_FORMAT_YUY2) },
+            size,
+            rate,
+        } }),
+    };
+    if (c.pw_stream_connect(self.stream, c.SPA_DIRECTION_INPUT, c.PW_ID_ANY, c.PW_STREAM_FLAG_AUTOCONNECT | c.PW_STREAM_FLAG_MAP_BUFFERS, &params, params.len) < 0) return error.PipeWireConnect;
 }
 
 /// The GPU is past every recorded read by now (the caller's frames went first).
 pub fn deinit(self: *Camera) void {
     _ = c.pw_stream_disconnect(self.stream);
     c.pw_stream_destroy(self.stream);
+    self.stopWorker();
+    self.pending.deinit(self.gpa);
     if (self.frames) |f| self.ctx.resources.destroy(self.ctx, .buffer, f);
     for (self.retired.items) |f| self.ctx.resources.destroy(self.ctx, .buffer, f);
     self.retired.deinit(self.gpa);
@@ -79,16 +114,32 @@ pub fn deinit(self: *Camera) void {
 /// sRGB-encoded RGBA, as decoded video frames are): fitted, centred, transparent around; the
 /// picture mirrored if `mirror` (as a selfie view). Heap bound. False: no frame yet.
 pub fn record(self: *const Camera, cmd: vk.CommandBufferProxy, dst: gpu.Heap.Index, dst_size: [2]u32, mirror: bool) bool {
+    return self.recordAs(cmd, dst, dst_size, mirror, false);
+}
+
+/// As `record`, in linear light if `linear` (for drawing as an image, and an
+/// encoder told so).
+pub fn recordAs(self: *const Camera, cmd: vk.CommandBufferProxy, dst: gpu.Heap.Index, dst_size: [2]u32, mirror: bool, linear: bool) bool {
     if (self.seq == 0) return false;
     const f = self.ctx.resources.get(.buffer, self.frames.?);
     gpu.Shader.bindCompute(cmd, self.shader);
-    gpu.Heap.push(cmd, &extern struct { src: u64, src_size: [2]u32, stride: u32, dst: u32, dst_size: [2]u32, mirror: u32 }{
+    const w = self.size[0];
+    const h = self.size[1];
+    const cw = (w + (@as(u32, 1) << @intCast(self.shift[0])) - 1) >> @intCast(self.shift[0]);
+    const ch = (h + (@as(u32, 1) << @intCast(self.shift[1])) - 1) >> @intCast(self.shift[1]);
+    gpu.Heap.push(cmd, &extern struct { src: u64, src_size: [2]u32, stride: u32, dst: u32, dst_size: [2]u32, mirror: u32, planar: u32, shift: [2]u32, chroma_stride: u32, u_off: u32, v_off: u32, linear: u32 }{
         .src = f.address + self.newest * self.slot_bytes,
         .src_size = self.size,
-        .stride = self.stride,
+        .stride = if (self.format == .mjpg) w else self.stride,
         .dst = dst.slot(),
         .dst_size = dst_size,
         .mirror = @intFromBool(mirror),
+        .planar = @intFromBool(self.format == .mjpg),
+        .shift = self.shift,
+        .chroma_stride = cw,
+        .u_off = w * h,
+        .v_off = w * h + cw * ch,
+        .linear = @intFromBool(linear),
     });
     cmd.dispatch((dst_size[0] + 15) / 16, (dst_size[1] + 7) / 8, 1);
     return true;
@@ -123,17 +174,34 @@ fn onParam(data: ?*anyopaque, id: u32, param: [*c]const c.struct_spa_pod) callco
 }
 
 fn negotiated(self: *Camera, r: pod.Reader) !void {
-    const fmt = try (r.prop(c.SPA_FORMAT_VIDEO_format) orelse return error.NoFormat).value.get(u32);
-    if (fmt != c.SPA_VIDEO_FORMAT_YUY2) return error.NotYuy2;
+    const sub = try (r.prop(c.SPA_FORMAT_mediaSubtype) orelse return error.NoFormat).value.get(u32);
+    if (sub == c.SPA_MEDIA_SUBTYPE_mjpg) {
+        self.format = .mjpg;
+    } else {
+        const fmt = try (r.prop(c.SPA_FORMAT_VIDEO_format) orelse return error.NoFormat).value.get(u32);
+        if (fmt != c.SPA_VIDEO_FORMAT_YUY2) return error.NotYuy2;
+        self.format = .yuy2;
+        self.shift = .{ 1, 0 };
+    }
     const size = try (r.prop(c.SPA_FORMAT_VIDEO_size) orelse return error.NoSize).value.get(pod.Rectangle);
+    self.stopWorker(); // a renegotiation: the old one may write old slots
     self.size = .{ size.width, size.height };
     self.stride = size.width * 2;
     // Slots for this size (a previous set may still be read: retired, not freed).
+    // Big enough for YUY2 or planar 4:2:2 (both two bytes a pixel).
     if (self.frames) |f| try self.retired.append(self.gpa, f);
     self.slot_bytes = std.mem.alignForward(usize, @as(usize, self.stride) * size.height, 256);
     self.frames = try self.ctx.resources.createBuffer(self.ctx, "capture: camera frames", ring * self.slot_bytes);
     self.seq = 0;
-    log.info("camera: YUY2 {d}x{d}", .{ size.width, size.height });
+    self.newest = 0;
+    self.write_slot = 1;
+    self.done_seq.store(0, .release);
+    if (self.format == .mjpg) {
+        self.stop.store(false, .release);
+        self.work_ev = try sys.EventFd.init();
+        self.worker = try std.Thread.spawn(.{}, work, .{self});
+    }
+    log.info("camera: {t} {d}x{d}", .{ self.format, size.width, size.height });
     var buf: [512]u8 align(8) = undefined;
     var b = pod.Builder.init(&buf);
     var params = [_][*c]const c.struct_spa_pod{try b.object(.{ .type = c.SPA_TYPE_OBJECT_ParamBuffers, .id = c.SPA_PARAM_Buffers, .props = &.{
@@ -143,9 +211,75 @@ fn negotiated(self: *Camera, r: pod.Reader) !void {
     self.state = .streaming;
 }
 
-/// The newest buffer into the next slot; every buffer straight back.
+fn stopWorker(self: *Camera) void {
+    const t = self.worker orelse return;
+    self.stop.store(true, .release);
+    self.work_ev.?.poke();
+    t.join();
+    self.work_ev.?.deinit();
+    self.worker = null;
+    self.work_ev = null;
+}
+
+/// The decode thread: the newest JPEG handed over → planes into its next slot,
+/// published (`done_*`) for the loop's thread.
+fn work(self: *Camera) void {
+    var jpeg = media.Jpeg.init(self.gpa) catch |e| {
+        log.err("no MJPEG decoder: {t}", .{e});
+        return;
+    };
+    defer jpeg.deinit();
+    var mine: std.ArrayList(u8) = .empty;
+    defer mine.deinit(self.gpa);
+    var n: u64 = 0;
+    while (!self.stop.load(.acquire)) {
+        var v: u64 = 0;
+        _ = std.os.linux.read(self.work_ev.?.fd, std.mem.asBytes(&v), 8);
+        if (self.stop.load(.acquire)) break;
+        {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (!self.has_pending) continue;
+            std.mem.swap(std.ArrayList(u8), &mine, &self.pending);
+            self.has_pending = false;
+        }
+        const p = jpeg.decode(mine.items) catch continue;
+        if (p.width != self.size[0] or p.height != self.size[1]) continue;
+        const cw = (p.width + (@as(u32, 1) << p.shift[0]) - 1) >> p.shift[0];
+        const ch = (p.height + (@as(u32, 1) << p.shift[1]) - 1) >> p.shift[1];
+        if (@as(usize, p.width) * p.height + 2 * @as(usize, cw) * ch > self.slot_bytes) continue;
+        const slot = self.write_slot;
+        const dst = self.ctx.resources.get(.buffer, self.frames.?).mapped[slot * self.slot_bytes ..];
+        // Tightly packed planes: Y, then Cb, then Cr.
+        for (0..p.height) |y| @memcpy(dst[y * p.width ..][0..p.width], p.planes[0][y * p.strides[0] ..][0..p.width]);
+        const uo = @as(usize, p.width) * p.height;
+        for (0..ch) |y| {
+            @memcpy(dst[uo + y * cw ..][0..cw], p.planes[1][y * p.strides[1] ..][0..cw]);
+            @memcpy(dst[uo + cw * ch + y * cw ..][0..cw], p.planes[2][y * p.strides[2] ..][0..cw]);
+        }
+        self.write_slot = (slot + 1) % ring;
+        n += 1;
+        self.done_slot.store(@intCast(slot), .release);
+        self.done_shift.store(@as(u32, p.shift[0]) | (@as(u32, p.shift[1]) << 8), .release);
+        self.done_seq.store(n, .release);
+    }
+}
+
+/// The newest buffer into the next slot (MJPEG: to the worker); every buffer
+/// straight back.
 fn onProcess(data: ?*anyopaque) callconv(.c) void {
     const self = from(data);
+    // A frame the worker finished since: shown from now on.
+    if (self.format == .mjpg) {
+        const done = self.done_seq.load(.acquire);
+        if (done != 0 and done != self.seq) {
+            self.newest = self.done_slot.load(.acquire);
+            const sh = self.done_shift.load(.acquire);
+            self.shift = .{ sh & 0xff, sh >> 8 };
+            self.seq = done;
+            if (self.on_frame) |cb| cb.f(cb.ctx);
+        }
+    }
     var newest: ?*c.struct_pw_buffer = null;
     while (c.pw_stream_dequeue_buffer(self.stream)) |pwb| {
         if (newest) |old| _ = c.pw_stream_queue_buffer(self.stream, old);
@@ -156,6 +290,16 @@ fn onProcess(data: ?*anyopaque) callconv(.c) void {
     const frames = self.frames orelse return;
     const d = &pwb.*.buffer.*.datas[0];
     if (d.data == null or d.chunk.*.size == 0) return;
+    if (self.format == .mjpg) {
+        const src: [*]const u8 = @as([*]const u8, @ptrCast(d.data.?)) + d.chunk.*.offset;
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.pending.clearRetainingCapacity();
+        self.pending.appendSlice(self.gpa, src[0..d.chunk.*.size]) catch return;
+        self.has_pending = true;
+        self.work_ev.?.poke();
+        return;
+    }
     const stride: u32 = if (d.chunk.*.stride > 0) @intCast(d.chunk.*.stride) else self.stride;
     const rows = self.size[1];
     const need = @as(usize, stride) * rows;
@@ -215,4 +359,16 @@ test "camera: YUY2 converted on the GPU — limited-range grey and colour, fitte
     // Left: red.
     try std.testing.expect(px[1][0] > 0.8 and px[1][1] < 0.05 and px[1][2] < 0.05);
     try std.testing.expectEqual(@as(f32, 1), @as(f32, px[1][3]));
+    // A decoded JPEG (planar 4:2:2, full range): Y 200, neutral chroma → 200/255 grey.
+    cam.format = .mjpg;
+    cam.shift = .{ 1, 0 };
+    @memset(m[0..8], 200); // Y 4×2
+    @memset(m[8..16], 128); // Cb, Cr 2×2 each
+    const cmd2 = try rec.begin(ctx);
+    heap.bind(cmd2);
+    try std.testing.expect(cam.record(cmd2, st, .{ W, H }, false));
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    try img.readback(ctx, std.mem.sliceAsBytes(&px));
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0 / 255.0), @as(f32, px[3][0]), 0.005);
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0 / 255.0), @as(f32, px[3][2]), 0.005);
 }
