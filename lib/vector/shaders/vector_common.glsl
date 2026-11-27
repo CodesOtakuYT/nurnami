@@ -74,6 +74,7 @@ layout(push_constant, scalar) uniform Push {
     vec2 view_scale; vec2 view_offset;   // document → pixels
     uint target; uvec2 size;
     vec4 tint;                           // a > 0: solid paints take this color (icons)
+    uint mode;                           // 0 replace (write linear premultiplied), 1 over the target's encoded content
 } p;
 
 vec2 apply(vec2 m0, vec2 m1, vec2 m2, vec2 v) { return m0 * v.x + m1 * v.y + m2; }

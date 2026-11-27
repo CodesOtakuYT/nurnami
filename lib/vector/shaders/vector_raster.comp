@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_descriptor_heap : require
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
 #include "vector_common.glsl"
 #include "color.glsl" // API colors are SDR-encoded (pure 2.2, as everywhere: lib/gpu/color.zig)
 // Tiled raster: one workgroup per 16×16 tile. For each shape whose bbox touches
@@ -15,7 +16,7 @@
 // as SVG/Lottie define, converted to linear premultiplied once at the end.
 // Every loop is bounded by real counts; barriers sit in uniform control flow.
 layout(local_size_x = 16, local_size_y = 16) in;
-layout(descriptor_heap) uniform writeonly image2D images[];
+layout(descriptor_heap) uniform image2D images[]; // read in mode 1 (over the target)
 
 const uint chunk = 256u;
 const float fixed_one = 65536.0;
@@ -204,7 +205,9 @@ void main() {
     vec2 px = vec2(id);
     vec2 c = px + 0.5;
     uint row = gl_LocalInvocationID.y;
-    vec4 acc = vec4(0);
+    // Mode 1 starts from the target's (opaque, encoded) pixel: compositing happens
+    // in that encoding already.
+    vec4 acc = p.mode == 1u && inside ? vec4(imageLoad(images[p.target], ivec2(id)).rgb, 1.0) : vec4(0);
     vec4 stack[max_depth];
     uint depth = 0u;
 
@@ -249,6 +252,10 @@ void main() {
       }
     }
     if (!inside) return;
+    if (p.mode == 1u) {
+        imageStore(images[p.target], ivec2(id), vec4(acc.rgb, 1.0));
+        return;
+    }
     vec3 lin = acc.a > 0.0 ? to_linear(acc.rgb / acc.a, TF_GAMMA22, 0.0, 1.0) * acc.a : vec3(0);
     imageStore(images[p.target], ivec2(id), vec4(lin, acc.a));
 }

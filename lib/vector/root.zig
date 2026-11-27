@@ -163,6 +163,53 @@ pub const Scene = struct {
         s.curve_len.deinit(s.gpa);
     }
 
+    /// An empty scene to build with `stroke` (drawings, annotations).
+    pub fn init(gpa: std.mem.Allocator) Scene {
+        return .{ .gpa = gpa };
+    }
+
+    pub const Cap = enum(u8) { butt = 0, round = 1, square = 2 };
+    pub const Join = enum(u8) { miter = 0, round = 1, bevel = 2 };
+    pub const StrokeStyle = struct {
+        width: f32,
+        /// sRGB, straight alpha (0..1).
+        color: [4]f32,
+        cap: Cap = .round,
+        join: Join = .round,
+    };
+
+    /// A stroked polyline through `points` (document units), drawn after what's
+    /// already in the scene. A single point draws a dot (round/square caps).
+    pub fn stroke(s: *Scene, points: []const [2]f32, style: StrokeStyle) !void {
+        if (points.len == 0) return;
+        const pts = try s.gpa.alloc([2]f32, @max(2, points.len));
+        defer s.gpa.free(pts);
+        const cmds = try s.gpa.alloc(u8, pts.len);
+        defer s.gpa.free(cmds);
+        @memcpy(pts[0..points.len], points);
+        if (points.len == 1) pts[1] = points[0]; // a dot: a zero-length segment, capped
+        cmds[0] = 1; // move
+        @memset(cmds[1..], 2); // lines
+        var sh: c.nvv_shape = std.mem.zeroes(c.nvv_shape);
+        sh.m = .{ 1, 0, 0, 1, 0, 0 };
+        sh.opacity = 1;
+        sh.stroke_width = style.width;
+        sh.stroke.kind = c.NVV_PAINT_SOLID;
+        for (0..4) |k| sh.stroke.rgba[k] = @intFromFloat(@round(std.math.clamp(style.color[k], 0, 1) * 255));
+        sh.stroke.m = .{ 1, 0, 0, 1, 0, 0 };
+        sh.cap = @intFromEnum(style.cap);
+        sh.join = @intFromEnum(style.join);
+        sh.miter_limit = 4;
+        sh.trim_end = 1;
+        sh.cmds = cmds.ptr;
+        sh.n_cmds = @intCast(cmds.len);
+        sh.pts = @ptrCast(pts.ptr);
+        sh.n_pts = @intCast(pts.len);
+        const i: u32 = @intCast(s.shapes.items.len);
+        try s.addShape(&sh);
+        try s.ops.append(s.gpa, .{ .kind = op_draw, .arg = i, .opacity = 1 });
+    }
+
     fn addPaint(s: *Scene, p: c.nvv_paint, opacity_rgba: bool) !u32 {
         _ = opacity_rgba;
         if (p.kind == c.NVV_PAINT_NONE) return none;
@@ -426,6 +473,20 @@ pub const Renderer = struct {
     /// rgba16f; every pixel written). The heap must be bound. Data goes through the
     /// recorder's upload ring (valid for this submission).
     pub fn record(r: *Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, s: *const Scene, target: gpu.Heap.Index, size: [2]u32, view: View, tint: ?[4]f32) !void {
+        return r.recordMode(ctx, rec, cmd, s, target, size, view, tint, .replace);
+    }
+
+    /// Draw `scene` over what the storage image at `target` already holds — opaque,
+    /// gamma-encoded R'G'B' (a decoded video frame, unorm) — and write it back
+    /// encoded (the scene composites in that encoding, as SVG specifies). For
+    /// burning drawings into frames.
+    pub fn recordOver(r: *Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, s: *const Scene, target: gpu.Heap.Index, size: [2]u32, view: View) !void {
+        return r.recordMode(ctx, rec, cmd, s, target, size, view, null, .over_encoded);
+    }
+
+    const Mode = enum(u32) { replace = 0, over_encoded = 1 };
+
+    fn recordMode(r: *Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, s: *const Scene, target: gpu.Heap.Index, size: [2]u32, view: View, tint: ?[4]f32, mode: Mode) !void {
         const Up = struct {
             fn bytes(rc: *gpu.Recorder, cx: *const gpu.Context, data: []const u8) !u64 {
                 const chunk = try rc.upload(cx, @max(16, data.len), 16);
@@ -507,6 +568,7 @@ pub const Renderer = struct {
             target: u32,
             size: [2]u32,
             tint: [4]f32,
+            mode: u32,
         };
         const push: Push = .{
             .shapes = shapes,
@@ -529,6 +591,7 @@ pub const Renderer = struct {
             .target = target.slot(),
             .size = size,
             .tint = tint orelse .{ 0, 0, 0, 0 },
+            .mode = @intFromEnum(mode),
         };
         const n_shapes: u32 = @intCast(s.shapes.items.len);
         const n_curves: u32 = @intCast(s.curves.items.len);
@@ -973,4 +1036,52 @@ test "Lucide icons at 20 px (player size) match the reference" {
     const d = try Doc.load(bytes, .svg);
     defer d.deinit();
     try expectMatchesReference(d, bytes, .svg, 0);
+}
+
+test "recordOver: a built stroke burned into an encoded (unorm) frame, background kept" {
+    const gpa = std.testing.allocator;
+    var s = Scene.init(gpa);
+    defer s.deinit();
+    // A horizontal red line across the middle of a 32×32 frame, 5 px wide (y 13.5…18.5).
+    try s.stroke(&.{ .{ 4, 16 }, .{ 28, 16 } }, .{ .width = 5, .color = .{ 1, 0, 0, 1 }, .cap = .butt });
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var rd = try Renderer.init(ctx);
+    defer rd.deinit(ctx);
+    const n = 32;
+    const img_id = try ctx.resources.createImage(ctx, "test: frame", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = n, .height = n }, .usage = .{ .storage = true, .transfer_dst = true } });
+    defer ctx.resources.destroy(ctx, .image, img_id);
+    const img = ctx.resources.get(.image, img_id);
+    const slot = try heap.image(ctx, .storage, img.handle, img.format);
+    defer heap.release(slot);
+    const cmd = try rec.begin(ctx);
+    img.initBarrier(cmd, gpu.Scope.transfer_write);
+    // The "video frame": an encoded blue-grey.
+    cmd.clearColorImage(img.handle, gpu.Image.layout, &.{ .float_32 = .{ 0.2, 0.3, 0.6, 1 } }, &.{gpu.Image.range()});
+    gpu.barrier(cmd, gpu.Scope.transfer_write, .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_storage_read = true, .shader_storage_write = true } });
+    heap.bind(cmd);
+    try rd.recordOver(ctx, &rec, cmd, &s, slot, .{ n, n }, .{ .scale = .{ 1, 1 } });
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    var px: [n * n * 4]u8 = undefined;
+    try img.readback(ctx, &px);
+    const at = struct {
+        fn f(b: []const u8, x: usize, y: usize) [4]u8 {
+            return b[(y * n + x) * 4 ..][0..4].*;
+        }
+    }.f;
+    try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, at(&px, 16, 16)); // on the line
+    // Background untouched: as cleared (the corner is far from everything).
+    const bg = at(&px, 0, 0);
+    try std.testing.expect(bg[0] == 51 and bg[2] == 153 and bg[3] == 255);
+    try std.testing.expectEqual(bg, at(&px, 16, 4));
+    try std.testing.expectEqual(bg, at(&px, 2, 16)); // past the butt end
+    // The edge row 13 (13…14 vs the line's top at 13.5): half covered, blended.
+    const e = at(&px, 16, 13);
+    try std.testing.expect(e[0] > 120 and e[0] < 170 and e[2] > 60 and e[2] < 100);
 }
