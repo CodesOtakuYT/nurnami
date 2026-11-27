@@ -48,7 +48,7 @@ pub fn input(ctx: *anyopaque, e: scene.Event) void {
         .pointer_motion => |m| a.ui.feed(.{ .motion = .{ m.tx, m.ty } }),
         .pointer_leave => a.ui.feed(.leave),
         .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
-        .pointer_axis => |ax| if (ax.axis == 0) a.ui.feed(.{ .scroll = ax.value }),
+        .pointer_axis => |ax| a.ui.feed(if (ax.axis == 0) .{ .scroll = ax.value } else .{ .scroll_x = ax.value }),
         .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
         else => {},
     }

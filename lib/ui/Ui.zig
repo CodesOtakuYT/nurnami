@@ -53,6 +53,8 @@ pub const Interaction = struct {
     released: bool = false,
     /// Wheel steps while hovered this frame (positive = down).
     scroll: f32 = 0,
+    /// Horizontal wheel / touchpad steps while hovered this frame (positive = right).
+    scroll_x: f32 = 0,
     /// Where the element was laid out last frame (zero before its first layout).
     rect: Rect = .{},
     /// How long the pointer has rested on it (0 when not hovered).
@@ -69,6 +71,7 @@ pub const Input = union(enum) {
     leave,
     button: struct { pressed: bool, ctrl: bool = false, shift: bool = false, alt: bool = false },
     scroll: f32,
+    scroll_x: f32,
     key: Key,
     /// A tablet tool: it is also the pointer (moves it, presses on contact), so every
     /// widget works with a pen; ink reads its samples (`penSamples`).
@@ -216,6 +219,7 @@ double_clicked: ?u64 = null,
 began: ?u64 = null,
 released: ?u64 = null,
 scroll: f32 = 0,
+scroll_x: f32 = 0,
 last_click: struct { id: u64 = 0, at: i64 = 0 } = .{},
 /// An animation is running: the host should render another frame.
 animating: bool = false,
@@ -332,6 +336,7 @@ fn processInput(u: *Ui) void {
     u.began = null;
     u.released = null;
     u.scroll = 0;
+    u.scroll_x = 0;
     u.keys_now.clearRetainingCapacity();
     u.focus_keys.clearRetainingCapacity();
     const hover_before = u.hover;
@@ -347,6 +352,7 @@ fn processInput(u: *Ui) void {
             u.press();
         } else u.release(),
         .scroll => |s| u.scroll += s,
+        .scroll_x => |s| u.scroll_x += s,
         .key => |k| u.routeKey(k),
         .pen => |p| {
             u.pen_samples.append(u.gpa, p) catch @panic("oom");
@@ -833,6 +839,7 @@ fn interactionOf(u: *Ui, id: u64) Interaction {
         .began = u.began == id,
         .released = u.released == id,
         .scroll = if (u.hover == id) u.scroll else 0,
+        .scroll_x = if (u.hover == id) u.scroll_x else 0,
         .hover_ns = if (u.hover == id) u.now - u.hover_since else 0,
         .focused = u.focus == id,
     };

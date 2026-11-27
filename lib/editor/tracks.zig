@@ -6,7 +6,8 @@
 //! (to another time, or another track of its kind — snapping to the playhead and
 //! other clips' edges); on a clip's edge, trim it. While dragging, a ghost shows
 //! the result; the edit (a ProjectSession.Op) is reported once, on release.
-//! Wheel: zoom around the playhead. The view follows the playhead while playing.
+//! Wheel: zoom around the time under the mouse; horizontal wheel / touchpad
+//! swipe: pan. The view follows the playhead while playing.
 const std = @import("std");
 const lui = @import("ui");
 const Ui = lui.Ui;
@@ -118,13 +119,20 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         view.start = 0;
     }
     const head = s.playhead();
-    // Wheel: zoom around the playhead.
+    // Wheel: zoom keeping the time under the mouse where it is (the playhead if
+    // the pointer isn't known).
     if (it.scroll != 0) {
         view.fit = false;
         const k: f64 = if (it.scroll > 0) 1.25 else 0.8;
-        const hx = @as(f64, @floatFromInt(head - view.start)) / view.ns_per_px;
+        const mx: f64 = if (u.pointer) |pp| @max(0, pp[0] - it.rect.x) else @as(f64, @floatFromInt(head - view.start)) / view.ns_per_px;
+        const anchor = view.start + @as(i64, @intFromFloat(mx * view.ns_per_px));
         view.ns_per_px = std.math.clamp(view.ns_per_px * k, 1e5, @as(f64, @floatFromInt(dur)) * 2 / width);
-        view.start = head - @as(i64, @intFromFloat(hx * view.ns_per_px));
+        view.start = @max(0, anchor - @as(i64, @intFromFloat(mx * view.ns_per_px)));
+    }
+    // Horizontal scroll pans (in pixels of the current zoom).
+    if (it.scroll_x != 0) {
+        view.fit = false;
+        view.start = @max(0, view.start + @as(i64, @intFromFloat(it.scroll_x * 4 * view.ns_per_px)));
     }
     // Follow the playhead while playing (a page at a time).
     const span: i64 = @intFromFloat(width * view.ns_per_px);
