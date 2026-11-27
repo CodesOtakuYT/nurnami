@@ -318,7 +318,13 @@ void main() {
 
     // Paint order: shapes draw into `acc`; layers and masks push it (uniform per
     // workgroup — every thread follows the same ops).
-    for (uint oi = 0; oi < p.n_ops; oi++) {
+    // Only the ops binned to this tile (vector_bin.comp), 32 at a time, in order.
+    uint tile_words = p.n_words + (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * p.n_words;
+    for (uint wi = 0; wi < p.n_words; wi++) {
+      uint bits = p.bins.w[wi] | p.bins.w[tile_words + wi];
+      while (bits != 0u) {
+        uint oi = wi * 32u + uint(findLSB(bits));
+        bits &= bits - 1u;
         Op op = p.ops.o[oi];
         if (op.kind == op_begin_layer || op.kind == op_begin_mask) {
             stack[depth++] = acc;
@@ -411,6 +417,7 @@ void main() {
             float cov = clamp(0.5 - d, 0.0, 1.0);
             if (inside && cov > 0.0) acc = over(acc, paint(s.stroke_paint, q), cov * s.opacity);
         }
+      }
     }
     if (!inside) return;
     vec3 lin = acc.a > 0.0 ? to_linear(acc.rgb / acc.a, TF_GAMMA22, 0.0, 1.0) * acc.a : vec3(0);

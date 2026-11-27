@@ -25,9 +25,10 @@ pub fn RingAllocator(comptime Tag: type) type {
         }
 
         /// Offset of `n` units aligned to `alignment`, never straddling the end; null
-        /// if it doesn't fit until more is reclaimed. Spans with an equal tag merge.
+        /// if it doesn't fit until more is reclaimed; error.TooLarge if it never
+        /// can (bigger than the ring). Spans with an equal tag merge.
         pub fn alloc(self: *Self, gpa: std.mem.Allocator, n: u64, alignment: u64, tag: Tag) !?u64 {
-            std.debug.assert(n <= self.capacity);
+            if (n > self.capacity) return error.TooLarge;
             var start = std.mem.alignForward(u64, self.head, alignment);
             if (start % self.capacity + n > self.capacity) start = std.mem.alignForward(u64, self.head + (self.capacity - self.head % self.capacity), alignment);
             if (start + n - self.tail > self.capacity) return null;

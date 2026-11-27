@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "vector_common.glsl"
+// Per op: which 16×16 tiles it can touch, as bits over op indices (order-preserving
+// — the raster walks set bits in paint order). Draws set their bit in every tile
+// their bbox overlaps; layer ops set theirs in the shared words every tile ORs in
+// (they're cheap and must always run; a layer whose content misses a tile
+// composites as identity there, so skipping its draws is exact).
+layout(local_size_x = 64) in;
+void main() {
+    uint oi = gl_GlobalInvocationID.x;
+    if (oi >= p.n_ops) return;
+    Op op = p.ops.o[oi];
+    uint word = oi >> 5u, bit = 1u << (oi & 31u);
+    if (op.kind != op_draw) {
+        atomicOr(p.bins.w[word], bit);
+        return;
+    }
+    vec4 b = p.outs.s[op.arg].bbox;
+    if (b.x > b.z || b.y > b.w) return; // empty
+    // Overlap as the raster tests it: bbox.z ≥ tile0.x and bbox.x ≤ tile0.x + 16.
+    uvec2 tiles = (p.size + 15u) / 16u;
+    ivec2 t0 = max(ivec2(ceil((b.xy - 16.0) / 16.0)), ivec2(0));
+    ivec2 t1 = min(ivec2(floor(b.zw / 16.0)), ivec2(tiles) - 1);
+    for (int ty = t0.y; ty <= t1.y; ty++)
+        for (int tx = t0.x; tx <= t1.x; tx++)
+            atomicOr(p.bins.w[p.n_words + (uint(ty) * tiles.x + uint(tx)) * p.n_words + word], bit);
+}

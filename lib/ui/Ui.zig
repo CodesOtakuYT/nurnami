@@ -666,7 +666,7 @@ fn addPicture(u: *Ui, m: Modifier, pic: *vec.Picture, frame: f32, tint: ?[4]f32)
 
 /// After `end`, before drawing: render every picture this frame shows at its laid
 /// out pixel size (outside a render pass; the heap bound on `cmd`).
-pub fn renderPictures(u: *Ui, r: *const vec.Renderer, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy) void {
+pub fn renderPictures(u: *Ui, r: *vec.Renderer, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy) void {
     for (u.nodes.items) |n| if (n.picture) |pc| {
         const w: u32 = @intFromFloat(@max(1, @round(n.rect.w * u.scale)));
         const h: u32 = @intFromFloat(@max(1, @round(n.rect.h * u.scale)));

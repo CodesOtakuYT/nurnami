@@ -60,10 +60,13 @@ struct Op { uint kind; uint arg; float opacity; };
 const uint op_draw = 0u, op_begin_layer = 1u, op_begin_mask = 2u, op_apply_mask = 3u, op_end_layer = 4u;
 const uint max_depth = 8u;
 layout(buffer_reference, scalar) readonly buffer Ops { Op o[]; };
+// Tile bins (vector_bin.comp): n_words words of layer-op bits shared by every
+// tile, then n_words per tile (row-major) of draw-op bits.
+layout(buffer_reference, scalar) buffer Bins { uint w[]; };
 
 layout(push_constant, scalar) uniform Push {
-    Shapes shapes; ShapeOuts outs; Curves curves; Points points; Segs segs; Paints paints; Stops stops; SegMeta meta; Dashes dashes; Ops ops;
-    uint n_shapes; uint n_ops; uint n_curves;
+    Shapes shapes; ShapeOuts outs; Curves curves; Points points; Segs segs; Paints paints; Stops stops; SegMeta meta; Dashes dashes; Ops ops; Bins bins;
+    uint n_shapes; uint n_ops; uint n_curves; uint n_words;
     vec2 view_scale; vec2 view_offset;   // document → pixels
     uint target; uvec2 size;
     vec4 tint;                           // a > 0: solid paints take this color (icons)

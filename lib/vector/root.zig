@@ -123,8 +123,10 @@ pub const op_draw: u32 = 0;
 pub const max_depth = 8;
 
 pub const none: u32 = std.math.maxInt(u32);
-/// Segments reserved per cubic: the most adaptive flattening emits (vector_common.glsl).
+/// Adaptive flattening (vector_common.glsl: cubicSegments): the tolerance and the
+/// cap, mirrored here for the CPU's per-record reservation bound.
 pub const max_cubic_segments = 64;
+const flatten_tolerance = 0.25;
 
 /// One frame of a document, ready to upload.
 pub const Scene = struct {
@@ -136,7 +138,10 @@ pub const Scene = struct {
     stops: std.ArrayList(Stop) = .empty,
     dashes: std.ArrayList(f32) = .empty,
     ops: std.ArrayList(Op) = .empty,
-    segments: u32 = 0,
+    /// Per curve: the larger second difference of its control points in shape
+    /// space (0 for lines) — Wang's M before the transform (record bounds the
+    /// GPU's segment count with it).
+    curve_m: std.ArrayList(f32) = .empty,
     depth: u32 = 0,
     /// Some stroke is dashed or trimmed: the raster variant with the arc-length
     /// interval loops (the plain one skips them and their register cost).
@@ -150,6 +155,7 @@ pub const Scene = struct {
         s.stops.deinit(s.gpa);
         s.dashes.deinit(s.gpa);
         s.ops.deinit(s.gpa);
+        s.curve_m.deinit(s.gpa);
     }
 
     fn addPaint(s: *Scene, p: c.nvv_paint, opacity_rgba: bool) !u32 {
@@ -178,7 +184,6 @@ pub const Scene = struct {
         const shape_index: u32 = @intCast(s.shapes.items.len);
         const pt_start: u32 = @intCast(s.points.items.len);
         const curve_start: u32 = @intCast(s.curves.items.len);
-        const seg_start = s.segments;
         const pts: [*]const [2]f32 = @ptrCast(sh.pts);
         var pi: usize = 0;
         var start: ?u32 = null; // subpath start point index
@@ -235,8 +240,8 @@ pub const Scene = struct {
             .pt_count = @as(u32, @intCast(s.points.items.len)) - pt_start,
             .curve_start = curve_start,
             .curve_count = @as(u32, @intCast(s.curves.items.len)) - curve_start,
-            .seg_start = seg_start,
-            .seg_cap = s.segments - seg_start,
+            .seg_start = 0, // laid out per record (Renderer.layout)
+            .seg_cap = 0,
             .fill_paint = try s.addPaint(sh.fill, false),
             .stroke_paint = if (sh.stroke_width > 0) try s.addPaint(sh.stroke, false) else none,
             .fill_rule = sh.fill_rule,
@@ -258,8 +263,17 @@ pub const Scene = struct {
     }
 
     fn addCurve(s: *Scene, shape: u32, kind: u32, p: u32) !void {
-        try s.curves.append(s.gpa, .{ .shape = shape, .kind = kind, .p = p, .seg = s.segments });
-        s.segments += if (kind == 3) max_cubic_segments else 1;
+        try s.curves.append(s.gpa, .{ .shape = shape, .kind = kind, .p = p, .seg = 0 });
+        var m: f32 = 0;
+        if (kind == 3) {
+            const q = s.points.items[p..][0..4];
+            for (0..2) |k| {
+                const dx = q[k][0] - 2 * q[k + 1][0] + q[k + 2][0];
+                const dy = q[k][1] - 2 * q[k + 1][1] + q[k + 2][1];
+                m = @max(m, @sqrt(dx * dx + dy * dy));
+            }
+        }
+        try s.curve_m.append(s.gpa, m);
     }
 };
 
@@ -302,14 +316,23 @@ const Collect = struct {
 /// Records vector scenes into images on one device.
 pub const Renderer = struct {
     bounds: gpu.Shader.Ref,
+    bin: gpu.Shader.Ref,
     flatten: gpu.Shader.Ref,
     measure: gpu.Shader.Ref,
     raster: gpu.Shader.Ref,
     raster_intervals: gpu.Shader.Ref,
+    /// GPU-only working memory of the passes (ShapeOut, segments, segment meta,
+    /// tile bins), device local; grows to the largest scene recorded. An outgrown
+    /// buffer goes to ctx.retire until its last submission completes.
+    scratch: ?gpu.Resources.BufferId = null,
+    scratch_size: u64 = 0,
+    /// The last submission that used `scratch`: its recorder's timeline and value.
+    scratch_used: ?struct { timeline: *const gpu.Timeline, value: u64 } = null,
 
     pub fn init(ctx: *const gpu.Context) !Renderer {
         return .{
             .bounds = try gpu.Shader.create(ctx, spirv.@"vector_bounds.comp"),
+            .bin = try gpu.Shader.create(ctx, spirv.@"vector_bin.comp"),
             .flatten = try gpu.Shader.create(ctx, spirv.@"vector_flatten.comp"),
             .measure = try gpu.Shader.create(ctx, spirv.@"vector_measure.comp"),
             .raster = try gpu.Shader.create(ctx, spirv.@"vector_raster.comp"),
@@ -317,12 +340,37 @@ pub const Renderer = struct {
         };
     }
 
+    /// After the GPU is done with every recorded submission (device idle).
     pub fn deinit(r: *Renderer, ctx: *const gpu.Context) void {
+        if (r.scratch) |id| ctx.resources.destroy(ctx, .buffer, id);
         gpu.Shader.destroy(ctx, r.bounds);
+        gpu.Shader.destroy(ctx, r.bin);
         gpu.Shader.destroy(ctx, r.flatten);
         gpu.Shader.destroy(ctx, r.measure);
         gpu.Shader.destroy(ctx, r.raster);
         gpu.Shader.destroy(ctx, r.raster_intervals);
+    }
+
+    /// The scratch buffer's address, at least `need` bytes, ready for this
+    /// command buffer's writes: a reused buffer's previous readers (an earlier
+    /// record, same queue) finish first; an outgrown one retires until the GPU
+    /// passes its last use.
+    fn scratchFor(r: *Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, need: u64) !u64 {
+        const value = rec.open orelse return error.NoOpenCommandBuffer;
+        if (r.scratch == null or r.scratch_size < need) {
+            if (r.scratch) |old| {
+                const used = r.scratch_used.?;
+                ctx.retire.after(used.timeline, used.value, .{ .buffer = old });
+            }
+            const size = try std.math.ceilPowerOfTwo(u64, @max(need, 1 << 20));
+            r.scratch = try ctx.resources.createDeviceBuffer(ctx, "vector: scratch", size);
+            r.scratch_size = size;
+        } else {
+            // Same buffer as an earlier record: its reads come before these writes.
+            gpu.barrier(cmd, gpu.Scope.compute_read, gpu.Scope.compute_write);
+        }
+        r.scratch_used = .{ .timeline = &rec.timeline, .value = value };
+        return ctx.resources.get(.buffer, r.scratch.?).address;
     }
 
     /// Document → pixel mapping: scale then offset.
@@ -339,7 +387,7 @@ pub const Renderer = struct {
     /// Record `scene` into the storage image at heap slot `target` (`size` pixels,
     /// rgba16f; every pixel written). The heap must be bound. Data goes through the
     /// recorder's upload ring (valid for this submission).
-    pub fn record(r: *const Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, s: *const Scene, target: gpu.Heap.Index, size: [2]u32, view: View, tint: ?[4]f32) !void {
+    pub fn record(r: *Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, s: *const Scene, target: gpu.Heap.Index, size: [2]u32, view: View, tint: ?[4]f32) !void {
         const Up = struct {
             fn bytes(rc: *gpu.Recorder, cx: *const gpu.Context, data: []const u8) !u64 {
                 const chunk = try rc.upload(cx, @max(16, data.len), 16);
@@ -347,17 +395,45 @@ pub const Renderer = struct {
                 return chunk.address;
             }
         };
-        const shapes = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.shapes.items));
+        // Shapes, with each one's segment range laid out for this view: an upper
+        // bound on what the GPU's adaptive flattening emits (Wang's M is linear in
+        // the control points, so the transform's norm bounds it in pixels).
+        const shapes_chunk = try rec.upload(ctx, @max(16, s.shapes.items.len * @sizeOf(Shape)), 16);
+        const shapes_up: []Shape = @alignCast(std.mem.bytesAsSlice(Shape, shapes_chunk.mapped[0 .. s.shapes.items.len * @sizeOf(Shape)]));
+        var n_segs: u64 = 0;
+        for (s.shapes.items, shapes_up) |sh, *up| {
+            up.* = sh;
+            const a = [4]f32{ sh.m[0] * view.scale[0], sh.m[1] * view.scale[1], sh.m[2] * view.scale[0], sh.m[3] * view.scale[1] };
+            const norm = @sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]); // Frobenius ≥ operator norm
+            var cap: u64 = 0;
+            for (s.curves.items[sh.curve_start..][0..sh.curve_count], s.curve_m.items[sh.curve_start..][0..sh.curve_count]) |cv, m| {
+                // +1: float rounding at a ceil() boundary on the GPU side.
+                cap += if (cv.kind == 3) @min(max_cubic_segments, @as(u64, @intFromFloat(@ceil(@sqrt(0.75 * m * norm / flatten_tolerance)))) + 1) else 1;
+            }
+            up.seg_start = @intCast(n_segs);
+            up.seg_cap = @intCast(cap);
+            n_segs += cap;
+        }
+        const shapes = shapes_chunk.address;
         const points = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.points.items));
         const curves = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.curves.items));
         const paints = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.paints.items));
         const stops = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.stops.items));
         const dashes = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.dashes.items));
         const ops = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.ops.items));
-        // GPU-written scratch (also from the ring: lives until this submission is done).
-        const outs = (try rec.upload(ctx, @max(16, s.shapes.items.len * @sizeOf(ShapeOut)), 16)).address;
-        const segs = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 16), 16)).address;
-        const meta = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 20), 16)).address; // Meta: 5 × 4 bytes
+        // GPU-written scratch: ShapeOut | segments (vec4) | meta (5 × 4 bytes).
+        const outs_size = std.mem.alignForward(u64, @max(16, s.shapes.items.len * @sizeOf(ShapeOut)), 256);
+        const segs_size = std.mem.alignForward(u64, @max(16, n_segs * 16), 256);
+        const meta_size = std.mem.alignForward(u64, @max(16, n_segs * 20), 256);
+        const n_words: u32 = @intCast(@max(1, (s.ops.items.len + 31) / 32));
+        const n_tiles: u64 = @as(u64, (size[0] + 15) / 16) * ((size[1] + 15) / 16);
+        const bins_size = std.mem.alignForward(u64, (1 + n_tiles) * n_words * 4, 256);
+        const base = try r.scratchFor(ctx, rec, cmd, outs_size + segs_size + meta_size + bins_size);
+        const outs = base;
+        const segs = base + outs_size;
+        const meta = base + outs_size + segs_size;
+        const bins_offset = outs_size + segs_size + meta_size;
+        const bins = base + bins_offset;
         const Push = extern struct {
             shapes: u64,
             outs: u64,
@@ -369,9 +445,11 @@ pub const Renderer = struct {
             meta: u64,
             dashes: u64,
             ops: u64,
+            bins: u64,
             n_shapes: u32,
             n_ops: u32,
             n_curves: u32,
+            n_words: u32,
             view_scale: [2]f32,
             view_offset: [2]f32,
             target: u32,
@@ -389,6 +467,8 @@ pub const Renderer = struct {
             .meta = meta,
             .dashes = dashes,
             .ops = ops,
+            .bins = bins,
+            .n_words = n_words,
             .n_ops = @intCast(s.ops.items.len),
             .n_shapes = @intCast(s.shapes.items.len),
             .n_curves = @intCast(s.curves.items.len),
@@ -400,10 +480,17 @@ pub const Renderer = struct {
         };
         const n_shapes: u32 = @intCast(s.shapes.items.len);
         const n_curves: u32 = @intCast(s.curves.items.len);
+        // Bins start empty (the bin pass ORs bits in).
+        const scratch_buf, const scratch_off = gpu.Arena.bufferOf(ctx.resources.get(.buffer, r.scratch.?).range_);
+        cmd.fillBuffer(scratch_buf, scratch_off + bins_offset, bins_size, 0);
+        gpu.barrier(cmd, gpu.Scope.transfer_write, gpu.Scope.compute_write);
         gpu.Shader.bindCompute(cmd, r.bounds);
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((n_shapes + 63) / 64, 1, 1);
-        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read); // curve offsets
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read); // bboxes, curve offsets
+        gpu.Shader.bindCompute(cmd, r.bin);
+        gpu.Heap.push(cmd, &push);
+        cmd.dispatch((@as(u32, @intCast(s.ops.items.len)) + 63) / 64, 1, 1);
         gpu.Shader.bindCompute(cmd, r.flatten);
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((n_curves + 63) / 64, 1, 1);
@@ -451,7 +538,7 @@ pub const Picture = struct {
 
     /// Make the image `size` pixels showing `frame` (tinted), recording the render
     /// into `cmd` if anything changed. Call outside a render pass, heap bound.
-    pub fn update(p: *Picture, r: *const Renderer, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, size: [2]u32, frame: f32, tint: ?[4]f32) !void {
+    pub fn update(p: *Picture, r: *Renderer, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, size: [2]u32, frame: f32, tint: ?[4]f32) !void {
         if (size[0] == 0 or size[1] == 0) return;
         const same_tint = if (p.tint == null and tint == null) true else if (p.tint != null and tint != null) std.mem.eql(f32, &p.tint.?, &tint.?) else false;
         if (p.image != null and std.mem.eql(u32, &p.size, &size) and p.frame == frame and same_tint) return;
@@ -497,7 +584,7 @@ test "svg → scene: shapes, curves, paints" {
     try std.testing.expectEqual(@as(usize, 3), s.shapes.items.len);
     try std.testing.expect(s.shapes.items[0].fill_paint != none and s.shapes.items[0].stroke_paint == none);
     try std.testing.expect(s.shapes.items[1].stroke_paint != none);
-    try std.testing.expect(s.segments > 4 + 4 * max_cubic_segments - 1); // rect edges + circle cubics
+    try std.testing.expectEqual(@as(usize, 4 + 5 + 4), s.curves.items.len); // rect edges; circle cubics + its (zero-length) close; viewport rect
 }
 
 /// Render `d`'s current frame on the GPU and compare it with ThorVG's CPU reference,
@@ -656,7 +743,29 @@ test "heavy scene: GPU time per pass (tiled raster)" {
         try svg.appendSlice(gpa, "Z\"/>");
     }
     try svg.appendSlice(gpa, "</svg>");
-    const d = try Doc.load(svg.items, .svg);
+    const total = try timeScene(svg.items, true);
+    try std.testing.expect(total < 50 * std.time.ns_per_ms);
+}
+
+test "many small shapes: per-tile culling cost" {
+    const gpa = std.testing.allocator;
+    // 5000 small circles across 1024×1024: each tile touches a few, every tile
+    // walks the whole list (what per-tile shape lists would save).
+    var svg: std.ArrayList(u8) = .empty;
+    defer svg.deinit(gpa);
+    try svg.appendSlice(gpa, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\">");
+    var rng = std.Random.DefaultPrng.init(11);
+    const r = rng.random();
+    for (0..5000) |_| try svg.print(gpa, "<circle cx=\"{d}\" cy=\"{d}\" r=\"4\" fill=\"#{x:0>6}\"/>", .{ r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), r.int(u24) });
+    try svg.appendSlice(gpa, "</svg>");
+    const total = try timeScene(svg.items, false);
+    try std.testing.expect(total < 50 * std.time.ns_per_ms);
+}
+
+/// Render an SVG at 1024² once and print GPU time per pass; returns the total (ns).
+fn timeScene(bytes: []const u8, print_shaders: bool) !u64 {
+    const gpa = std.testing.allocator;
+    const d = try Doc.load(bytes, .svg);
     defer d.deinit();
     var s = try d.scene(gpa);
     defer s.deinit();
@@ -687,7 +796,7 @@ test "heavy scene: GPU time per pass (tiled raster)" {
     const f = try gpu.Trace.endCapture(gpa);
     defer gpu.Trace.freeFrame(gpa, f);
     var total: u64 = 0;
-    var passes: [4]u64 = @splat(0);
+    var passes: [5]u64 = @splat(0);
     var k: usize = 0;
     for (f.commands) |cm| if (cm.what == .dispatch) {
         const g = cm.gpu orelse continue;
@@ -695,12 +804,18 @@ test "heavy scene: GPU time per pass (tiled raster)" {
         total += g.end - g.start;
         k += 1;
     };
-    if (ctx.resources.shaders(gpa)) |all| {
+    if (print_shaders) {
+        const all = try ctx.resources.shaders(gpa);
         defer gpa.free(all);
         for (all) |*e| if (std.mem.startsWith(u8, e.info.name, "vector")) std.debug.print("{s}: {d} registers ({?} warps/SM), {d} bytes local memory\n", .{ e.info.name, e.get("Register Count") orelse -1, e.warpsByRegisters(), e.get("Local Memory Size") orelse -1 });
-    } else |_| {}
-    std.debug.print("heavy scene ({d} shapes, {d} segments) at {d}²: bounds {d:.3} ms, flatten {d:.3} ms, measure {d:.3} ms, raster {d:.3} ms, total {d:.3} ms\n", .{ s.shapes.items.len, s.segments, n, @as(f64, @floatFromInt(passes[0])) / 1e6, @as(f64, @floatFromInt(passes[1])) / 1e6, @as(f64, @floatFromInt(passes[2])) / 1e6, @as(f64, @floatFromInt(passes[3])) / 1e6, @as(f64, @floatFromInt(total)) / 1e6 });
-    try std.testing.expect(total < 50 * std.time.ns_per_ms);
+    }
+    const ms = struct {
+        fn toMs(ns: u64) f64 {
+            return @as(f64, @floatFromInt(ns)) / 1e6;
+        }
+    }.toMs;
+    std.debug.print("scene ({d} shapes, {d} curves) at {d}²: bounds {d:.3} ms, bin {d:.3} ms, flatten {d:.3} ms, measure {d:.3} ms, raster {d:.3} ms, total {d:.3} ms\n", .{ s.shapes.items.len, s.curves.items.len, n, ms(passes[0]), ms(passes[1]), ms(passes[2]), ms(passes[3]), ms(passes[4]), ms(total) });
+    return total;
 }
 
 test "strokes: joins (miter, bevel, round, miter limit), caps, dashes, closed paths match the reference" {
