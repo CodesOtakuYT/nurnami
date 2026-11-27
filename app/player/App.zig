@@ -83,19 +83,12 @@ index: usize = 0,
 resume_store: Resume,
 
 // text
-/// The debug panel's font (the interface's fonts live in `ui`).
-lib: text.Font.Library,
-font: text.Font,
-font_scale: u32 = 0,
 atlas: text.Atlas,
 quads: gpu.Quads,
-dbg_quads: gpu.Quads,
 
 // debug overlay
 page: Debug.Page = .hidden,
 dbg: Debug = .{},
-n_dbg: flex.Node = undefined,
-dbg_content_h: f32 = 200,
 
 // state
 volume: f32 = 1,
@@ -139,16 +132,12 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
         .player = undefined,
         .osd = undefined,
         .resume_store = try Resume.load(gpa, o.io, o.env),
-        .lib = text.Font.Library.init(),
-        .font = undefined,
         .ui = lui.Ui.init(gpa, lui.Theme.dark(fonts.inter_regular, icons.font)),
         .atlas = try text.Atlas.init(gpa),
         .quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
-        .dbg_quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
         .sub_file = o.subtitles,
         .page = if (o.debug) .playback else .hidden,
     };
-    a.setFontScale(120);
     for (o.files) |f| try a.playlist.append(gpa, try gpa.dupeSentinel(u8, f, 0));
 
     a.win_layout = flex.Node.init(.{ .justify = .center, .align_items = .center });
@@ -175,38 +164,20 @@ pub fn deinit(a: *App) void {
     a.win_layout.deinit();
     a.osd_layout.deinit();
     a.quads.deinit();
-    a.dbg_quads.deinit();
     a.atlas.deinit();
-    a.font.deinit();
     a.ui.deinit();
-    a.lib.deinit();
     for (a.playlist.items) |p| gpa.free(p);
     a.playlist.deinit(gpa);
-}
-
-pub fn setFontScale(a: *App, scale120: u32) void {
-    if (a.font_scale == scale120) return;
-    if (a.font_scale != 0) a.font.deinit();
-    a.font = text.Font.init(&a.lib, fonts.inter_regular, 15 * scale120 / 120);
-    a.font_scale = scale120;
 }
 
 fn setupViews(a: *App) !void {
     const fill = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
     a.osd_layout.add(fill);
-    a.n_dbg = flex.Node.init(dbgStyle(a.dbg_content_h));
-    a.osd_layout.add(a.n_dbg);
     a.osd.layout = a.osd_layout;
     _ = try a.osd.addView(.{ .node = fill, .handler = .{ .ctx = a, .prepare = Ui.prepare, .render = Ui.render, .input = Ui.input } });
-    _ = try a.osd.addView(.{ .node = a.n_dbg, .handler = .{ .ctx = a, .render = Debug.render }, .clear = .{ 0.11, 0.115, 0.13, 0.94 } });
 }
 
 pub const v_ui = 0;
-pub const v_debug = 1;
-
-fn dbgStyle(h: f32) flex.Style {
-    return .{ .absolute = true, .inset = .{ .left = 8, .top = 8 }, .width = .{ .points = Debug.panel_width }, .max_width = .{ .percent = 100 }, .height = .{ .points = h }, .max_height = .{ .percent = 100 } };
-}
 
 fn openPlayer(a: *App, path: [:0]const u8) !*rtm.Player {
     const p = try rtm.Player.create(a.rt, a.win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = a.win_layout });
@@ -463,8 +434,5 @@ pub fn update(a: *App) !void {
         if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1);
     }
     Ui.update(a);
-    const views = a.osd.views.items;
-    views[v_debug].visible = a.page != .hidden;
-    a.n_dbg.setStyle(dbgStyle(a.dbg_content_h));
     if (a.page != .hidden) a.dbg.sample(a.player);
 }

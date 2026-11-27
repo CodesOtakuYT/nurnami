@@ -149,3 +149,29 @@ test "slider reports the dragged fraction" {
     }
     try testing.expectEqual(@as(?f32, 0.5), got);
 }
+
+/// A horizontal fill bar (progress, usage): `frac` of it in `color` over `track`.
+pub fn meter(u: *Ui, m: Modifier, frac: f32, color: [4]f32, track: [4]f32) void {
+    const d = u.frameAllocator().create(MeterDraw) catch @panic("oom");
+    d.* = .{ .frac = std.math.clamp(frac, 0, 1), .color = color, .track = track };
+    _ = u.canvas(m, .{ .ctx = d, .draw = MeterDraw.draw });
+}
+
+const MeterDraw = struct {
+    frac: f32,
+    color: [4]f32,
+    track: [4]f32,
+    fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+        const d: *const MeterDraw = @ptrCast(@alignCast(ctx));
+        p.rect(r, d.track, 2);
+        p.rect(.{ .x = r.x, .y = r.y, .w = r.w * d.frac, .h = r.h }, d.color, 2);
+    }
+};
+
+/// A small colored label (states, tags). Clickable: returns the interaction.
+pub fn chip(u: *Ui, label: []const u8, bg: [4]f32, fg: [4]f32, m: Modifier) Ui.Interaction {
+    const s = u.box(m.height(22).padding(.xy(8, 0)).background(bg).rounded(5), .{ .content_align = .{ .start, .center } });
+    defer s.end();
+    _ = u.text(.{}, label, .{ .color = fg, .face = .label });
+    return s.interaction;
+}

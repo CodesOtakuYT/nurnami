@@ -8,8 +8,10 @@ const Debug = @This();
 const std = @import("std");
 const rtm = @import("runtime");
 const G = rtm.gpu;
-const text = rtm.text;
-const scene = rtm.scene;
+const lui = @import("ui");
+const Ui = lui.Ui;
+const M = lui.Modifier;
+const w = lui.widgets;
 const sys = rtm.sys;
 const vk = G.vk;
 const App = @import("App.zig");
@@ -204,378 +206,347 @@ fn recent(d: *const Debug, which: usize) ?f32 {
     return if (n == 0) null else sum / @as(f32, @floatFromInt(n));
 }
 
-/// Visual debugger: the Player state machine, the pipeline stages colored by
-/// health, a media-time timeline around the audio clock, and rolling graphs. When
-/// the picture freezes, the red box / flat line shows which stage stopped.
-pub fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
-    const a: *App = @ptrCast(@alignCast(ctx));
+/// Visual debugger, composed with lib/ui: the Player state machine, the pipeline
+/// stages colored by health, a media-time timeline around the audio clock, rolling
+/// graphs, GPU numbers and shader statistics (pages: playback · gpu · shaders; the
+/// tabs are clickable, D cycles). When the picture freezes, the red box / flat line
+/// shows which stage stopped.
+pub fn content(u: *Ui, a: *App) void {
+    const dock = u.box(M.init().fillMaxSize().padding(.all(8)), .{});
+    defer dock.end();
+    const panel = u.column(M.init().width(panel_width).background(.{ 0.11, 0.115, 0.13, 0.94 }).rounded(10).padding(.all(10)).hoverable(), .{ .spacing = 8 });
+    defer panel.end();
+    tabs(u, a);
+    switch (a.page) {
+        .hidden => {},
+        .playback => {
+            stateRow(u, a);
+            pipeRow(u, a);
+            vsyncRow(u, a);
+            timeline(u, a);
+            graphs(u, a, &playback_graphs);
+            eventList(u, a);
+        },
+        .gpu => {
+            graphs(u, a, &gpu_graphs);
+            gpuRows(u, a);
+        },
+        .shaders => shaderTable(u, a),
+    }
+}
+
+const white = [4]f32{ 0.92, 0.92, 0.95, 1 };
+const dim = [4]f32{ 0.55, 0.57, 0.62, 1 };
+const dark = [4]f32{ 0.07, 0.07, 0.09, 1 };
+const green = [4]f32{ 0.25, 0.75, 0.4, 1 };
+const amber = [4]f32{ 0.95, 0.7, 0.15, 1 };
+const red = [4]f32{ 0.9, 0.25, 0.25, 1 };
+const blue = [4]f32{ 0.3, 0.55, 0.95, 1 };
+const off = [4]f32{ 0.18, 0.19, 0.22, 1 };
+const label_w: f32 = 62;
+
+fn label(u: *Ui, s: []const u8) void {
+    _ = u.text(M.init().width(label_w), s, .{ .color = dim, .face = .label });
+}
+
+fn tabs(u: *Ui, a: *App) void {
+    const r = u.row(.{}, .{ .spacing = 6 });
+    defer r.end();
+    inline for (.{ Page.playback, Page.gpu, Page.shaders }) |pg| {
+        const on = a.page == pg;
+        if (w.chip(u, @tagName(pg), if (on) blue else off, if (on) dark else dim, M.init().clickable()).clicked) a.page = pg;
+    }
+    _ = u.text(M.init().margin(.{ .left = 6 }), "D: next page", .{ .color = dim, .face = .label });
+}
+
+fn stateRow(u: *Ui, a: *App) void {
+    const r = u.row(.{}, .{ .spacing = 8 });
+    defer r.end();
+    label(u, "player");
+    const cur = std.meta.activeTag(a.player.state);
+    inline for (.{ "landing", "playing", "paused", "ended" }, 0..) |name, i| {
+        const on = @intFromEnum(cur) == i;
+        const col = if (!on) off else if (i == 0) amber else if (i == 1) green else blue;
+        _ = w.chip(u, name, col, if (on) dark else dim, M.init().width(108));
+    }
+}
+
+fn pipeRow(u: *Ui, a: *App) void {
     const p = a.player;
     const v = p.view;
     const vs = p.video;
-    const g = scene.Painter.init(&a.dbg_quads, vt);
-    const k = g.k;
-    const ms = std.time.ns_per_ms;
-    const now = sys.time.monotonicNs();
-    const W = panel_width - 16;
-    const D = struct {
-        a: *App,
-        vt: scene.ViewTarget,
-        k: f32,
-        fn label(d: @This(), x: f32, y: f32, color: [4]f32, comptime f: []const u8, args: anytype) void {
-            var buf: [96]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, f, args) catch return;
-            const r = d.a.font.shape(d.a.rt.gpa, s) catch return;
-            defer r.deinit(d.a.rt.gpa);
-            text.draw.run(&d.a.dbg_quads, &d.a.atlas, &d.a.font, r, x * d.k, y * d.k + d.a.font.ascent(), color) catch {};
-        }
-        /// Width of the text in overlay units.
-        fn width(d: @This(), comptime f: []const u8, args: anytype) f32 {
-            var buf: [96]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, f, args) catch return 0;
-            const r = d.a.font.shape(d.a.rt.gpa, s) catch return 0;
-            defer r.deinit(d.a.rt.gpa);
-            return r.advance / d.k;
-        }
-    };
-    const d: D = .{ .a = a, .vt = vt, .k = k };
-    const white = [4]f32{ 0.92, 0.92, 0.95, 1 };
-    const dim = [4]f32{ 0.55, 0.57, 0.62, 1 };
-    const dark = [4]f32{ 0.07, 0.07, 0.09, 1 };
-    const green = [4]f32{ 0.25, 0.75, 0.4, 1 };
-    const amber = [4]f32{ 0.95, 0.7, 0.15, 1 };
-    const red = [4]f32{ 0.9, 0.25, 0.25, 1 };
-    const blue = [4]f32{ 0.3, 0.55, 0.95, 1 };
-    const off = [4]f32{ 0.18, 0.19, 0.22, 1 };
-
     const db = &a.dbg;
-    const tx: f32 = 8;
-    // ── page tabs (D cycles) ──────────────────────────────────
-    var y: f32 = 8;
-    {
-        var x: f32 = 8;
-        inline for (.{ Page.playback, Page.gpu, Page.shaders }) |pg| {
-            const on = a.page == pg;
-            const w = d.width("{t}", .{pg}) + 16;
-            g.rect(x, y - 2, w, 22, if (on) blue else off);
-            d.label(x + 8, y, if (on) dark else dim, "{t}", .{pg});
-            x += w + 6;
-        }
-        d.label(x + 6, y, dim, "D: next page", .{});
-    }
-    y += 32;
-
-    if (a.page == .playback) {
-        // ── state machine ─────────────────────────────────────────
-        d.label(8, y, dim, "player", .{});
-        const states = [_][]const u8{ "landing", "playing", "paused", "ended" };
-        const cur = @backingInt(p.state);
-        for (states, 0..) |name, i| {
-            const x = 70 + @as(f32, @floatFromInt(i)) * 118;
-            const on = i == cur;
-            g.rect(x, y - 2, 108, 22, if (on) (if (i == 0) amber else if (i == 1) green else blue) else off);
-            d.label(x + 8, y, if (on) dark else dim, "{s}", .{name});
-        }
-        y += 34;
-
-        // ── pipeline stages ───────────────────────────────────────
-        const box_w: f32 = 108;
-        const col_x = struct {
-            fn f(i: usize) f32 {
-                return 70 + @as(f32, @floatFromInt(i)) * 118;
-            }
-        }.f;
-        d.label(8, y, dim, "pipe", .{});
-        const decode_col = if (now < db.decode_red_until) red else if (vs.awaiting != null) amber else if (v.queue.full()) off else green;
-        const queue_col = if (v.queue.len == 0) red else if (v.queue.len < 3) amber else green;
-        const present_col = if (now < db.present_red_until) red else green;
-        const boxes = [_]struct { name: []const u8, col: [4]f32, rate: f32 }{
-            .{ .name = "decode", .col = decode_col, .rate = db.rates[0] },
-            .{ .name = "queue", .col = queue_col, .rate = -1 },
-            .{ .name = "draw", .col = off, .rate = db.rates[1] },
-            .{ .name = "present", .col = present_col, .rate = db.rates[2] },
-        };
-        const fps: f32 = if (v.queue.fps_ns > 0) 1e9 / @as(f32, @floatFromInt(v.queue.fps_ns)) else 60;
-        for (boxes, 0..) |bx, i| {
-            const x = col_x(i);
-            g.rect(x, y - 2, box_w, 22, off);
-            if (i == 1) {
-                // queue: its 8 slots fill the box
-                for (0..media_slots) |si| g.rect(x + 2 + @as(f32, @floatFromInt(si)) * 13, y + 1, 11, 16, if (si < v.queue.len) blue else .{ 0.25, 0.26, 0.3, 1 });
-            } else if (bx.col[0] == red[0] and bx.col[1] == red[1]) {
-                g.rect(x, y - 2, box_w, 22, red);
-            } else if (p.state == .playing) {
-                // throughput vs the source frame rate: a full box keeps up
-                const frac = std.math.clamp(bx.rate / fps, 0, 1);
-                g.rect(x, y - 2, box_w * frac, 22, if (frac > 0.95) .{ 0.2, 0.5, 0.3, 1 } else if (frac > 0.7) amber else red);
-            }
-            if (i < boxes.len - 1) g.rect(x + box_w, y + 8, 10, 2, dim);
-            if (i != 1) d.label(x + 6, y, white, "{s}", .{bx.name});
-            if (i == 1) d.label(x + 2, y + 24, dim, "{d}/8 slots", .{v.queue.len}) else d.label(x + 2, y + 24, dim, "{d:.0} / {d:.0} fps", .{ bx.rate, fps });
-        }
-        y += 48;
-        // vsync outcomes over the last second (why a vsync did or didn't draw)
-        {
-            d.label(8, y, dim, "vsync", .{});
-            const shares = db.planShares();
-            var px: f32 = 70;
-            const total_w: f32 = 4 * 118 - 10;
-            for (shares, 0..) |sh, pi| if (sh > 0.005) {
-                const w = sh * total_w;
-                g.rect(px, y - 2, w, 20, planColor(@fromBackingInt(@intCast(pi)), green, amber, red, blue, off));
-                if (w > 70) d.label(px + 4, y, dark, "{s} {d:.0}%", .{ @tagName(@as(rtm.Video.Plan, @fromBackingInt(@intCast(pi)))), sh * 100 });
-                px += w;
-            };
-        }
-        y += 30;
-
-        // ── timeline: where the queued frames sit relative to the audio clock ──
-        const clock_now = if (vs.clock) |c| c.at(c.ctx, now) else null;
-        const span: i64 = 1000 * ms; // −500 … +500 ms
-        const th: f32 = 26;
-        d.label(8, y, dim, "frames vs audio clock  (−500 … +500 ms)", .{});
-        y += 20;
-        g.rect(tx, y, W, th, off);
-        g.rect(tx + W / 2 - 1, y - 3, 2, th + 6, if (clock_now != null) white else red);
-        if (clock_now) |c| {
-            const X = struct {
-                fn at(t: i64, c0: i64, sp: i64, x0: f32, w: f32) f32 {
-                    return x0 + w * std.math.clamp(0.5 + @as(f32, @floatFromInt(t - c0)) / @as(f32, @floatFromInt(sp)), 0, 1);
-                }
-            };
-            if (v.queue.len > 0) {
-                // Queue as one band (stable to read), drawn frame as a marker.
-                const x0 = X.at(v.queue.entries[0].pts, c, span, tx, W);
-                const x1 = X.at(v.queue.entries[v.queue.len - 1].pts, c, span, tx, W);
-                g.rect(x0, y + 5, @max(3, x1 - x0), th - 10, blue);
-            }
-            if (v.last_drawn) |t| g.rect(X.at(t, c, span, tx, W) - 2, y, 4, th, green);
-            const lead = db.recent(3) orelse 0;
-            y += th + 4;
-            var lx: f32 = 8;
-            d.label(lx, y, blue, "queued ~{d:.0} ms ahead", .{@round(lead / 10) * 10});
-            lx += d.width("queued ~{d:.0} ms ahead", .{@round(lead / 10) * 10}) + 20;
-            d.label(lx, y, green, "on screen", .{});
-            lx += d.width("on screen", .{}) + 20;
-            const secs: u64 = @intCast(@max(0, @divTrunc(c, std.time.ns_per_s)));
-            d.label(lx, y, white, "audio clock {d}:{d:0>2}", .{ secs / 60, secs % 60 });
+    const now = sys.time.monotonicNs();
+    const r = u.row(.{}, .{ .spacing = 8, .cross = .start });
+    defer r.end();
+    label(u, "pipe");
+    const fps: f32 = if (v.queue.fps_ns > 0) 1e9 / @as(f32, @floatFromInt(v.queue.fps_ns)) else 60;
+    const stalled = [_]bool{ now < db.decode_red_until, false, false, now < db.present_red_until };
+    const rates = [_]f32{ db.rates[0], 0, db.rates[1], db.rates[2] };
+    inline for (.{ "decode", "queue", "draw", "present" }, 0..) |name, i| {
+        const col = u.column(M.init().width(108), .{ .spacing = 2 });
+        defer col.end();
+        if (i == 1) {
+            // The frame queue: its slots, filled.
+            const slots = u.row(M.init().fillMaxWidth().height(22).background(off).rounded(5).padding(.xy(3, 3)), .{ .spacing = 2 });
+            for (0..media_slots) |si| u.spacer(M.init().weighted(1).fillMaxHeight().background(if (si < v.queue.len) blue else .{ 0.25, 0.26, 0.3, 1 }).rounded(2));
+            slots.end();
+            u.textf(.{}, .{ .color = dim, .face = .label }, "{d}/{d} slots", .{ v.queue.len, media_slots });
         } else {
-            y += th + 4;
-            d.label(8, y, red, "audio clock not running", .{});
+            const b = u.box(M.init().fillMaxWidth().height(22).background(if (stalled[i]) red else off).rounded(5), .{ .content_align = .{ .start, .center } });
+            // Throughput vs the source frame rate: a full box keeps up.
+            if (!stalled[i] and p.state == .playing) {
+                const frac = std.math.clamp(rates[i] / fps, 0, 1);
+                u.spacer(M.init().fillWidth(frac).fillMaxHeight().background(if (frac > 0.95) .{ 0.2, 0.5, 0.3, 1 } else if (frac > 0.7) amber else red).rounded(5).floatingOver());
+            }
+            _ = u.text(M.init().margin(.{ .left = 6 }), name, .{ .color = white, .face = .label });
+            b.end();
+            u.textf(.{}, .{ .color = dim, .face = .label }, "{d:.0} / {d:.0} fps", .{ rates[i], fps });
         }
-        y += 26;
+        _ = vs;
     }
-
-    // ── graphs: 15 s, 100 ms buckets (band = min…max, line = mean) ──
-    const Graph = struct { title: []const u8, stat: usize, height: f32, signed: bool, scale: f32, unit: []const u8, warn: f32 };
-    const playback_graphs = [_]Graph{
-        .{ .title = "video − audio", .stat = 0, .height = 50, .signed = true, .scale = 50, .unit = "ms", .warn = 17 },
-        .{ .title = "audio queued", .stat = 1, .height = 30, .signed = false, .scale = 600, .unit = "ms", .warn = -1 },
-        .{ .title = "frame queue", .stat = 2, .height = 30, .signed = false, .scale = 8, .unit = "", .warn = -1 },
-    };
-    // GPU time per submission (timestamp queries); warn past half a 60 Hz frame.
-    const gpu_graphs = [_]Graph{
-        .{ .title = "gpu time: draw", .stat = 4, .height = 36, .signed = false, .scale = 4, .unit = "ms", .warn = 8 },
-        .{ .title = "gpu time: decode + convert", .stat = 5, .height = 36, .signed = false, .scale = 4, .unit = "ms", .warn = 8 },
-    };
-    const graphs: []const Graph = switch (a.page) {
-        .playback => &playback_graphs,
-        .gpu => &gpu_graphs,
-        else => &.{},
-    };
-    const bw = W / @as(f32, Debug.n_buckets);
-    for (graphs) |gr| {
-        const gi = gr.stat;
-        d.label(8, y, dim, "{s}", .{gr.title});
-        if (db.recent(gi)) |m| d.label(W - 80, y, white, "{d:.2} {s}", .{ m, gr.unit });
-        d.label(W / 2 - 20, y, dim, "15 s", .{});
-        y += 20;
-        g.rect(tx, y, W, gr.height, off);
-        const full = if (gr.signed) gr.height / 2 else gr.height;
-        const base = y + full;
-        const Y = struct {
-            fn at(val: f32, b0: f32, f: f32, sc: f32) f32 {
-                return b0 - std.math.clamp(val / sc, -1, 1) * f;
-            }
-        };
-        if (gr.signed) g.rect(tx, base, W, 1, dim);
-        for (0..Debug.n_buckets) |i| {
-            const bk = db.back(Debug.n_buckets - 1 - i) orelse continue;
-            const x = tx + @as(f32, @floatFromInt(i)) * bw;
-            if (gi == 0 and bk.clock_down) {
-                g.rect(x, y, bw, gr.height, .{ 0.4, 0.12, 0.12, 1 });
-                continue;
-            }
-            const stt = bk.stats[gi];
-            const m = stt.mean() orelse continue;
-            const hi = Y.at(stt.max, base, full, gr.scale);
-            const lo = Y.at(stt.min, base, full, gr.scale);
-            const bad = gr.warn > 0 and @abs(m) > gr.warn;
-            g.rect(x, hi, @max(1, bw), @max(1, lo - hi), if (bad) .{ 0.45, 0.33, 0.1, 1 } else .{ 0.2, 0.3, 0.48, 1 });
-            g.rect(x, Y.at(m, base, full, gr.scale) - 1, @max(1, bw), 2, if (bad) amber else blue);
-        }
-        y += gr.height + 8;
-    }
-    // ── gpu: every owner's numbers (memory, arenas, registry, heap, rings) ──
-    if (db.gpu) |gs| {
-        const mib = 1024.0 * 1024.0;
-        const MiB = struct {
-            fn f(b: u64) f32 {
-                return @as(f32, @floatFromInt(b)) / mib;
-            }
-        }.f;
-        const Bar = struct {
-            fn draw(gg: scene.Painter, x: f32, yy: f32, w: f32, frac: f32, col: [4]f32, bg: [4]f32) void {
-                gg.rect(x, yy, w, 14, bg);
-                gg.rect(x, yy, w * std.math.clamp(frac, 0, 1), 14, col);
-            }
-        };
-        const gap: f32 = 10;
-        const row_labels = [_][]const u8{ "vram", "image blocks", "arena storage", "arena device", "arena heap", "descriptors", "upload (draw)", "upload (decode)", "resources" };
-        var key_w: f32 = 0;
-        for (row_labels) |l| key_w = @max(key_w, d.width("{s}", .{l}));
-        const bar_x: f32 = 8 + key_w + gap;
-        const bar_w: f32 = 90;
-        const val_x = bar_x + bar_w + gap;
-        const fill = struct {
-            fn col(f: f32, ok: [4]f32, warn: [4]f32, bad: [4]f32) [4]f32 {
-                return if (f > 0.9) bad else if (f > 0.7) warn else ok;
-            }
-        }.col;
-        const c = gs.ctx;
-        if (a.page == .gpu) {
-            // VRAM: ours vs the driver's budget for us, on the card's total
-            const vf = @as(f32, @floatFromInt(c.vram_usage)) / @as(f32, @floatFromInt(@max(1, c.vram_budget)));
-            d.label(8, y, white, "vram", .{});
-            Bar.draw(g, bar_x, y + 2, bar_w, vf, fill(vf, green, amber, red), off);
-            d.label(val_x, y, white, "{d:.0} / {d:.0} MiB  (card {d:.0})", .{ MiB(c.vram_usage), MiB(c.vram_budget), MiB(c.vram_size) });
-            y += 18;
-            // allocations by memory kind, laid out one after another
-            {
-                var x: f32 = 8;
-                inline for (.{ "device", "mapped", "dmabuf", "imported" }) |name| {
-                    const st = c.memory.get(@field(G.Memory.Kind, name));
-                    d.label(x, y, if (st.count > 0) white else dim, "{s}: {d} · {d:.0} MiB", .{ name, st.count, MiB(st.bytes) });
-                    x += d.width("{s}: {d} · {d:.0} MiB", .{ name, st.count, MiB(st.bytes) }) + 16;
-                }
-            }
-            y += 20;
-            // image memory: shared blocks vs what the driver wanted dedicated
-            {
-                const im = c.images;
-                const f = @as(f32, @floatFromInt(im.used)) / @as(f32, @floatFromInt(@max(1, im.reserved)));
-                d.label(8, y, white, "image blocks", .{});
-                Bar.draw(g, bar_x, y + 2, bar_w, f, blue, off);
-                d.label(val_x, y, white, "{d} images {d:.1}/{d:.0}M in {d} blocks  {d} dedicated", .{ im.images, MiB(im.used), MiB(im.reserved), im.blocks, im.dedicated_images });
-                y += 18;
-            }
-            // megabuffer classes: used of reserved, fragmentation
-            inline for (.{ .{ "storage", "arena storage" }, .{ "device", "arena device" }, .{ "descriptor_heap", "arena heap" } }) |cl| {
-                const a_ = c.arena.get(@field(G.Arena.Class, cl[0]));
-                const f = @as(f32, @floatFromInt(a_.used)) / @as(f32, @floatFromInt(@max(1, a_.reserved)));
-                const tone = if (a_.blocks > 0) white else dim;
-                d.label(8, y, tone, cl[1], .{});
-                Bar.draw(g, bar_x, y + 2, bar_w, f, blue, off);
-                if (a_.blocks > 0)
-                    d.label(val_x, y, tone, "{d:.1}/{d:.0}M  {d} live  {d} holes  max {d:.0}M", .{ MiB(a_.used), MiB(a_.reserved), a_.slices, a_.free_ranges, MiB(a_.largest_free) })
-                else
-                    d.label(val_x, y, tone, "no blocks", .{});
-                y += 18;
-            }
-            // descriptor heap slots
-            {
-                const f = @as(f32, @floatFromInt(gs.heap.slots)) / @as(f32, @floatFromInt(gs.heap.capacity));
-                d.label(8, y, white, "descriptors", .{});
-                Bar.draw(g, bar_x, y + 2, bar_w, f, fill(f, green, amber, red), off);
-                d.label(val_x, y, white, "{d} / {d} slots  ({d} descriptors)", .{ gs.heap.slots, gs.heap.capacity, gs.heap.descriptors });
-                y += 18;
-            }
-            // upload rings: bytes the GPU hasn't passed yet; stalls = waited for space
-            inline for (.{ .{ "upload (draw)", gs.ring }, .{ "upload (decode)", gs.decode_ring } }) |r| {
-                const st = r[1];
-                const f = if (st.capacity == 0) 0 else @as(f32, @floatFromInt(st.in_flight)) / @as(f32, @floatFromInt(st.capacity));
-                d.label(8, y, if (st.capacity > 0) white else dim, r[0], .{});
-                Bar.draw(g, bar_x, y + 2, bar_w, f, fill(f, green, amber, red), off);
-                if (st.capacity == 0)
-                    d.label(val_x, y, dim, "unused (no uploads yet)", .{})
-                else
-                    d.label(val_x, y, if (st.stalls > 0) amber else white, "{d:.0} KiB / {d:.0}M in flight  {d} stalls", .{ @as(f32, @floatFromInt(st.in_flight)) / 1024, MiB(st.capacity), st.stalls });
-                y += 18;
-            }
-            // the registry and the removal queue
-            const live = c.resources.live;
-            d.label(8, y, white, "resources", .{});
-            d.label(bar_x, y, white, "{d} images {d:.0}M   {d} buffers {d:.1}M   {d} retiring", .{ live.get(.image), MiB(c.resources.image_bytes), live.get(.buffer), MiB(c.resources.buffer_bytes), c.retire_pending });
-            y += 18;
-            d.label(bar_x, y, dim, "{d} shaders  {d} timelines  {d} semaphores  {d} ycbcr  {d} cmd pools", .{ live.get(.shader), live.get(.timeline), live.get(.semaphore), live.get(.ycbcr), live.get(.command_pool) });
-            y += 26;
-        }
-        if (a.page == .shaders) {
-            // shaders: one row per distinct shader (instances counted), columns placed
-            // after their widest cell
-            const Row = struct { e: *const G.Shaders.Entry, n: u32 };
-            var rows: [16]Row = undefined;
-            var nr: usize = 0;
-            for (gs.shaders[0..gs.n_shaders]) |*e| {
-                const seen = for (rows[0..nr]) |*r| {
-                    if (std.mem.eql(u8, r.e.info.name, e.info.name)) break r;
-                } else null;
-                if (seen) |r| r.n += 1 else {
-                    rows[nr] = .{ .e = e, .n = 1 };
-                    nr += 1;
-                }
-            }
-            var name_w = d.width("shaders", .{});
-            for (rows[0..nr]) |r| name_w = @max(name_w, d.width("{s} ×{d}", .{ r.e.info.name, r.n }));
-            const cx = [_]f32{ 8, 8 + name_w + gap };
-            const regs_x = cx[1];
-            const occ_x = regs_x + d.width("regs", .{}) + gap;
-            const occ_bar: f32 = 60;
-            const shared_x = occ_x + occ_bar + d.width("48/48", .{}) + 2 * gap;
-            const stack_x = shared_x + d.width("shared", .{}) + gap;
-            const code_x = stack_x + d.width("stack", .{}) + gap;
-            d.label(cx[0], y, dim, "shaders", .{});
-            d.label(regs_x, y, dim, "regs", .{});
-            d.label(occ_x, y, dim, "occupancy", .{});
-            d.label(shared_x, y, dim, "shared", .{});
-            d.label(stack_x, y, dim, "stack", .{});
-            d.label(code_x, y, dim, "code", .{});
-            y += 18;
-            for (rows[0..nr]) |r| {
-                const e = r.e;
-                if (r.n > 1) d.label(cx[0], y, white, "{s} ×{d}", .{ e.info.name, r.n }) else d.label(cx[0], y, white, "{s}", .{e.info.name});
-                if (e.get("Register Count")) |val| d.label(regs_x, y, white, "{d:.0}", .{val});
-                if (e.warpsByRegisters()) |w| {
-                    const f = @as(f32, @floatFromInt(w)) / 48;
-                    Bar.draw(g, occ_x, y + 2, occ_bar, f, if (f >= 0.5) green else if (f >= 0.25) amber else red, off);
-                    d.label(occ_x + occ_bar + 6, y, white, "{d}/48", .{w});
-                }
-                if (e.get("Shared Memory Size")) |val| d.label(shared_x, y, if (val > 0) white else dim, "{d:.0}", .{val}) else d.label(shared_x, y, dim, "–", .{});
-                if (e.get("Stack Size")) |val| d.label(stack_x, y, if (val > 0) amber else dim, "{d:.0}", .{val});
-                if (e.get("Binary Size")) |val| d.label(code_x, y, dim, "{d:.1}K", .{val / 1024});
-                y += 18;
-            }
-        }
-        y += 8;
-    }
-
-    // ── events ───────────────────────────────────────────────
-    if (a.page == .playback) {
-        d.label(8, y, dim, "events", .{});
-        y += 20;
-        const ne = @min(db.n_events, db.events.len);
-        for (0..ne) |i| {
-            const e = &db.events[(db.n_events - 1 - i) % db.events.len];
-            const ago = @as(f32, @floatFromInt(now - e.at)) / 1e9;
-            d.label(8, y, dim, "{d:>5.1} s ago", .{ago});
-            d.label(100, y, if (ago < 3) white else dim, "{s}", .{e.text[0..e.len]});
-            y += 18;
-        }
-    }
-    a.dbg_content_h = y + 8;
-    a.dbg_quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("debug draw: {t}", .{e});
 }
 
-fn planColor(p: rtm.Video.Plan, green: [4]f32, amber: [4]f32, red: [4]f32, blue: [4]f32, off: [4]f32) [4]f32 {
+/// Why each vsync did or didn't draw, over the last second: weights = shares.
+fn vsyncRow(u: *Ui, a: *App) void {
+    const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 8 });
+    defer r.end();
+    label(u, "vsync");
+    const bar = u.row(M.init().weighted(1).height(20).background(off).rounded(5), .{});
+    defer bar.end();
+    for (a.dbg.planShares(), 0..) |sh, pi| if (sh > 0.005) {
+        const plan: rtm.Video.Plan = @enumFromInt(pi);
+        u.key(pi + 1);
+        const seg = u.box(M.init().weighted(sh).fillMaxHeight().background(planColor(plan)), .{ .content_align = .{ .start, .center } });
+        defer seg.end();
+        if (sh > 0.15) u.textf(M.init().margin(.{ .left = 4 }), .{ .color = dark, .face = .label }, "{t} {d:.0}%", .{ plan, sh * 100 });
+    };
+}
+
+/// Where the queued frames sit relative to the audio clock (−500 … +500 ms).
+fn timeline(u: *Ui, a: *App) void {
+    const p = a.player;
+    const v = p.view;
+    const vs = p.video;
+    const now = sys.time.monotonicNs();
+    const clock_now = if (vs.clock) |c| c.at(c.ctx, now) else null;
+    _ = u.text(.{}, "frames vs audio clock  (−500 … +500 ms)", .{ .color = dim, .face = .label });
+    const d = u.frameAllocator().create(TimelineDraw) catch @panic("oom");
+    d.* = .{ .clock = clock_now, .first = if (v.queue.len > 0) v.queue.entries[0].pts else null, .last = if (v.queue.len > 0) v.queue.entries[v.queue.len - 1].pts else null, .drawn = v.last_drawn };
+    _ = u.canvas(M.init().fillMaxWidth().height(26), .{ .ctx = d, .draw = TimelineDraw.draw });
+    const legend = u.row(.{}, .{ .spacing = 20 });
+    defer legend.end();
+    if (clock_now) |c| {
+        const lead = a.dbg.recent(3) orelse 0;
+        u.textf(.{}, .{ .color = blue, .face = .label }, "queued ~{d:.0} ms ahead", .{@round(lead / 10) * 10});
+        _ = u.text(.{}, "on screen", .{ .color = green, .face = .label });
+        const secs: u64 = @intCast(@max(0, @divTrunc(c, std.time.ns_per_s)));
+        u.textf(.{}, .{ .color = white, .face = .label }, "audio clock {d}:{d:0>2}", .{ secs / 60, secs % 60 });
+    } else _ = u.text(.{}, "audio clock not running", .{ .color = red, .face = .label });
+}
+
+const TimelineDraw = struct {
+    clock: ?i64,
+    first: ?i64,
+    last: ?i64,
+    drawn: ?i64,
+    const span: f32 = 1000 * std.time.ns_per_ms;
+    fn x(r: Ui.Rect, t: i64, c: i64) f32 {
+        return r.x + r.w * std.math.clamp(0.5 + @as(f32, @floatFromInt(t - c)) / span, 0, 1);
+    }
+    fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+        const d: *const TimelineDraw = @ptrCast(@alignCast(ctx));
+        p.rect(r, off, 4);
+        p.rect(.{ .x = r.x + r.w / 2 - 1, .y = r.y - 3, .w = 2, .h = r.h + 6 }, if (d.clock != null) white else red, 0);
+        const c = d.clock orelse return;
+        if (d.first) |f0| {
+            const x0 = x(r, f0, c);
+            const x1 = x(r, d.last.?, c);
+            p.rect(.{ .x = x0, .y = r.y + 5, .w = @max(3, x1 - x0), .h = r.h - 10 }, blue, 2);
+        }
+        if (d.drawn) |t| p.rect(.{ .x = x(r, t, c) - 2, .y = r.y, .w = 4, .h = r.h }, green, 0);
+    }
+};
+
+const Graph = struct { title: []const u8, stat: usize, height: f32, signed: bool, scale: f32, unit: []const u8, warn: f32 };
+const playback_graphs = [_]Graph{
+    .{ .title = "video − audio", .stat = 0, .height = 50, .signed = true, .scale = 50, .unit = "ms", .warn = 17 },
+    .{ .title = "audio queued", .stat = 1, .height = 30, .signed = false, .scale = 600, .unit = "ms", .warn = -1 },
+    .{ .title = "frame queue", .stat = 2, .height = 30, .signed = false, .scale = 8, .unit = "", .warn = -1 },
+};
+/// GPU time per submission (timestamp queries); warn past half a 60 Hz frame.
+const gpu_graphs = [_]Graph{
+    .{ .title = "gpu time: draw", .stat = 4, .height = 36, .signed = false, .scale = 4, .unit = "ms", .warn = 8 },
+    .{ .title = "gpu time: decode + convert", .stat = 5, .height = 36, .signed = false, .scale = 4, .unit = "ms", .warn = 8 },
+};
+
+/// 15 s of 100 ms buckets: band = min…max, line = mean.
+fn graphs(u: *Ui, a: *App, list: []const Graph) void {
+    for (list, 0..) |*gr, gi| {
+        u.key(gi + 100);
+        const col = u.column(M.init().fillMaxWidth(), .{ .spacing = 4 });
+        defer col.end();
+        {
+            const head = u.row(M.init().fillMaxWidth(), .{});
+            defer head.end();
+            _ = u.text(M.init().weighted(1), gr.title, .{ .color = dim, .face = .label });
+            _ = u.text(M.init().weighted(1), "15 s", .{ .color = dim, .face = .label });
+            if (a.dbg.recent(gr.stat)) |m| u.textf(.{}, .{ .color = white, .face = .label }, "{d:.2} {s}", .{ m, gr.unit });
+        }
+        const d = u.frameAllocator().create(GraphDraw) catch @panic("oom");
+        d.* = .{ .dbg = &a.dbg, .g = gr };
+        _ = u.canvas(M.init().fillMaxWidth().height(gr.height), .{ .ctx = d, .draw = GraphDraw.draw });
+    }
+}
+
+const GraphDraw = struct {
+    dbg: *const Debug,
+    g: *const Graph,
+    fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+        const d: *const GraphDraw = @ptrCast(@alignCast(ctx));
+        const gr = d.g;
+        p.rect(r, off, 4);
+        const full = if (gr.signed) r.h / 2 else r.h;
+        const base = r.y + full;
+        if (gr.signed) p.rect(.{ .x = r.x, .y = base, .w = r.w, .h = 1 }, dim, 0);
+        const bw = r.w / @as(f32, n_buckets);
+        for (0..n_buckets) |i| {
+            const bk = d.dbg.back(n_buckets - 1 - i) orelse continue;
+            const x = r.x + @as(f32, @floatFromInt(i)) * bw;
+            if (gr.stat == 0 and bk.clock_down) {
+                p.rect(.{ .x = x, .y = r.y, .w = bw, .h = r.h }, .{ 0.4, 0.12, 0.12, 1 }, 0);
+                continue;
+            }
+            const st = bk.stats[gr.stat];
+            const m = st.mean() orelse continue;
+            const hi = yAt(st.max, base, full, gr.scale);
+            const lo = yAt(st.min, base, full, gr.scale);
+            const bad = gr.warn > 0 and @abs(m) > gr.warn;
+            p.rect(.{ .x = x, .y = hi, .w = @max(1, bw), .h = @max(1, lo - hi) }, if (bad) .{ 0.45, 0.33, 0.1, 1 } else .{ 0.2, 0.3, 0.48, 1 }, 0);
+            p.rect(.{ .x = x, .y = yAt(m, base, full, gr.scale) - 1, .w = @max(1, bw), .h = 2 }, if (bad) amber else blue, 0);
+        }
+    }
+    fn yAt(v: f32, base: f32, full: f32, scale: f32) f32 {
+        return base - std.math.clamp(v / scale, -1, 1) * full;
+    }
+};
+
+fn eventList(u: *Ui, a: *App) void {
+    const db = &a.dbg;
+    const now = sys.time.monotonicNs();
+    _ = u.text(.{}, "events", .{ .color = dim, .face = .label });
+    const ne = @min(db.n_events, db.events.len);
+    for (0..ne) |i| {
+        const e = &db.events[(db.n_events - 1 - i) % db.events.len];
+        u.key(db.n_events - i); // identity follows the event, not its row
+        const r = u.row(.{}, .{ .spacing = 10 });
+        defer r.end();
+        const ago = @as(f32, @floatFromInt(now - e.at)) / 1e9;
+        u.textf(M.init().width(80), .{ .color = dim, .face = .label }, "{d:>5.1} s ago", .{ago});
+        _ = u.text(.{}, e.text[0..e.len], .{ .color = if (ago < 3) white else dim, .face = .label });
+    }
+}
+
+fn MiB(b: u64) f32 {
+    return @as(f32, @floatFromInt(b)) / (1024 * 1024);
+}
+
+fn usage(f: f32) [4]f32 {
+    return if (f > 0.9) red else if (f > 0.7) amber else green;
+}
+
+/// One stat row: name, meter, value text.
+fn statRow(u: *Ui, name: []const u8, frac: ?f32, color: [4]f32, active: bool, comptime f: []const u8, args: anytype) void {
+    const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 10 });
+    defer r.end();
+    _ = u.text(M.init().width(118), name, .{ .color = if (active) white else dim, .face = .label });
+    if (frac) |v| w.meter(u, M.init().size(90, 12), v, color, off) else u.spacer(M.init().width(90));
+    u.textf(M.init().weighted(1), .{ .color = if (active) white else dim, .face = .label }, f, args);
+}
+
+fn gpuRows(u: *Ui, a: *App) void {
+    const gs = a.dbg.gpu orelse return;
+    const c = gs.ctx;
+    const vf = @as(f32, @floatFromInt(c.vram_usage)) / @as(f32, @floatFromInt(@max(1, c.vram_budget)));
+    statRow(u, "vram", vf, usage(vf), true, "{d:.0} / {d:.0} MiB  (card {d:.0})", .{ MiB(c.vram_usage), MiB(c.vram_budget), MiB(c.vram_size) });
+    {
+        const r = u.row(.{}, .{ .spacing = 16 });
+        defer r.end();
+        inline for (.{ "device", "mapped", "dmabuf", "imported" }) |name| {
+            const st = c.memory.get(@field(G.Memory.Kind, name));
+            u.textf(.{}, .{ .color = if (st.count > 0) white else dim, .face = .label }, "{s}: {d} · {d:.0} MiB", .{ name, st.count, MiB(st.bytes) });
+        }
+    }
+    const im = c.images;
+    statRow(u, "image blocks", @as(f32, @floatFromInt(im.used)) / @as(f32, @floatFromInt(@max(1, im.reserved))), blue, true, "{d} images {d:.1}/{d:.0}M in {d} blocks  {d} dedicated", .{ im.images, MiB(im.used), MiB(im.reserved), im.blocks, im.dedicated_images });
+    inline for (.{ .{ "storage", "arena storage" }, .{ "device", "arena device" }, .{ "descriptor_heap", "arena heap" } }) |cl| {
+        const s = c.arena.get(@field(G.Arena.Class, cl[0]));
+        const f = @as(f32, @floatFromInt(s.used)) / @as(f32, @floatFromInt(@max(1, s.reserved)));
+        if (s.blocks > 0)
+            statRow(u, cl[1], f, blue, true, "{d:.1}/{d:.0}M  {d} live  {d} holes  max {d:.0}M", .{ MiB(s.used), MiB(s.reserved), s.slices, s.free_ranges, MiB(s.largest_free) })
+        else
+            statRow(u, cl[1], 0, blue, false, "no blocks", .{});
+    }
+    const hf = @as(f32, @floatFromInt(gs.heap.slots)) / @as(f32, @floatFromInt(gs.heap.capacity));
+    statRow(u, "descriptors", hf, usage(hf), true, "{d} / {d} slots  ({d} descriptors)", .{ gs.heap.slots, gs.heap.capacity, gs.heap.descriptors });
+    inline for (.{ .{ "upload (draw)", gs.ring }, .{ "upload (decode)", gs.decode_ring } }) |rr| {
+        const st = rr[1];
+        const f = if (st.capacity == 0) 0 else @as(f32, @floatFromInt(st.in_flight)) / @as(f32, @floatFromInt(st.capacity));
+        if (st.capacity == 0)
+            statRow(u, rr[0], 0, green, false, "unused (no uploads yet)", .{})
+        else
+            statRow(u, rr[0], f, usage(f), true, "{d:.0} KiB / {d:.0}M in flight  {d} stalls", .{ @as(f32, @floatFromInt(st.in_flight)) / 1024, MiB(st.capacity), st.stalls });
+    }
+    const live = c.resources.live;
+    statRow(u, "resources", null, white, true, "{d} images {d:.0}M   {d} buffers {d:.1}M   {d} retiring", .{ live.get(.image), MiB(c.resources.image_bytes), live.get(.buffer), MiB(c.resources.buffer_bytes), c.retire_pending });
+    statRow(u, "", null, white, false, "{d} shaders  {d} timelines  {d} semaphores  {d} ycbcr  {d} cmd pools  {d} query pools", .{ live.get(.shader), live.get(.timeline), live.get(.semaphore), live.get(.ycbcr), live.get(.command_pool), live.get(.query_pool) });
+}
+
+/// One row per distinct shader (instances counted): registers, occupancy by
+/// registers on this GPU class, shared memory, stack (spills), code size.
+fn shaderTable(u: *Ui, a: *App) void {
+    const gs = a.dbg.gpu orelse return;
+    const Row = struct { e: *const G.Shaders.Entry, n: u32 };
+    var rows: [16]Row = undefined;
+    var nr: usize = 0;
+    for (gs.shaders[0..gs.n_shaders]) |*e| {
+        const seen = for (rows[0..nr]) |*r| {
+            if (std.mem.eql(u8, r.e.info.name, e.info.name)) break r;
+        } else null;
+        if (seen) |r| r.n += 1 else {
+            rows[nr] = .{ .e = e, .n = 1 };
+            nr += 1;
+        }
+    }
+    const cols = [_]f32{ 170, 44, 120, 56, 50, 56 };
+    {
+        const h = u.row(.{}, .{});
+        defer h.end();
+        inline for (.{ "shader", "regs", "occupancy", "shared", "stack", "code" }, 0..) |t, i| _ = u.text(M.init().width(cols[i]), t, .{ .color = dim, .face = .label });
+    }
+    for (rows[0..nr]) |r| {
+        const e = r.e;
+        u.key(e.info.name);
+        const row = u.row(.{}, .{});
+        defer row.end();
+        if (r.n > 1) u.textf(M.init().width(cols[0]), .{ .face = .label }, "{s} ×{d}", .{ e.info.name, r.n }) else _ = u.text(M.init().width(cols[0]), e.info.name, .{ .face = .label });
+        if (e.get("Register Count")) |v| u.textf(M.init().width(cols[1]), .{ .face = .label }, "{d:.0}", .{v}) else u.spacer(M.init().width(cols[1]));
+        {
+            const occ = u.row(M.init().width(cols[2]), .{ .spacing = 6 });
+            defer occ.end();
+            if (e.warpsByRegisters()) |wp| {
+                const f = @as(f32, @floatFromInt(wp)) / 48;
+                w.meter(u, M.init().size(56, 12), f, if (f >= 0.5) green else if (f >= 0.25) amber else red, off);
+                u.textf(.{}, .{ .face = .label }, "{d}/48", .{wp});
+            }
+        }
+        if (e.get("Shared Memory Size")) |v| u.textf(M.init().width(cols[3]), .{ .color = if (v > 0) white else dim, .face = .label }, "{d:.0}", .{v}) else _ = u.text(M.init().width(cols[3]), "–", .{ .color = dim, .face = .label });
+        if (e.get("Stack Size")) |v| u.textf(M.init().width(cols[4]), .{ .color = if (v > 0) amber else dim, .face = .label }, "{d:.0}", .{v}) else u.spacer(M.init().width(cols[4]));
+        if (e.get("Binary Size")) |v| u.textf(M.init().width(cols[5]), .{ .color = dim, .face = .label }, "{d:.1}K", .{v / 1024});
+    }
+}
+
+fn planColor(p: rtm.Video.Plan) [4]f32 {
     return switch (p) {
         .drew => green,
         .not_due_yet, .same_target, .holding => .{ off[0] + 0.12, off[1] + 0.12, off[2] + 0.14, 1 },

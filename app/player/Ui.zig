@@ -15,6 +15,7 @@ const vk = gpu.vk;
 const lui = @import("ui");
 const icons = @import("icons");
 const App = @import("App.zig");
+const Debug = @import("Debug.zig");
 const Ui = lui.Ui;
 const M = lui.Modifier;
 const w = lui.widgets;
@@ -39,7 +40,6 @@ pub const State = struct {
 
 pub fn prepare(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
     const a: *App = @ptrCast(@alignCast(ctx));
-    a.setFontScale(vt.scale120); // the debug panel's font
     const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
     const size = .{ @as(f32, @floatFromInt(vt.area.extent.width)) / k, @as(f32, @floatFromInt(vt.area.extent.height)) / k };
     a.ui.begin(size, k, sys.time.monotonicNs());
@@ -112,6 +112,7 @@ fn content(u: *Ui, a: *App) void {
         controls(u, a, fade);
         if (a.menu) |m| menu(u, a, m);
     }
+    if (a.page != .hidden) Debug.content(u, a);
     toast(u, a);
 }
 
