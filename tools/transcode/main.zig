@@ -38,4 +38,3 @@ pub fn main(init: std.process.Init) !u8 {
     std.debug.print("{d} frames, {d} copied packets in {d:.2} s ({d:.1} fps) → {s} ({d:.2} MB)\n", .{ stats.frames, stats.copied, secs, @as(f64, @floatFromInt(stats.frames)) / secs, args.out, @as(f64, @floatFromInt(stats.bytes)) / 1e6 });
     return 0;
 }
-

@@ -58,57 +58,56 @@ pub fn main(init: std.process.Init) !u8 {
     const cmd = sys.cli.parseCommand(Command, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
     switch (cmd) {
         .png => |a| {
-        const dir = std.Io.Dir.cwd();
-        const bytes = try dir.readFileAlloc(io, a.in, gpa, .limited(1 << 28));
-        defer gpa.free(bytes);
-        const img = try pix.decodePam(gpa, bytes);
-        defer img.free(gpa);
-        const png = try media.still.encode(gpa, .{ .width = img.width, .height = img.height, .depth = 8, .data = img.data }, .png);
-        defer gpa.free(png);
-        try dir.writeFile(io, .{ .sub_path = a.out, .data = png });
+            const dir = std.Io.Dir.cwd();
+            const bytes = try dir.readFileAlloc(io, a.in, gpa, .limited(1 << 28));
+            defer gpa.free(bytes);
+            const img = try pix.decodePam(gpa, bytes);
+            defer img.free(gpa);
+            const png = try media.still.encode(gpa, .{ .width = img.width, .height = img.height, .depth = 8, .data = img.data }, .png);
+            defer gpa.free(png);
+            try dir.writeFile(io, .{ .sub_path = a.out, .data = png });
         },
         .diff => |args| {
-        const tol: u8 = args.tolerance;
-        const dir = std.Io.Dir.cwd();
-        const ab = try dir.readFileAlloc(io, args.a, gpa, .limited(1 << 28));
-        defer gpa.free(ab);
-        const bb = try dir.readFileAlloc(io, args.b, gpa, .limited(1 << 28));
-        defer gpa.free(bb);
-        const a = try pix.decodePam(gpa, ab);
-        defer a.free(gpa);
-        const b = try pix.decodePam(gpa, bb);
-        defer b.free(gpa);
-        if (a.width != b.width or a.height != b.height) return error.SizeMismatch;
-        const heat = try pix.Rgba8.alloc(gpa, a.width, a.height);
-        defer heat.free(gpa);
-        var bad: usize = 0;
-        var box = [4]u32{ a.width, a.height, 0, 0 };
-        for (0..a.height) |y| for (0..a.width) |x| {
-            const pa = a.at(@intCast(x), @intCast(y));
-            const pb = b.at(@intCast(x), @intCast(y));
-            var d: u8 = 0;
-            for (0..4) |ch| d = @max(d, @max(pa[ch], pb[ch]) - @min(pa[ch], pb[ch]));
-            const g: u8 = pa[1] / 4; // dim context
-            heat.at(@intCast(x), @intCast(y)).* = if (d > tol) .{ 255, 255 - d, 0, 255 } else .{ g, g, g, 255 };
-            if (d > tol) {
-                bad += 1;
-                box = .{ @min(box[0], @as(u32, @intCast(x))), @min(box[1], @as(u32, @intCast(y))), @max(box[2], @as(u32, @intCast(x))), @max(box[3], @as(u32, @intCast(y))) };
-            }
-        };
-        std.debug.print("{d} px over tolerance {d}; bbox ({d},{d})-({d},{d})\n", .{ bad, tol, box[0], box[1], box[2], box[3] });
-        const png = try media.still.encode(gpa, .{ .width = heat.width, .height = heat.height, .depth = 8, .data = heat.data }, .png);
-        defer gpa.free(png);
-        try dir.writeFile(io, .{ .sub_path = args.out, .data = png });
+            const tol: u8 = args.tolerance;
+            const dir = std.Io.Dir.cwd();
+            const ab = try dir.readFileAlloc(io, args.a, gpa, .limited(1 << 28));
+            defer gpa.free(ab);
+            const bb = try dir.readFileAlloc(io, args.b, gpa, .limited(1 << 28));
+            defer gpa.free(bb);
+            const a = try pix.decodePam(gpa, ab);
+            defer a.free(gpa);
+            const b = try pix.decodePam(gpa, bb);
+            defer b.free(gpa);
+            if (a.width != b.width or a.height != b.height) return error.SizeMismatch;
+            const heat = try pix.Rgba8.alloc(gpa, a.width, a.height);
+            defer heat.free(gpa);
+            var bad: usize = 0;
+            var box = [4]u32{ a.width, a.height, 0, 0 };
+            for (0..a.height) |y| for (0..a.width) |x| {
+                const pa = a.at(@intCast(x), @intCast(y));
+                const pb = b.at(@intCast(x), @intCast(y));
+                const d = pix.delta(pa.*, pb.*);
+                const g: u8 = pa[1] / 4; // dim context
+                heat.at(@intCast(x), @intCast(y)).* = if (d > tol) .{ 255, 255 - d, 0, 255 } else .{ g, g, g, 255 };
+                if (d > tol) {
+                    bad += 1;
+                    box = .{ @min(box[0], @as(u32, @intCast(x))), @min(box[1], @as(u32, @intCast(y))), @max(box[2], @as(u32, @intCast(x))), @max(box[3], @as(u32, @intCast(y))) };
+                }
+            };
+            std.debug.print("{d} px over tolerance {d}; bbox ({d},{d})-({d},{d})\n", .{ bad, tol, box[0], box[1], box[2], box[3] });
+            const png = try media.still.encode(gpa, .{ .width = heat.width, .height = heat.height, .depth = 8, .data = heat.data }, .png);
+            defer gpa.free(png);
+            try dir.writeFile(io, .{ .sub_path = args.out, .data = png });
         },
         .device => {
-        var inst = try gpu.Instance.init(gpa, .{ .validation = false });
-        defer inst.deinit(gpa);
-        for (inst.usable, 0..) |p, i| {
-            var ctx = try gpu.Context.init(gpa, &inst, p);
-            defer ctx.deinit(gpa);
-            std.debug.print("[{d}] ", .{i});
-            report(&ctx);
-        }
+            var inst = try gpu.Instance.init(gpa, .{ .validation = false });
+            defer inst.deinit(gpa);
+            for (inst.usable, 0..) |p, i| {
+                var ctx = try gpu.Context.init(gpa, &inst, p);
+                defer ctx.deinit(gpa);
+                std.debug.print("[{d}] ", .{i});
+                report(&ctx);
+            }
         },
         .colors => return colors(gpa),
         .decode => |a| try decode(gpa, io, a.file, a.frame, a.out),
@@ -164,17 +163,17 @@ fn shaders(gpa: std.mem.Allocator) !void {
 fn report(ctx: *const gpu.Context) void {
     const name = ctx.name();
     std.debug.print(
-            \\device        {s}
-            \\drm render    {x}  primary {x}
-            \\queues        main {d}  compute {d}  video decode {d}  optical flow {d}
-            \\heap          image desc {d} B  sampler desc {d} B  push data {d} B
-            \\
-        , .{
-            name,                               ctx.drm_render,                       ctx.drm_primary,
-            ctx.main.family,                    ctx.compute.family,                   ctx.video_decode.family,
-            ctx.optical_flow.family,            ctx.heap_props.image_descriptor_size, ctx.heap_props.sampler_descriptor_size,
-            ctx.heap_props.max_push_data_size,
-        });
+        \\device        {s}
+        \\drm render    {x}  primary {x}
+        \\queues        main {d}  compute {d}  video decode {d}  optical flow {d}
+        \\heap          image desc {d} B  sampler desc {d} B  push data {d} B
+        \\
+    , .{
+        name,                              ctx.drm_render,                       ctx.drm_primary,
+        ctx.main.family,                   ctx.compute.family,                   ctx.video_decode.family,
+        ctx.optical_flow.family,           ctx.heap_props.image_descriptor_size, ctx.heap_props.sampler_descriptor_size,
+        ctx.heap_props.max_push_data_size,
+    });
 }
 
 fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_path: []const u8) !void {
@@ -207,6 +206,9 @@ fn decode(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: u32, out_p
         heap.bind(cmd);
         const sync = try conv.record(cmd, &heap, f, dst);
         const v = try rec.submit(ctx, &.{sync.wait}, &.{sync.signal});
+        // Submitted: on any failure from here the GPU may still read the
+        // frame and the images; wait for it before the defers release them.
+        errdefer ctx.device.deviceWaitIdle() catch {};
         conv.submitted(f);
         try rec.wait(ctx, v);
         const img = try pix.Rgba8.alloc(gpa, f.width, f.height);

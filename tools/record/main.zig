@@ -61,6 +61,8 @@ const Recorder = struct {
     screen_core: ?pipewire.Core = null,
     session_core: ?pipewire.Core = null,
     screen: capture.Screen = undefined,
+    /// `screen` was initialized (deinit it).
+    screen_up: bool = false,
     sound: ?audio.Stream = null,
     mux: ?*container.Mux = null,
     venc: ?*media.Encoder = null,
@@ -125,11 +127,15 @@ const Recorder = struct {
     fn connectStreams(r: *Recorder) !void {
         r.screen_core = try r.pw.connectFd(r.cast.fd);
         r.cast.fd = -1; // PipeWire owns it now
-        try r.screen.init(r.gpa, &r.gpu_single.ctx, r.screen_core.?, r.cast.chosen()[0].node);
+        const streams = r.cast.chosen();
+        if (streams.len == 0) return error.NoStreams;
+        try r.screen.init(r.gpa, &r.gpu_single.ctx, r.screen_core.?, streams[0].node);
+        r.screen_up = true;
         if (r.o.audio != .none) {
             r.session_core = try r.pw.connect();
-            r.sound = undefined;
-            try r.sound.?.init(r.gpa, .{ .pipewire = r.session_core.? }, .{ .direction = .capture, .name = "nurnami record", .ring_frames = 48000, .monitor = r.o.audio == .desktop });
+            var sound: audio.Stream = undefined;
+            try sound.init(r.gpa, .{ .pipewire = r.session_core.? }, .{ .direction = .capture, .name = "nurnami record", .ring_frames = 48000, .monitor = r.o.audio == .desktop });
+            r.sound = sound; // only once it is one
             r.sound.?.start();
         }
     }
@@ -227,29 +233,45 @@ pub fn main(init: std.process.Init) !u8 {
         break :blk try init.arena.allocator().dupeSentinel(u8, bytes, 0);
     };
 
+    // Each part freed if a later one fails (then by the one defer below).
+    var bus = try dbus.Bus.openSession();
+    var handed = false; // to `r` (its defer frees them from then on)
+    errdefer if (!handed) bus.deinit();
+    var heap = try gpu.Heap.init(&single.ctx, gpa);
+    errdefer if (!handed) heap.deinit(&single.ctx, gpa);
+    var convert = gpu.ColorConvert.init(gpa, &single.ctx);
+    errdefer if (!handed) convert.deinit();
+    var dev = try media.Device.init(&single.ctx);
+    errdefer if (!handed) dev.deinit();
+    const pkt = c.av_packet_alloc() orelse return error.OutOfMemory;
+    errdefer if (!handed) {
+        var p: [*c]c.AVPacket = pkt;
+        c.av_packet_free(&p);
+    };
     var r: Recorder = .{
         .gpa = gpa,
         .io = init.io,
         .o = o,
         .loop = &loop,
         .signals = &signals,
-        .bus = try dbus.Bus.openSession(),
+        .bus = bus,
         .cast = undefined,
         .gpu_single = &single,
-        .heap = try gpu.Heap.init(&single.ctx, gpa),
-        .convert = gpu.ColorConvert.init(gpa, &single.ctx),
-        .dev = try media.Device.init(&single.ctx),
-        .pkt = c.av_packet_alloc().?,
+        .heap = heap,
+        .convert = convert,
+        .dev = dev,
+        .pkt = pkt,
     };
     r.bus.attach(&loop);
     r.cast = try portal.ScreenCast.start(gpa, &r.bus, .{ .sources = .{ .monitor = !o.window, .window = o.window }, .restore_token = token });
+    errdefer if (!handed) r.cast.deinit();
     try r.pw.init(&loop);
     defer {
         if (r.aenc) |a| a.close();
         if (r.venc) |v| v.close();
         if (r.mux) |m| m.destroy();
         if (r.sound) |*s| s.deinit();
-        if (r.state != .portal) r.screen.deinit();
+        if (r.screen_up) r.screen.deinit();
         if (r.session_core) |core| core.disconnect();
         if (r.screen_core) |core| core.disconnect();
         r.pw.deinit();
@@ -261,6 +283,7 @@ pub fn main(init: std.process.Init) !u8 {
         r.convert.deinit();
         r.heap.deinit(&single.ctx, gpa);
     }
+    handed = true;
 
     while (r.state != .done and r.state != .failed) {
         r.step() catch |e| {
@@ -273,4 +296,3 @@ pub fn main(init: std.process.Init) !u8 {
     }
     return if (r.state == .done) 0 else 1;
 }
-
