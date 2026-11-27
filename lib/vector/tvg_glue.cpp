@@ -10,6 +10,10 @@ struct nvv_doc {
     Animation* anim;   // owns the picture
     Picture* picture;
     float w, h;
+    // Reference rendering (tests): one canvas for the document's life — ThorVG keeps
+    // per-renderer data on paints, so a second canvas can't draw the same picture.
+    SwCanvas* ref_canvas;
+    uint32_t ref_w, ref_h;
 };
 
 static int inited = 0;
@@ -22,12 +26,16 @@ extern "C" nvv_doc* nvv_load(const char* data, size_t len, const char* mime) {
         delete anim;
         return nullptr;
     }
-    auto d = new nvv_doc{anim, pic, 0, 0};
+    auto d = new nvv_doc{anim, pic, 0, 0, nullptr, 0, 0};
     pic->size(&d->w, &d->h);
     return d;
 }
 
 extern "C" void nvv_free(nvv_doc* d) {
+    if (d->ref_canvas) {
+        d->ref_canvas->remove(d->picture); // give the picture back to the animation
+        delete d->ref_canvas;
+    }
     delete d->anim;
     delete d;
 }
@@ -141,19 +149,20 @@ extern "C" void nvv_walk(nvv_doc* d, void (*emit)(void*, const nvv_shape*), void
 }
 
 extern "C" int nvv_render_reference(nvv_doc* d, uint32_t* pixels, uint32_t w, uint32_t h) {
-    auto canvas = SwCanvas::gen();
-    if (!canvas) return -1;
-    canvas->target(pixels, w, w, h, ColorSpace::ARGB8888);
-    // Render a second reference to the picture without taking it from the animation.
-    d->picture->ref();
-    float k = (d->w > 0 && d->h > 0) ? ((float)w / d->w < (float)h / d->h ? (float)w / d->w : (float)h / d->h) : 1.0f;
-    d->picture->scale(k);
-    canvas->add(d->picture);
-    canvas->draw(true);
-    canvas->sync();
-    canvas->remove(d->picture);
-    d->picture->scale(1.0f);
-    d->picture->unref(false);
-    delete canvas;
+    if (!d->ref_canvas) {
+        d->ref_canvas = SwCanvas::gen();
+        if (!d->ref_canvas) return -1;
+        d->picture->ref(); // shared with the animation; the canvas must not free it
+        float k = (d->w > 0 && d->h > 0) ? ((float)w / d->w < (float)h / d->h ? (float)w / d->w : (float)h / d->h) : 1.0f;
+        d->picture->scale(k);
+        d->ref_canvas->add(d->picture);
+        d->ref_w = w;
+        d->ref_h = h;
+    }
+    if (w != d->ref_w || h != d->ref_h) return -1; // one size per document
+    d->ref_canvas->target(pixels, w, w, h, ColorSpace::ARGB8888);
+    d->ref_canvas->update();
+    d->ref_canvas->draw(true);
+    d->ref_canvas->sync();
     return 0;
 }

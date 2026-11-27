@@ -226,6 +226,7 @@ pub fn build(b: *std.Build) void {
         m.addImport("test_fonts", test_fonts);
         m.addImport("test_media", test_media);
         m.addAnonymousImport("test_shapes_svg", .{ .root_source_file = b.path("tests/vector/shapes.svg") });
+        m.addAnonymousImport("test_slide_lottie", .{ .root_source_file = b.path("tests/vector/slide.json") });
         const t = b.addTest(.{ .name = l.name, .root_module = m });
         // Suites that open windows (compositor) or play audio run only on request.
         const gui = comptime for ([_][]const u8{ "wl", "present", "audio", "runtime" }) |g| {

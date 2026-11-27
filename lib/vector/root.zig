@@ -343,11 +343,11 @@ test "svg → scene: shapes, curves, paints" {
     try std.testing.expect(s.segments > 4 + 4 * cubic_segments - 1); // rect edges + circle cubics
 }
 
-test "GPU render matches ThorVG's CPU reference" {
+/// Render `d`'s current frame on the GPU and compare it with ThorVG's CPU reference,
+/// drawn from a fresh copy of the document (`bytes`, `kind`) at the same `frame`
+/// (ThorVG's CPU canvas doesn't redraw a picture whose animation frame changed).
+fn expectMatchesReference(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32) !void {
     const gpa = std.testing.allocator;
-    const svg = @embedFile("test_shapes_svg");
-    const d = try Doc.load(svg, .svg);
-    defer d.deinit();
     var s = try d.scene(gpa);
     defer s.deinit();
 
@@ -377,7 +377,10 @@ test "GPU render matches ThorVG's CPU reference" {
     try img.readback(ctx, std.mem.sliceAsBytes(&half));
 
     var ref: [n * n]u32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), c.nvv_render_reference(d.handle, &ref, n, n));
+    const fresh = try Doc.load(bytes, kind);
+    defer fresh.deinit();
+    if (kind == .lottie) try fresh.setFrame(frame);
+    try std.testing.expectEqual(@as(c_int, 0), c.nvv_render_reference(fresh.handle, &ref, n, n));
 
     // Compare as 8-bit sRGB, straight alpha. ThorVG blends in sRGB space and we
     // blend in linear light, so anti-aliased edges differ by design; interiors match.
@@ -427,4 +430,28 @@ test "GPU render matches ThorVG's CPU reference" {
     std.debug.print("vector vs reference: mean |Δ| {d:.2}/255, {d} channel values off by > 48\n", .{ mean, big });
     try std.testing.expect(mean < 1.0);
     try std.testing.expectEqual(@as(usize, 0), big);
+}
+
+test "GPU render matches ThorVG's CPU reference (SVG)" {
+    const bytes = @embedFile("test_shapes_svg");
+    const d = try Doc.load(bytes, .svg);
+    defer d.deinit();
+    try expectMatchesReference(d, bytes, .svg, 0);
+}
+
+test "Lottie: frames, animation moves the shape, each frame matches the reference" {
+    const bytes = @embedFile("test_slide_lottie");
+    const d = try Doc.load(bytes, .lottie);
+    defer d.deinit();
+    try std.testing.expectEqual(@as(f32, 30), d.frames());
+    try std.testing.expectEqual(@as(f32, 1), d.duration());
+    var xs: [2]f32 = undefined;
+    for ([_]f32{ 0, 29 }, 0..) |f, i| {
+        try d.setFrame(f);
+        try expectMatchesReference(d, bytes, .lottie, f);
+        var s = try d.scene(std.testing.allocator);
+        defer s.deinit();
+        xs[i] = s.shapes.items[0].m[4]; // the layer's x translation
+    }
+    try std.testing.expect(xs[1] - xs[0] > 30); // slid right
 }

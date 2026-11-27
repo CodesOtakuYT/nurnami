@@ -63,7 +63,9 @@ int nvv_set_frame(nvv_doc* d, float frame);
 // Every visible shape, in paint order.
 void nvv_walk(nvv_doc* d, void (*emit)(void* ctx, const nvv_shape* s), void* ctx);
 // Reference rendering with ThorVG's CPU engine (tests): ARGB8888 premultiplied,
-// `w`×`h`, the document scaled to fit. 0 on success.
+// `w`×`h`, the document scaled to fit. One size per document; render each frame
+// from a freshly loaded document (the canvas doesn't redraw changed frames).
+// 0 on success.
 int nvv_render_reference(nvv_doc* d, uint32_t* pixels, uint32_t w, uint32_t h);
 
 #ifdef __cplusplus
