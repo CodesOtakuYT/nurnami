@@ -75,6 +75,8 @@ floating: bool = false,
 /// Children are drawn (and hit) only inside this element's bounds (rounded by
 /// `radius`).
 clip: bool = false,
+/// Drop shadow depth (logical units; 0 = none): softness grows with it.
+elevation: f32 = 0,
 
 pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize };
 
@@ -189,6 +191,11 @@ pub fn hoverable(m: Modifier) Modifier {
 pub fn withCursor(m: Modifier, c: Cursor) Modifier {
     var r = m;
     r.cursor = c;
+    return r;
+}
+pub fn shadow(m: Modifier, elevation: f32) Modifier {
+    var r = m;
+    r.elevation = elevation;
     return r;
 }
 pub fn clipped(m: Modifier) Modifier {

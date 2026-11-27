@@ -41,6 +41,16 @@ void main() {
         out_color = c * clamp(0.5 - dist, 0.0, 1.0) * clipCoverage();
         return;
     }
+    if (tex.z == 5u) {
+        // Shadow: distance to the box (quad shrunk by the blur), soft over ±blur.
+        float blur = max(uv.x, 0.5);
+        vec2 hs = half_size - blur;
+        float r = min(radius, min(hs.x, hs.y));
+        vec2 d = abs(local) - (hs - r);
+        float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+        out_color = c * (1.0 - smoothstep(-blur, blur, dist)) * clipCoverage();
+        return;
+    }
     if (tex.z == 3u) {
         c = mix(color, color_end, smoothstep(0.0, 1.0, along));
         // ±½ LSB of 8-bit output: soft gradients don't band after the compositor's
@@ -49,7 +59,7 @@ void main() {
         c += (n - 0.5) / 255.0 * c.a;
     } else if (tex.z == 1u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv);
     else if (tex.z == 2u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv).r;
-    if (radius > 0.0 && tex.z != 4u) {
+    if (radius > 0.0 && tex.z != 4u && tex.z != 5u) {
         vec2 d = abs(local) - (half_size - radius);
         float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
         c *= clamp(0.5 - dist, 0.0, 1.0);

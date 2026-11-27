@@ -21,7 +21,8 @@ const color = @import("color.zig");
 /// dithered against banding).
 /// line: a segment from (rect.x, rect.y) to (rect.z, rect.w), `radius` = half its
 /// width, round caps, antialiased at any angle.
-pub const Mode = enum(u32) { solid = 0, image = 1, coverage = 2, gradient = 3, line = 4 };
+/// shadow: a soft-edged rounded box (blur `uv[0]` px) — drop shadows.
+pub const Mode = enum(u32) { solid = 0, image = 1, coverage = 2, gradient = 3, line = 4, shadow = 5 };
 
 pub const Quad = extern struct {
     /// x, y, w, h in pixels.
@@ -95,6 +96,12 @@ pub fn popClip(self: *Quads, prev: Clip) void {
 pub fn rect(self: *Quads, x: f32, y: f32, w: f32, h: f32, srgb: [4]f32, radius: f32) !void {
     if (w <= 0 or h <= 0) return;
     try self.add(.{ .rect = .{ x, y, w, h }, .color = color.srgbToLinear(srgb), .radius = radius });
+}
+
+/// A drop shadow of the rounded box (x, y, w, h, `radius`), its edge softened over
+/// `blur` pixels (the quad grows by `blur` on every side).
+pub fn shadow(self: *Quads, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, srgb: [4]f32) !void {
+    try self.add(.{ .rect = .{ x - blur, y - blur, w + 2 * blur, h + 2 * blur }, .uv = .{ blur, 0, blur, 0 }, .color = color.srgbToLinear(srgb), .radius = radius, .mode = .shadow });
 }
 
 /// A line segment `width` pixels wide with round caps (color as for `rect`).

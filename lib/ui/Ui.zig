@@ -934,6 +934,11 @@ fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
     if (p.alpha <= 0.001) return;
     const o = .{ origin[0] + n.m.offset[0], origin[1] + n.m.offset[1] };
     const r: Rect = .{ .x = n.rect.x + o[0], .y = n.rect.y + o[1], .w = n.rect.w, .h = n.rect.h };
+    if (n.m.elevation > 0) {
+        const e = n.m.elevation;
+        const rad = @min(n.m.radius, @min(r.w, r.h) / 2);
+        p.quads.shadow(r.x * u.scale, (r.y + e * 0.4) * u.scale, r.w * u.scale, r.h * u.scale, rad * u.scale, e * 1.2 * u.scale, p.fade(.{ 0, 0, 0, 0.45 })) catch {};
+    }
     if (n.m.border) |b| p.rect(r, b.color, n.m.radius);
     const body: Rect = if (n.m.border) |b| .{ .x = r.x + b.width, .y = r.y + b.width, .w = r.w - 2 * b.width, .h = r.h - 2 * b.width } else r;
     switch (n.m.fill) {
@@ -970,7 +975,7 @@ fn drawScrollbar(p: Painter, r: Rect, s: ScrollState, color: [4]f32) void {
     if (s.content <= s.viewport + 0.5) return;
     const len = @max(24, s.viewport * s.viewport / s.content);
     const pos = (s.viewport - len) * (s.offset / s.max());
-    const c = .{ color[0], color[1], color[2], if (s.grab != null) 0.7 else 0.35 };
+    const c: [4]f32 = .{ color[0], color[1], color[2], if (s.grab != null) 0.7 else 0.35 };
     if (s.horizontal) p.rect(.{ .x = r.x + pos, .y = r.y + r.h - 6, .w = len, .h = 4 }, c, 2) else p.rect(.{ .x = r.x + r.w - 6, .y = r.y + pos, .w = 4, .h = len }, c, 2);
 }
 
