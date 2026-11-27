@@ -1,0 +1,304 @@
+//! L6 — rundash: the runs dashboard (what nurnami-run supervises), as panels in
+//! a shell window. Every run in the runs directory, live: its state, where it is
+//! (the stage, the test), how long it's been quiet, its CPU / memory / threads
+//! with their history, and every line of its output — a pipeline's stages each
+//! on its own, so what a filter hides is still there to see.
+//!
+//! The model is lib/runs (one published status per run); this only shows it.
+const std = @import("std");
+const rtm = @import("runtime");
+const sys = rtm.sys;
+const lui = @import("ui");
+const Ui = lui.Ui;
+const M = lui.Modifier;
+const runs = @import("runs");
+const shell_mod = @import("shell");
+const fonts = @import("fonts");
+
+pub const Panel = enum { runs, output, usage };
+pub const Shell = shell_mod.Shell(Panel);
+
+const row_h: f32 = 18;
+
+pub const Dashboard = struct {
+    gpa: std.mem.Allocator,
+    rt: *rtm.Runtime,
+    io: std.Io,
+    dir: []u8,
+    shell: Shell = undefined,
+    list: std.ArrayList(*runs.Run) = .empty,
+    selected: usize = 0,
+    /// The output view follows new lines (until scrolled up).
+    follow: bool = true,
+    /// A pipeline's stage shown (null: every line).
+    stage: ?u8 = null,
+    scanned_at: i64 = 0,
+    sampled_at: i64 = 0,
+
+    /// In place (the shell's views point back at it).
+    pub fn init(d: *Dashboard, rt: *rtm.Runtime, io: std.Io, env: *const std.process.Environ.Map) !void {
+        d.* = .{ .gpa = rt.gpa, .rt = rt, .io = io, .dir = try runs.dir(rt.gpa, env) };
+        try d.shell.init(rt, .output, .{ .title = "nurnami-runs", .size = .{ 1500, 900 }, .font = fonts.inter_regular, .host = .{ .ctx = d, .frame = frame, .label = label, .content = content, .busy = busy } });
+        const k = &d.shell.dock;
+        k.setRoot(k.split(false, 0.34, k.split(true, 0.62, k.leaf(&.{.runs}), k.leaf(&.{.usage})), k.leaf(&.{.output})));
+        d.scan();
+    }
+
+    pub fn deinit(d: *Dashboard) void {
+        d.shell.deinit();
+        for (d.list.items) |r| {
+            r.deinit();
+            d.gpa.destroy(r);
+        }
+        d.list.deinit(d.gpa);
+        d.gpa.free(d.dir);
+    }
+
+    pub fn shouldClose(d: *const Dashboard) bool {
+        return d.shell.shouldClose();
+    }
+
+    /// Per frame, before the runtime ticks: new runs, new lines, fresh samples.
+    pub fn update(d: *Dashboard) void {
+        const now = sys.time.monotonicNs();
+        if (now - d.scanned_at > std.time.ns_per_s) d.scan();
+        for (d.list.items) |r| _ = r.update() catch false;
+        if (now - d.sampled_at > 500 * std.time.ns_per_ms) {
+            d.sampled_at = now;
+            for (d.list.items) |r| r.sample();
+        }
+        d.shell.update();
+        // Come back for the next refresh even when nothing moves.
+        d.rt.loop.wakeAt(now + 250 * std.time.ns_per_ms);
+    }
+
+    /// The runs directory: runs not seen yet join (newest first).
+    fn scan(d: *Dashboard) void {
+        d.scanned_at = sys.time.monotonicNs();
+        const paths = runs.list(d.gpa, d.io, d.dir) catch return;
+        defer {
+            for (paths) |p| d.gpa.free(p);
+            d.gpa.free(paths);
+        }
+        const keep = if (d.list.items.len > 0) d.list.items[d.selected] else null;
+        for (paths) |p| {
+            const known = for (d.list.items) |r| {
+                if (std.mem.eql(u8, r.path, p)) break true;
+            } else false;
+            if (known) continue;
+            const r = d.gpa.create(runs.Run) catch continue;
+            r.* = runs.Run.init(d.gpa, p) catch {
+                d.gpa.destroy(r);
+                continue;
+            };
+            _ = r.update() catch {};
+            d.list.append(d.gpa, r) catch {};
+        }
+        // Newest (most recently grown) first; the selection stays on its run.
+        std.mem.sort(*runs.Run, d.list.items, {}, struct {
+            fn f(_: void, a: *runs.Run, b: *runs.Run) bool {
+                if (a.running() != b.running()) return a.running();
+                return a.read > b.read and a.grew_at >= b.grew_at;
+            }
+        }.f);
+        if (keep) |k| for (d.list.items, 0..) |r, i| if (r == k) {
+            d.selected = i;
+        };
+    }
+
+    fn current(d: *Dashboard) ?*runs.Run {
+        if (d.list.items.len == 0) return null;
+        return d.list.items[@min(d.selected, d.list.items.len - 1)];
+    }
+
+    // ── shell host ──
+
+    fn frame(ctx: *anyopaque, u: *Ui) void {
+        const d: *Dashboard = @ptrCast(@alignCast(ctx));
+        for (u.keys()) |k| switch (k.keysym) {
+            0xff52 => d.select(d.selected -| 1), // Up
+            0xff54 => d.select(d.selected + 1), // Down
+            'f' => d.follow = !d.follow,
+            'a' => d.stage = null,
+            '0'...'9' => d.stage = @intCast(k.keysym - '0'),
+            else => {},
+        };
+    }
+
+    fn select(d: *Dashboard, i: usize) void {
+        if (d.list.items.len == 0) return;
+        d.selected = @min(i, d.list.items.len - 1);
+        d.follow = true;
+        d.stage = null;
+    }
+
+    fn busy(ctx: *anyopaque) bool {
+        const d: *Dashboard = @ptrCast(@alignCast(ctx));
+        for (d.list.items) |r| if (r.running()) return true;
+        return false;
+    }
+
+    fn label(p: Panel) []const u8 {
+        return switch (p) {
+            .runs => "Runs",
+            .output => "Output",
+            .usage => "Resources",
+        };
+    }
+
+    fn content(ctx: *anyopaque, u: *Ui, p: Panel) void {
+        const d: *Dashboard = @ptrCast(@alignCast(ctx));
+        switch (p) {
+            .runs => d.runsPanel(u),
+            .output => d.outputPanel(u),
+            .usage => d.usagePanel(u),
+        }
+    }
+
+    // ── panels ──
+
+    fn stateColor(s: runs.State) [4]f32 {
+        return switch (s) {
+            .running => .{ 0.98, 0.56, 0.12, 1 },
+            .passed => .{ 0.30, 0.78, 0.42, 1 },
+            .failed => .{ 0.92, 0.30, 0.30, 1 },
+            .stalled, .timed_out => .{ 0.95, 0.78, 0.20, 1 },
+        };
+    }
+
+    fn runsPanel(d: *Dashboard, u: *Ui) void {
+        const col = u.scrollColumn(M.init().fillMaxSize().padding(.xy(8, 6)), .{ .spacing = 4 });
+        defer col.end();
+        if (d.list.items.len == 0) {
+            _ = u.text(.{}, "No runs yet (nurnami-run <name> -- <command>)", .{ .color = u.theme.colors.on_surface_dim });
+            return;
+        }
+        for (d.list.items, 0..) |r, i| {
+            const sel = i == d.selected;
+            const row = u.column(M.init().fillMaxWidth().clickable().padding(.xy(10, 6)).rounded(6).background(if (sel) .{ 1, 1, 1, 0.08 } else .{ 0, 0, 0, 0 }), .{ .spacing = 2 });
+            if (row.interaction.clicked) d.select(i);
+            {
+                const top = u.row(M.init().fillMaxWidth(), .{ .spacing = 8, .cross = .center });
+                _ = lui.widgets.chip(u, @tagName(r.state), stateColor(r.state), .{ 0.05, 0.05, 0.05, 1 }, M.init());
+                _ = u.text(M.init().weighted(1), std.fs.path.stem(r.path), .{});
+                u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d:.1} s", .{r.elapsed});
+                top.end();
+            }
+            {
+                const info = u.row(M.init().fillMaxWidth(), .{ .spacing = 10 });
+                const dim = u.theme.colors.on_surface_dim;
+                if (r.test_total > 0) u.textf(.{}, .{ .color = dim, .size = 13 }, "test {d}/{d}", .{ r.test_at, r.test_total });
+                if (r.failures > 0) u.textf(.{}, .{ .color = stateColor(.failed), .size = 13 }, "{d} failure line(s)", .{r.failures});
+                if (r.stalls > 0) u.textf(.{}, .{ .color = stateColor(.stalled), .size = 13 }, "{d} stall(s)", .{r.stalls});
+                if (r.running()) {
+                    const q = r.quiet();
+                    u.textf(.{}, .{ .color = if (q > 5) stateColor(.stalled) else dim, .size = 13 }, "quiet {d:.0} s", .{q});
+                    u.textf(.{}, .{ .color = dim, .size = 13 }, "{d:.0}% cpu · {d:.0} MB", .{ r.usage.cpu, @as(f64, @floatFromInt(r.usage.rss)) / 1e6 });
+                }
+                info.end();
+            }
+            if (r.running()) _ = u.text(M.init().fillMaxWidth(), r.stage(), .{ .size = 12, .color = u.theme.colors.on_surface_dim });
+            row.end();
+        }
+    }
+
+    fn lineColor(u: *Ui, l: runs.Line) [4]f32 {
+        return switch (l.kind) {
+            .failure => stateColor(.failed),
+            .supervisor => u.theme.colors.primary,
+            .held => stateColor(.stalled),
+            .ok => .{ 0.55, 0.80, 0.60, 1 },
+            .frame => .{ 0.62, 0.66, 0.80, 1 },
+            .output => u.theme.colors.on_surface,
+        };
+    }
+
+    fn outputPanel(d: *Dashboard, u: *Ui) void {
+        const r = d.current() orelse return;
+        const col = u.column(M.init().fillMaxSize().padding(.xy(10, 6)), .{ .spacing = 6 });
+        defer col.end();
+        {
+            const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 8, .cross = .center });
+            _ = lui.widgets.chip(u, @tagName(r.state), stateColor(r.state), .{ 0.05, 0.05, 0.05, 1 }, M.init());
+            _ = u.text(M.init().weighted(1), if (r.stages.items.len > 0) "pipeline" else r.command, .{ .size = 13 });
+            if (lui.widgets.chip(u, if (d.follow) "following (f)" else "follow (f)", if (d.follow) u.theme.colors.primary else .{ 1, 1, 1, 0.1 }, if (d.follow) u.theme.colors.on_primary else u.theme.colors.on_surface, M.init().clickable()).clicked) d.follow = !d.follow;
+            head.end();
+        }
+        // A pipeline: each stage on its own (a, 0-9).
+        if (r.stages.items.len > 0) {
+            const tabs = u.row(M.init().fillMaxWidth(), .{ .spacing = 6 });
+            const on: [4]f32 = u.theme.colors.primary;
+            const off: [4]f32 = .{ 1, 1, 1, 0.1 };
+            if (lui.widgets.chip(u, "all", if (d.stage == null) on else off, u.theme.colors.on_surface, M.init().clickable()).clicked) d.stage = null;
+            for (r.stages.items, 0..) |cmd, k| {
+                const t = std.fmt.allocPrint(u.frameAllocator(), "{d}: {s}", .{ k, cmd[0..@min(cmd.len, 40)] }) catch "";
+                if (lui.widgets.chip(u, t, if (d.stage == @as(?u8, @intCast(k))) on else off, u.theme.colors.on_surface, M.init().clickable()).clicked) d.stage = @intCast(k);
+            }
+            tabs.end();
+        }
+        // The lines shown (the stage's, or all).
+        const fa = u.frameAllocator();
+        var shown: std.ArrayList(u32) = .empty;
+        for (r.lines.items, 0..) |l, i| if (d.stage == null or l.stage == d.stage or l.kind == .supervisor) {
+            shown.append(fa, @intCast(i)) catch break;
+        };
+        const lz = u.lazyColumn(M.init().fillMaxWidth().weighted(1), shown.items.len, row_h);
+        const st = lz.scroll.state;
+        // Following: pinned to the end; scrolling up lets go, back down takes it.
+        if (d.follow) st.offset = st.max();
+        if (st.offset < st.max() - row_h) d.follow = false else if (st.max() > 0 and st.offset >= st.max() - 1) d.follow = true;
+        const rg = lz.range();
+        var i = rg.i;
+        while (i < rg.end) : (i += 1) {
+            const l = r.lines.items[shown.items[i]];
+            const line = u.row(M.init().height(row_h).fillMaxWidth(), .{ .spacing = 8, .cross = .center });
+            u.textf(M.init().width(56), .{ .size = 12, .color = u.theme.colors.on_surface_dim }, "{d:.2}", .{l.t});
+            if (l.stage) |k| u.textf(M.init().width(22), .{ .size = 12, .color = u.theme.colors.on_surface_dim }, "[{d}]", .{k});
+            _ = u.text(M.init().weighted(1), l.text, .{ .size = 12, .color = lineColor(u, l), .overflow = .visible });
+            line.end();
+        }
+        lz.end();
+    }
+
+    fn usagePanel(d: *Dashboard, u: *Ui) void {
+        const r = d.current() orelse return;
+        const col = u.column(M.init().fillMaxSize().padding(.xy(12, 8)), .{ .spacing = 6 });
+        defer col.end();
+        const dim = u.theme.colors.on_surface_dim;
+        if (r.running()) {
+            u.textf(.{}, .{}, "{d:.0}% CPU · {d:.1} MB · {d} thread(s) · {d} process(es)", .{ r.usage.cpu, @as(f64, @floatFromInt(r.usage.rss)) / 1e6, r.usage.threads, r.usage.procs });
+            u.textf(.{}, .{ .color = if (r.quiet() > 5) stateColor(.stalled) else dim, .size = 13 }, "quiet for {d:.1} s · at: {s}", .{ r.quiet(), r.stage()[0..@min(r.stage().len, 120)] });
+        } else {
+            u.textf(.{}, .{ .color = dim }, "{t} after {d:.1} s, code {?d}", .{ r.state, r.elapsed, r.code });
+        }
+        _ = u.text(.{}, "CPU %", .{ .size = 12, .color = dim });
+        _ = u.canvas(M.init().fillMaxWidth().height(70), .{ .ctx = @ptrCast(r), .draw = drawCpu });
+        _ = u.text(.{}, "Memory", .{ .size = 12, .color = dim });
+        _ = u.canvas(M.init().fillMaxWidth().height(70), .{ .ctx = @ptrCast(r), .draw = drawRss });
+    }
+
+    fn drawSeries(p: Ui.Painter, rect: Ui.Rect, h: *const runs.History, series: @TypeOf(.cpu), color: [4]f32) void {
+        p.rect(rect, .{ 1, 1, 1, 0.04 }, 4);
+        const n = h.count();
+        if (n < 2) return;
+        var top: f32 = if (series == .cpu) 100 else 1;
+        for (0..n) |i| top = @max(top, h.at(series, i));
+        var pts: [runs.History.len][2]f32 = undefined;
+        for (0..n) |i| {
+            const x = rect.x + rect.w * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(runs.History.len - 1));
+            const y = rect.y + rect.h - rect.h * (h.at(series, i) / top) * 0.95;
+            pts[i] = .{ x, y };
+        }
+        p.polyline(pts[0..n], 1.5, color);
+    }
+
+    fn drawCpu(ctx: *const anyopaque, p: Ui.Painter, rect: Ui.Rect) void {
+        const r: *const runs.Run = @ptrCast(@alignCast(ctx));
+        drawSeries(p, rect, &r.history, .cpu, .{ 0.98, 0.56, 0.12, 1 });
+    }
+
+    fn drawRss(ctx: *const anyopaque, p: Ui.Painter, rect: Ui.Rect) void {
+        const r: *const runs.Run = @ptrCast(@alignCast(ctx));
+        drawSeries(p, rect, &r.history, .rss, .{ 0.45, 0.70, 0.98, 1 });
+    }
+};

@@ -34,6 +34,11 @@ pub const List = struct {
     }
 };
 
+/// No tracks (a project with no files yet).
+pub fn none(gpa: std.mem.Allocator) List {
+    return .{ .items = &.{}, .arena = std.heap.ArenaAllocator.init(gpa) };
+}
+
 pub fn list(gpa: std.mem.Allocator, path: []const u8) !List {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();

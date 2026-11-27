@@ -154,9 +154,11 @@ pub fn createProject(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: ProjectOptio
     const gpa = rt.gpa;
     const p = try gpa.create(Player);
     errdefer gpa.destroy(p);
-    var tracks = try media.tracks.list(gpa, o.paths[0]);
+    // A project may have no files yet (its lanes are all gap).
+    const first: []const u8 = if (o.paths.len > 0) o.paths[0] else "";
+    var tracks = if (o.paths.len > 0) try media.tracks.list(gpa, first) else media.tracks.none(gpa);
     errdefer tracks.deinit();
-    const path = try gpa.dupe(u8, o.paths[0]);
+    const path = try gpa.dupe(u8, first);
     errdefer gpa.free(path);
     const paths = try gpa.alloc([]u8, o.paths.len);
     for (paths) |*x| x.* = &.{};
@@ -168,7 +170,7 @@ pub fn createProject(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: ProjectOptio
     p.* = .{ .rt = rt, .video = undefined, .view = undefined, .sound = null, .looping = false, .path = path, .tracks = tracks, .list = try o.video[0].clone(gpa) };
     errdefer p.list.deinit(gpa);
     p.lane_parent = .{ .layer = parent, .letterbox = o.letterbox, .canvas = o.canvas, .deep = o.deep, .paths = paths, .mode = o.mode, .width = o.width, .height = o.height };
-    p.video = try VideoStream.create(rt, parent.device, .{ .path = o.paths[0], .looping = false, .free_running = false, .list = o.video[0], .paths = o.paths, .canvas = o.canvas, .deep = o.deep, .ring = project_ring });
+    p.video = try VideoStream.create(rt, parent.device, .{ .path = first, .looping = false, .free_running = false, .list = o.video[0], .paths = o.paths, .canvas = o.canvas, .deep = o.deep, .ring = project_ring });
     p.video.on_destroy = .{ .ctx = p, .f = videoGone };
     errdefer {
         p.video.on_destroy = null;
@@ -188,18 +190,27 @@ pub fn createProject(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: ProjectOptio
 /// A video lane on top (a project).
 fn addLane(p: *Player, list: media.EditList) !void {
     const lp = p.lane_parent.?;
-    const v = try VideoStream.create(p.rt, lp.layer.device, .{ .path = lp.paths[0], .looping = p.looping, .free_running = false, .list = list, .paths = @ptrCast(lp.paths), .canvas = lp.canvas, .deep = lp.deep, .ring = project_ring });
+    const v = try VideoStream.create(p.rt, lp.layer.device, .{ .path = if (lp.paths.len > 0) lp.paths[0] else "", .looping = p.looping, .free_running = false, .list = list, .paths = @ptrCast(lp.paths), .canvas = lp.canvas, .deep = lp.deep, .ring = project_ring });
     errdefer v.destroy();
     const view = try Video.createOffscreen(v, .{ .width = lp.canvas[0], .height = lp.canvas[1] });
     try p.upper.append(p.rt.gpa, .{ .video = v, .view = view });
     try p.comp.?.addLane(view);
 }
 
+fn hasMedia(list: media.EditList) bool {
+    for (list.spans) |sp| if (!sp.isGap()) return true;
+    return false;
+}
+
 /// The audio tracks (a project), replacing any: mixed into one Sound (the clock);
 /// none: the system clock.
 fn setAudioTracks(p: *Player, audio: []const AudioTrack, output: OutputOptions) !void {
     const lp = p.lane_parent.?;
-    if (audio.len == 0) {
+    // Tracks with nothing but gaps sound like nothing: no lane (and no file to
+    // open for them — a project may have none yet).
+    var sounding: usize = 0;
+    for (audio) |t| sounding += @intFromBool(hasMedia(t.list));
+    if (sounding == 0) {
         if (p.sound) |s| s.close();
         p.sound = null;
         return;
@@ -213,11 +224,11 @@ fn setAudioTracks(p: *Player, audio: []const AudioTrack, output: OutputOptions) 
         mix.deinit();
         p.rt.gpa.destroy(mix);
     }
-    for (audio) |t| {
+    for (audio) |t| if (hasMedia(t.list)) {
         const lane = try mix.addLane(@ptrCast(lp.paths), t.list, p.looping);
         lane.gain = t.gain;
         lane.muted = t.muted;
-    }
+    };
     // The outputs stay across edits (a new PipeWire stream each time would gap).
     if (p.sound) |s| {
         s.replaceMix(mix);

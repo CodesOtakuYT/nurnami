@@ -14,4 +14,5 @@ pub const Workspace = @import("Workspace.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("scenarios.zig");
 }

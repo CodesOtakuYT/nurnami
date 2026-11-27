@@ -136,6 +136,9 @@ rt: *rtm.Runtime,
 device: *rtm.Device,
 /// The export running, and where it writes (owned).
 exporting: ?*Export = null,
+/// The last export's outcome (published: what it did, read by the interface
+/// and tests). Its path is owned.
+last_export: ?struct { path: []u8, outcome: enum { done, failed, cancelled }, report: Export.Report, err: ?anyerror = null } = null,
 export_path: ?[]u8 = null,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
@@ -505,6 +508,18 @@ pub fn poll(s: *ProjectSession) void {
     const st = e.state.load(.acquire);
     if (st == .running) return;
     const name = std.fs.path.basename(s.export_path.?);
+    if (s.last_export) |l| s.gpa.free(l.path);
+    s.last_export = .{
+        .path = s.gpa.dupe(u8, s.export_path.?) catch @panic("oom"),
+        .outcome = switch (st) {
+            .done => .done,
+            .failed => .failed,
+            .cancelled => .cancelled,
+            .running => unreachable,
+        },
+        .report = e.report,
+        .err = e.err,
+    };
     switch (st) {
         .done => {
             const r = e.report;
@@ -616,6 +631,7 @@ fn textSource(s: *ProjectSession, words: []const u8, style: Project.TextStyle) !
 
 /// The player goes with its layers (the caller's window); thumbnails here.
 pub fn deinit(s: *ProjectSession) void {
+    if (s.last_export) |l| s.gpa.free(l.path);
     if (s.exporting) |e| e.destroy(); // stops it
     if (s.export_path) |p| s.gpa.free(p);
     s.texts.deinit(s.ctx, s.heap);

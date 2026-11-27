@@ -370,7 +370,23 @@ pub fn clone(p: *const Project, gpa: std.mem.Allocator) !Project {
     }
     q.next_id = p.next_id;
     q.camera = p.camera;
+    q.settings = p.settings;
     return q;
+}
+
+test "clone: the present state, settings included" {
+    const gpa = std.testing.allocator;
+    var p = Project.init(gpa);
+    defer p.deinit();
+    p.settings = .{ .canvas = .{ 3840, 2160 }, .fps = 60 };
+    p.camera.xf.scale = 2;
+    try p.apply(.{ .add_track = .video });
+    var q = try p.clone(gpa);
+    defer q.deinit();
+    try std.testing.expectEqual(p.settings, q.settings);
+    try std.testing.expectEqual(p.camera.xf.scale, q.camera.xf.scale);
+    try std.testing.expectEqual(p.next_id, q.next_id);
+    try std.testing.expectEqual(p.tracks.items.len, q.tracks.items.len);
 }
 
 /// Register a file (shared by path). Not an edit: sources outlive their clips.

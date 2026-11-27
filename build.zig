@@ -38,6 +38,8 @@ const libs = [_]Lib{
     .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{"/usr/include/spa-0.2"} },
     // Geometry + interpolation/easing: one Rect/Edges for every library.
     .{ .name = "geom", .deps = &.{} },
+    // Run logs (nurnami-run): read live, one published status per run.
+    .{ .name = "runs", .deps = &.{} },
     .{ .name = "flex", .deps = &.{"geom"}, .vendored = &.{"yoga"} },
     .{ .name = "dbus", .deps = &.{"sys"}, .c_libs = &.{"libsystemd"} },
     .{ .name = "portal", .deps = &.{ "sys", "dbus" } },
@@ -94,6 +96,7 @@ const libs = [_]Lib{
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
     // L6 — an app's window with panels, interface, toasts, drops (apps wire it).
     .{ .name = "shell", .deps = &.{ "runtime", "ui" } },
+    .{ .name = "rundash", .deps = &.{ "runtime", "ui", "shell", "runs" } },
     .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container", "shell" }, .c_from = "container" },
 };
 
@@ -186,6 +189,10 @@ pub fn build(b: *std.Build) void {
         // must decode from the previous keyframe through non-reference frames).
         const seek = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t", "10", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-bf", "2", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0" });
         opts.addOptionPath("seek", seek.addOutputFileArg("seek.mkv"));
+        // Editing scenarios: 6 s at 30 fps with a 1 kHz tone, a keyframe every
+        // second (smart export copies whole GOPs), MP4 like a camera's file.
+        const edit = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000", "-t", "6", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2", "-ar", "48000" });
+        opts.addOptionPath("edit", edit.addOutputFileArg("edit.mp4"));
         // Subtitles + tracks: an external SRT, and a 3 s file with two tagged audio
         // tracks (440 Hz "eng", 880 Hz "fra") and that SRT embedded as a stream.
         opts.addOptionPath("srt", b.path("tests/media/sample.srt"));
@@ -322,6 +329,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "nurnami-record", .path = "tools/record/main.zig", .step = "record", .desc = "Record the screen + audio on the GPU: zig build record -- <out.mkv>", .deps = &.{ "sys", "dbus", "portal", "pipewire", "capture", "audio", "gpu", "media", "container" } },
         .{ .name = "nurnami-transcode", .path = "tools/transcode/main.zig", .step = "transcode", .desc = "GPU transcode (Vulkan decode→encode): zig build transcode -- <in> <out>", .deps = &.{ "container", "media", "gpu", "sys" } },
         .{ .name = "nurnami-eval", .path = "tools/eval/main.zig", .step = "eval", .desc = "Frame interpolation quality (PSNR vs dropped frames): zig build eval -- <file>", .deps = &.{ "media", "gpu", "sys" } },
+        .{ .name = "nurnami-runs", .path = "app/runs/main.zig", .step = "runs", .desc = "The runs dashboard: everything nurnami-run supervises, live", .deps = &.{ "runtime", "rundash" } },
+        .{ .name = "nurnami-run", .path = "tools/run/main.zig", .step = "runner", .desc = "Run a command so it can't hang its caller (log, stall stacks, detach/wait/follow/show)", .deps = &.{"runs"} },
         .{ .name = "nurnami-remux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
     };
     const pix = b.createModule(.{ .root_source_file = b.path("tools/common/pix.zig"), .target = target, .optimize = optimize });
