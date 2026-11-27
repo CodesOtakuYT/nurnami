@@ -30,6 +30,8 @@ pub fn prepare(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget
     a.ui.begin(size, k, sys.time.monotonicNs());
     content(&a.ui, a);
     a.ui.end();
+    // Waveforms the timeline asked for, drawn on the GPU before the UI samples them.
+    a.session.renderWaves(cmd) catch |e| std.log.err("waveforms: {t}", .{e});
     a.dev.heap.bind(cmd);
     a.ui.renderPictures(&a.vectors, &a.dev.ctx, &a.dev.heap, vt.rec, cmd);
 }

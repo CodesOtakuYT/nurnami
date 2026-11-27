@@ -59,6 +59,14 @@ sizes: std.ArrayList([2]u32) = .empty,
 waves: std.ArrayList(?*media.GpuAudio) = .empty,
 selected: ?Project.ClipId = null,
 canvas: [2]u32,
+/// Audio clips' waveforms, drawn on the GPU (GpuAudio.recordDraw) into an image
+/// per clip; the timeline asks for them each frame (`wantWave`), `renderWaves`
+/// draws what changed before the UI draws.
+wave_shader: ?gpu.Shader.Ref = null,
+wave_imgs: std.AutoHashMapUnmanaged(Project.ClipId, WaveImage) = .empty,
+wave_wants: std.ArrayList(WaveWant) = .empty,
+/// Images outgrown (freed with the session: a frame in flight may still read them).
+wave_retired: std.ArrayList(WaveImage) = .empty,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
@@ -108,6 +116,72 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     return s;
 }
 
+pub const WaveImage = struct {
+    id: gpu.ImageId,
+    storage: gpu.Heap.Index,
+    sampled: gpu.Heap.Index,
+    cap: [2]u32,
+    /// What it holds: source range and size drawn, and whether the audio was
+    /// complete then (else it's redrawn as more is decoded).
+    key: WaveWant = undefined,
+    complete: bool = false,
+};
+
+pub const WaveWant = struct { clip: Project.ClipId, source: Project.SourceId, t0: i64, t1: i64, size: [2]u32 };
+
+/// The timeline wants clip `w.clip`'s waveform over source [t0, t1) at `size`
+/// pixels; returns what's drawn for it so far (heap slot, the drawn part's uv).
+pub fn wantWave(s: *ProjectSession, w: WaveWant) ?struct { sampled: gpu.Heap.Index, uv: [2]f32 } {
+    s.wave_wants.append(s.gpa, w) catch return null;
+    const img = s.wave_imgs.get(w.clip) orelse return null;
+    if (img.key.size[0] == 0) return null;
+    return .{ .sampled = img.sampled, .uv = .{ @as(f32, @floatFromInt(img.key.size[0])) / @as(f32, @floatFromInt(img.cap[0])), @as(f32, @floatFromInt(img.key.size[1])) / @as(f32, @floatFromInt(img.cap[1])) } };
+}
+
+/// Draw the waveforms wanted this frame that changed (or whose audio is still
+/// decoding) into their images, ready for fragment sampling. Records into `cmd`
+/// (the UI's frame); clears the wants.
+pub fn renderWaves(s: *ProjectSession, cmd: gpu.vk.CommandBufferProxy) !void {
+    defer s.wave_wants.clearRetainingCapacity();
+    if (s.wave_wants.items.len == 0) return;
+    const ctx = s.ctx;
+    if (s.wave_shader == null) s.wave_shader = try media.GpuAudio.createDrawShader(ctx);
+    var drew = false;
+    s.heap.bind(cmd);
+    for (s.wave_wants.items) |w| {
+        const audio = s.waves.items[w.source] orelse continue;
+        const gop = try s.wave_imgs.getOrPut(s.gpa, w.clip);
+        var fresh = !gop.found_existing;
+        if (!fresh and (gop.value_ptr.cap[0] < w.size[0] or gop.value_ptr.cap[1] < w.size[1])) {
+            try s.wave_retired.append(s.gpa, gop.value_ptr.*);
+            fresh = true;
+        }
+        if (fresh) {
+            const cap: [2]u32 = .{ std.mem.alignForward(u32, w.size[0], 256), std.mem.alignForward(u32, w.size[1], 16) };
+            const id = try ctx.resources.createImage(ctx, "editor: waveform", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = cap[0], .height = cap[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+            const img = ctx.resources.get(.image, id);
+            img.initBarrier(cmd, gpu.Scope.compute_write);
+            gop.value_ptr.* = .{ .id = id, .storage = try s.heap.image(ctx, .storage, img.handle, img.format), .sampled = try s.heap.image(ctx, .sampled, img.handle, img.format), .cap = cap, .key = .{ .clip = w.clip, .source = w.source, .t0 = 0, .t1 = 0, .size = .{ 0, 0 } } };
+        }
+        const wi = gop.value_ptr;
+        if (wi.complete and std.meta.eql(wi.key, w)) continue;
+        const complete = audio.done();
+        // The frame before may still sample it: its draws come first.
+        gpu.barrier(cmd, gpu.Scope.fragment_sample, gpu.Scope.compute_write);
+        audio.recordDraw(cmd, s.wave_shader.?, w.t0, w.t1, wi.storage, w.size, .{ 0.06, 0.32, 0.16, 0.9 });
+        wi.key = w;
+        wi.complete = complete;
+        drew = true;
+    }
+    if (drew) gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.fragment_sample);
+}
+
+fn freeWave(s: *ProjectSession, w: WaveImage) void {
+    s.heap.release(w.storage);
+    s.heap.release(w.sampled);
+    s.ctx.resources.destroy(s.ctx, .image, w.id);
+}
+
 /// Call once the session is at its final address (the compositor asks it for
 /// transforms).
 pub fn attach(s: *ProjectSession) void {
@@ -152,6 +226,14 @@ pub fn deinit(s: *ProjectSession) void {
     s.sizes.deinit(s.gpa);
     for (s.waves.items) |x| if (x) |wv| wv.destroy();
     s.waves.deinit(s.gpa);
+    // The GPU is idle by now (the caller's window went first).
+    var it = s.wave_imgs.valueIterator();
+    while (it.next()) |w| s.freeWave(w.*);
+    s.wave_imgs.deinit(s.gpa);
+    for (s.wave_retired.items) |w| s.freeWave(w);
+    s.wave_retired.deinit(s.gpa);
+    s.wave_wants.deinit(s.gpa);
+    if (s.wave_shader) |sh| gpu.Shader.destroy(s.ctx, sh);
     s.project.deinit();
 }
 

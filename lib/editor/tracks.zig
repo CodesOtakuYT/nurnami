@@ -67,7 +67,7 @@ fn rows(fa: std.mem.Allocator, p: *const Project) []usize {
     return out.items;
 }
 
-pub fn tracks(u: *Ui, s: *const ProjectSession, view: *View, m: M, o: Options) Result {
+pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result {
     const p = &s.project;
     const fa = u.frameAllocator();
     const order = rows(fa, p);
@@ -250,7 +250,7 @@ pub fn tracks(u: *Ui, s: *const ProjectSession, view: *View, m: M, o: Options) R
     const d = fa.create(Draw) catch return r;
     var clips: std.ArrayList(Draw.Clip) = .empty;
     var tiles: std.ArrayList(Draw.Tile) = .empty;
-    var bars: std.ArrayList(Draw.Bar) = .empty;
+
     var top: f32 = o.ruler_h;
     var lanes: std.ArrayList(Draw.Lane) = .empty;
     var ghost_draw: @FieldType(Draw, "ghost") = null;
@@ -267,19 +267,18 @@ pub fn tracks(u: *Ui, s: *const ProjectSession, view: *View, m: M, o: Options) R
                 else => false,
             };
             clips.append(fa, .{ .x0 = x0, .x1 = x1, .y = top, .h = h, .video = tr.kind == .video, .selected = s.selected == c.id, .dim = dragged }) catch {};
-            if (tr.kind == .audio) if (s.waves.items[c.source]) |wv| {
-                // One bar per pixel column: the loudest sample under it, centred.
-                const mid = top + h / 2;
-                const half = (h - 12) / 2;
-                var x = @max(x0 + 2, 0);
-                const end = @min(x1 - 2, width);
-                while (x < end) : (x += 2) {
-                    const a = c.sourceAt(tOf(view, x));
-                    const b = c.sourceAt(tOf(view, x + 2));
-                    const pk = @sqrt(wv.peak(a, b)); // perceptual-ish: quiet parts stay visible
-                    if (pk > 0.005) bars.append(fa, .{ .x = x, .y = mid - pk * half, .h = @max(1, 2 * pk * half) }) catch break;
+            if (tr.kind == .audio and s.waves.items[c.source] != null) {
+                // The visible part's waveform, drawn on the GPU at its pixel size.
+                const vx0 = @max(x0 + 2, 0);
+                const vx1 = @min(x1 - 2, width);
+                if (vx1 - vx0 >= 1) {
+                    const k = u.scale;
+                    const size: [2]u32 = .{ @intFromFloat(@ceil((vx1 - vx0) * k)), @intFromFloat(@ceil((h - 10) * k)) };
+                    if (s.wantWave(.{ .clip = c.id, .source = c.source, .t0 = c.sourceAt(tOf(view, vx0)), .t1 = c.sourceAt(tOf(view, vx1)), .size = size })) |img| {
+                        tiles.append(fa, .{ .x = vx0, .y = top + 5, .w = vx1 - vx0, .h = h - 10, .texture = img.sampled.slot(), .u1 = img.uv[0], .v1 = img.uv[1], .dim = dragged }) catch {};
+                    }
                 }
-            };
+            }
             if (tr.kind == .video) if (s.thumbs.items[c.source]) |th| {
                 // Thumbnails across the visible part, nearest each tile's middle.
                 const th_h = h - 10;
@@ -291,7 +290,7 @@ pub fn tracks(u: *Ui, s: *const ProjectSession, view: *View, m: M, o: Options) R
                     const wd = @min(tw, end - x);
                     const src = c.sourceAt(tOf(view, x + wd / 2));
                     const pic = th.nearest(src) orelse break;
-                    tiles.append(fa, .{ .x = x, .y = top + 5, .w = wd, .h = th_h, .texture = pic.sampled.slot(), .u1 = wd / tw, .dim = dragged }) catch break;
+                    tiles.append(fa, .{ .x = x, .y = top + 5, .w = wd, .h = th_h, .texture = pic.sampled.slot(), .u1 = wd / tw, .v1 = 1, .dim = dragged }) catch break;
                     x += tw;
                 }
             };
@@ -305,13 +304,12 @@ pub fn tracks(u: *Ui, s: *const ProjectSession, view: *View, m: M, o: Options) R
         u.animating = true;
     };
     for (s.waves.items) |wv| if (wv) |x| if (!x.done()) {
-        u.animating = true;
+        u.animating = true; // waveforms fill in as audio decodes
     };
     const c = u.theme.colors.primary;
     d.* = .{
         .clips = clips.items,
         .tiles = tiles.items,
-        .bars = bars.items,
         .lanes = lanes.items,
         .ghost = ghost_draw,
         .ruler_h = o.ruler_h,
@@ -336,13 +334,12 @@ fn tickFor(nspp: f64) i64 {
 
 const Draw = struct {
     const Clip = struct { x0: f32, x1: f32, y: f32, h: f32, video: bool, selected: bool, dim: bool };
-    const Tile = struct { x: f32, y: f32, w: f32, h: f32, texture: u32, u1: f32, dim: bool };
+    const Tile = struct { x: f32, y: f32, w: f32, h: f32, texture: u32, u1: f32, v1: f32, dim: bool };
     const Lane = struct { y: f32, h: f32, video: bool, muted: bool };
-    const Bar = struct { x: f32, y: f32, h: f32 };
+
 
     clips: []const Clip = &.{},
     tiles: []const Tile = &.{},
-    bars: []const Bar = &.{},
     lanes: []const Lane = &.{},
     ghost: ?struct { x0: f32, x1: f32, y: f32, h: f32 } = null,
     ruler_h: f32 = 0,
@@ -371,8 +368,7 @@ const Draw = struct {
             const col = if (c.video) d.video else d.audio;
             p.rect(cr, if (c.dim) .{ col[0], col[1], col[2], 0.35 } else col, 5);
         }
-        for (d.bars) |b| p.rect(.{ .x = r.x + b.x, .y = r.y + b.y, .w = 1.5, .h = b.h }, .{ 0.05, 0.25, 0.12, 0.85 }, 0);
-        for (d.tiles) |tl| p.image(.{ .x = r.x + tl.x, .y = r.y + tl.y, .w = tl.w, .h = tl.h }, tl.texture, .{ 0, 0, tl.u1, 1 }, 0);
+        for (d.tiles) |tl| p.image(.{ .x = r.x + tl.x, .y = r.y + tl.y, .w = tl.w, .h = tl.h }, tl.texture, .{ 0, 0, tl.u1, tl.v1 }, 0);
         if (d.ghost) |g| {
             const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 2, .w = @max(2, g.x1 - g.x0), .h = g.h - 5 };
             p.rect(.{ .x = gr.x - 2, .y = gr.y - 2, .w = gr.w + 4, .h = gr.h + 4 }, .{ 1, 1, 1, 0.9 }, 6);

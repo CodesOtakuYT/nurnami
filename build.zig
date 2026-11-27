@@ -77,7 +77,7 @@ const libs = [_]Lib{
     // path rasterizer.
     .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_bin.comp", "vector_flatten.comp", "vector_measure.comp", "vector_stroke.comp", "vector_raster.comp" } },
     .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
-    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp", "thumb.comp", "fit.comp", "composite.comp", "wave_peaks.comp" } },
+    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp", "thumb.comp", "fit.comp", "composite.comp", "wave_peaks.comp", "wave_draw.comp" } },
     .{ .name = "annotate", .deps = &.{ "sys", "gpu", "media", "vector" }, .c_from = "container" },
     .{ .name = "ml", .deps = &.{"gpu"} },
     // Editing: a cut timeline (clips, edits, undo) — pure data, no GPU.
@@ -193,6 +193,38 @@ pub fn build(b: *std.Build) void {
 
     var mods = std.StringHashMap(*std.Build.Module).init(b.allocator);
     mods.put("vulkan", vulkan) catch @panic("oom");
+
+    // Media to try the editor with: varied sizes, rates, aspect ratios, with and
+    // without audio, an audio-only file (zig build editor-media → zig-out/editor-media).
+    {
+        const media_step = b.step("editor-media", "Generate varied clips to try nurnami-edit with (zig-out/editor-media)");
+        const enc = [_][]const u8{ "-threads", "4", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-g", "60" };
+        const aenc = [_][]const u8{ "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2" };
+        const Clip = struct { name: []const u8, args: []const []const u8 };
+        const clips = [_]Clip{
+            // A busy 1080p30 picture with a tone that changes pitch every 2 s.
+            .{ .name = "patterns-1080p30.mkv", .args = &.{ "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=12", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*(220+110*floor(t/2))*t)|0.3*sin(2*PI*(220+110*floor(t/2))*t)':s=48000:d=12" } },
+            // Moving fractal at 720p60 with a slow two-tone chord.
+            .{ .name = "fractal-720p60.mkv", .args = &.{ "-f", "lavfi", "-i", "mandelbrot=size=1280x720:rate=60,trim=duration=10", "-f", "lavfi", "-i", "aevalsrc='0.2*sin(2*PI*330*t)+0.2*sin(2*PI*495*t)|0.2*sin(2*PI*330*t)+0.2*sin(2*PI*415*t)':s=48000:d=10" } },
+            // Portrait phone video (1080×1920), no audio.
+            .{ .name = "portrait-1080x1920-silent.mkv", .args = &.{ "-f", "lavfi", "-i", "life=size=540x960:rate=30:mold=10:ratio=0.2:death_color=#101828:life_color=#7dd3fc,scale=1080:1920:flags=neighbor,trim=duration=8" } },
+            // 4K25 bars with a 1 kHz line-up tone.
+            .{ .name = "bars-4k25.mkv", .args = &.{ "-f", "lavfi", "-i", "smptehdbars=size=3840x2160:rate=25:duration=5", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=5" } },
+            // A colour gradient sweep (good for opacity / blend checks), square 1080×1080.
+            .{ .name = "gradient-square-1080.mkv", .args = &.{ "-f", "lavfi", "-i", "gradients=size=1080x1080:rate=30:speed=0.03:duration=10", "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.15:sample_rate=48000:duration=10" } },
+            // Music-like audio only: a pulsing chord progression, 30 s.
+            .{ .name = "chords-audio-only.flac", .args = &.{ "-f", "lavfi", "-i", "aevalsrc='(0.15*sin(2*PI*(220*pow(2,mod(floor(t/4),4)/12))*t)+0.12*sin(2*PI*(277*pow(2,mod(floor(t/4),4)/12))*t)+0.1*sin(2*PI*(330*pow(2,mod(floor(t/4),4)/12))*t))*(0.6+0.4*sin(2*PI*2*t))|(0.15*sin(2*PI*(220*pow(2,mod(floor(t/4),4)/12))*t)+0.12*sin(2*PI*(277*pow(2,mod(floor(t/4),4)/12))*t)+0.1*sin(2*PI*(330*pow(2,mod(floor(t/4),4)/12))*t))*(0.6+0.4*sin(2*PI*2*t+1))':s=48000:d=30" } },
+        };
+        for (clips) |cl| {
+            const cmd = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y" });
+            cmd.addArgs(cl.args);
+            const audio_only = std.mem.endsWith(u8, cl.name, ".flac");
+            if (!audio_only) cmd.addArgs(&enc);
+            if (audio_only) cmd.addArgs(&.{ "-c:a", "flac" }) else if (!std.mem.endsWith(u8, cl.name, "-silent.mkv")) cmd.addArgs(&aenc);
+            const out = cmd.addOutputFileArg(cl.name);
+            media_step.dependOn(&b.addInstallFileWithDir(out, .{ .custom = "editor-media" }, cl.name).step);
+        }
+    }
 
     const test_step = b.step("test", "Headless tests: every non-GUI layer + the harness (no windows, no audio)");
     const test_gui_step = b.step("test-gui", "Tests that open windows / play audio on the desktop (wl, present, audio, runtime)");

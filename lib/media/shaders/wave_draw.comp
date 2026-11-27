@@ -1,0 +1,28 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// A waveform drawn from bucket peaks on the GPU: each output column takes the
+// largest peak over its share of [b0, b1) (fractional bucket positions), and
+// the pixel is lit (premultiplied `color`) within that peak of the middle,
+// sqrt-scaled so quiet passages stay visible.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(descriptor_heap) uniform writeonly image2D images[];
+layout(buffer_reference, scalar) readonly buffer Peaks { float p[]; };
+layout(push_constant, scalar) uniform Push { uint64_t peaks; uvec2 size; uint dst; uint ready; float b0; float b1; vec4 color; } p;
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, p.size))) return;
+    float per = (p.b1 - p.b0) / float(p.size.x);
+    uint lo = uint(max(0.0, p.b0 + per * float(id.x)));
+    uint hi = uint(max(0.0, ceil(p.b0 + per * float(id.x + 1u))));
+    hi = min(max(hi, lo + 1u), p.ready);
+    float m = 0.0;
+    Peaks pk = Peaks(p.peaks);
+    for (uint i = lo; i < hi; i++) m = max(m, pk.p[i]);
+    float amp = sqrt(m);
+    float y = abs((float(id.y) + 0.5) / float(p.size.y) * 2.0 - 1.0);
+    imageStore(images[p.dst], ivec2(id), (amp > 0.005 && y <= amp) ? p.color : vec4(0.0));
+}
