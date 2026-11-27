@@ -291,6 +291,8 @@ pub const Edit = union(enum) {
     set_transform: struct { clip: ClipId, xf: Transform },
     /// The virtual camera, all at once.
     set_camera: Camera,
+    /// The canvas and frame rate.
+    set_settings: Settings,
     /// A clip's keyframes, all at once.
     set_keys: struct { clip: ClipId, keys: Keys },
     /// A text clip shows another text (an edit of its words or style).
@@ -324,6 +326,7 @@ const Snapshot = struct {
     tracks: []Track,
     next_id: ClipId,
     camera: Camera,
+    settings: Settings,
 
     fn free(s: Snapshot, gpa: std.mem.Allocator) void {
         for (s.tracks) |*t| t.clips.deinit(gpa);
@@ -448,6 +451,7 @@ fn restoreFrom(p: *Project, s: Snapshot) void {
     p.gpa.free(s.tracks);
     p.next_id = s.next_id;
     p.camera = s.camera;
+    p.settings = s.settings;
 }
 
 /// A clip and every clip linked to it.
@@ -497,7 +501,7 @@ fn snapshot(p: *const Project) !Snapshot {
         d.* = try t.clone(p.gpa);
         made += 1;
     }
-    return .{ .tracks = ts, .next_id = p.next_id, .camera = p.camera };
+    return .{ .tracks = ts, .next_id = p.next_id, .camera = p.camera, .settings = p.settings };
 }
 
 fn swap(p: *Project, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot), empty: Error) Error!void {
@@ -512,6 +516,8 @@ fn swap(p: *Project, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot
     p.tracks.appendSliceAssumeCapacity(snap.tracks); // the clip lists move in
     p.gpa.free(snap.tracks);
     p.next_id = snap.next_id;
+    p.camera = snap.camera;
+    p.settings = snap.settings;
     to.appendAssumeCapacity(now);
     p.version += 1;
 }
@@ -583,6 +589,7 @@ fn check(p: *const Project, e: Edit) Error!void {
             if (p.clip(x.clip) == null) return error.UnknownClip;
             if (!x.xf.valid()) return error.OutOfRange;
         },
+        .set_settings => |x| if (!x.valid()) return error.OutOfRange,
         .set_camera => |x| {
             if (!x.xf.valid()) return error.OutOfRange;
             for (x.keys.slice(), 0..) |k, i| {
@@ -662,6 +669,7 @@ fn change(p: *Project, e: Edit) !void {
             p.tracks.items[w.track].clips.items[w.index].source = x.source;
         },
         .set_camera => |x| p.camera = x,
+        .set_settings => |x| p.settings = x,
         .set_keys => |x| {
             const w = p.find(x.clip).?;
             p.tracks.items[w.track].clips.items[w.index].keys = x.keys;
@@ -842,4 +850,23 @@ test "clone: the same project, apart" {
     try p.apply(.{ .remove = .{ .clip = p.tracks.items[0].clips.items[0].id } });
     try testing.expectEqual(@as(usize, 1), q.tracks.items[0].clips.items.len);
     try testing.expectEqualStrings("a.mkv", q.sources.items[0].path);
+}
+
+test "settings: an undoable edit" {
+    var p = Project.init(testing.allocator);
+    defer p.deinit();
+    try p.apply(.{ .set_settings = .{ .canvas = .{ 1080, 1920 }, .fps = 60 } });
+    try testing.expectEqual(@as(u32, 1920), p.settings.canvas[1]);
+    try testing.expectError(error.OutOfRange, p.apply(.{ .set_settings = .{ .canvas = .{ 0, 10 } } }));
+    try p.undo();
+    try testing.expectEqual(@as(u32, 1080), p.settings.canvas[1]);
+    try testing.expectEqual(@as(u32, 30), p.settings.fps);
+    try p.redo();
+    try testing.expectEqual(@as(u32, 60), p.settings.fps);
+    // The camera is undone too.
+    var cam = p.camera;
+    cam.xf.scale = 2;
+    try p.apply(.{ .set_camera = cam });
+    try p.undo();
+    try testing.expectEqual(@as(f32, 1), p.camera.xf.scale);
 }

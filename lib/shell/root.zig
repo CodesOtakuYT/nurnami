@@ -34,6 +34,8 @@ pub fn Shell(comptime Panel: type) type {
             prepare: ?*const fn (ctx: *anyopaque, cmd: vk.CommandBufferProxy) void = null,
             /// Keep frames coming (playing media …).
             busy: ?*const fn (ctx: *anyopaque) bool = null,
+            /// Above the panels: dialogs, banners.
+            overlay: ?*const fn (ctx: *anyopaque, u: *Ui) void = null,
         };
 
         pub const Options = struct {
@@ -209,6 +211,7 @@ pub fn Shell(comptime Panel: type) type {
             defer root.end();
             s.host.frame(s.host.ctx, u);
             s.dock.ui(u, M.init(), .{ .ctx = s, .label = s.host.label, .content = panelContent });
+            if (s.host.overlay) |o| o(s.host.ctx, u);
             s.drawToast(u);
         }
 

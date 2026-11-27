@@ -26,8 +26,8 @@ pub const State = struct {
 /// Each frame before the panels: the keys, to the focused panel's bindings first.
 pub fn frame(ctx: *anyopaque, u: *Ui) void {
     const a: *App = @ptrCast(@alignCast(ctx));
-    for (u.keys()) |k| if ((if (a.shell.focus == .source) sourceKeymap(k) else null) orelse keymap(k)) |act| a.act(act);
-    recoveryBanner(u, a);
+    // A dialog takes the keys (Escape closes it).
+    if (a.dialog == .none) for (u.keys()) |k| if ((if (a.shell.focus == .source) sourceKeymap(k) else null) orelse keymap(k)) |act| a.act(act);
 }
 
 pub fn panelLabel(p: App.Panel) []const u8 {
@@ -744,6 +744,7 @@ fn panel(u: *Ui, a: *App) void {
         defer row.end();
         if (w.iconButton(u, icons.@"folder-open", tip(o, "Open a project (Ctrl+O)")).clicked) a.act(.doc_open);
         if (w.iconButton(u, icons.save, .{ .size = 32, .icon_size = 17, .tint = if (a.doc.dirty()) u.theme.colors.primary else null, .tooltip = "Save the project (Ctrl+S; Ctrl+Shift+S: elsewhere)" }).clicked) a.act(.doc_save);
+        if (w.iconButton(u, icons.settings, tip(o, "Project settings: canvas, frame rate")).clicked) a.act(.{ .show = .project_settings });
         sep(u);
         if (w.iconButton(u, icons.magnet, .{ .size = 32, .icon_size = 17, .tint = if (s.snap) u.theme.colors.primary else null, .tooltip = if (s.snap) "Snapping: on (S)" else "Snapping: off (S)" }).clicked) a.act(.{ .edit = .toggle_snap });
         sep(u);
@@ -769,7 +770,7 @@ fn panel(u: *Ui, a: *App) void {
         if (s.exportProgress()) |f| {
             u.textf(M.init().margin(.xy(8, 0)), .{ .face = .label, .color = u.theme.colors.primary }, "Exporting {d:.0}%", .{f * 100});
             u.animating = true; // keep the percentage moving
-        } else if (w.textButton(u, "Export", .{ .icon = icons.@"file-video", .tooltip = "Render the project to an MP4 next to its first file (Ctrl+E)" }).clicked) a.act(.{ .edit = .{ .export_project = .{} } });
+        } else if (w.textButton(u, "Export", .{ .icon = icons.@"file-video", .tooltip = "Export the project to a video file (Ctrl+E)" }).clicked) a.act(.{ .show = .export_project });
         if (w.textButton(u, "Camera", .{ .icon = icons.webcam, .tooltip = "Record from the camera (into the media bin)" }).clicked) a.act(.camera_open);
     }
     const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } };
@@ -933,7 +934,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
     const rep = k.repeat;
     if (k.ctrl) return switch (k.keysym) {
         'c', 'C' => if (rep) null else .{ .edit = .copy },
-        'e', 'E' => if (rep) null else .{ .edit = .{ .export_project = .{} } },
+        'e', 'E' => if (rep) null else .{ .show = .export_project },
         's' => if (rep) null else .doc_save,
         'S' => if (rep) null else .doc_save_as, // Ctrl+Shift+S
         'o', 'O' => if (rep) null else .doc_open,
@@ -1009,4 +1010,134 @@ fn recoveryBanner(u: *Ui, a: *App) void {
     _ = u.text(.{}, "Unsaved work from last time was recovered", .{});
     if (w.textButton(u, "Restore", .{ .icon = icons.@"rotate-ccw" }).clicked) a.act(.doc_restore);
     if (w.textButton(u, "Discard", .{ .icon = icons.x }).clicked) a.act(.doc_discard);
+}
+
+// ── dialogs ───────────────────────────────────────────────────────────────
+
+/// Above the panels: the dialog shown, if any.
+pub fn overlay(ctx: *anyopaque, u: *Ui) void {
+    const a: *App = @ptrCast(@alignCast(ctx));
+    recoveryBanner(u, a);
+    switch (a.dialog) {
+        .none => {},
+        .export_project => exportDialog(u, a),
+        .project_settings => settingsDialog(u, a),
+    }
+}
+
+const sizes = [_]struct { label: []const u8, size: ?[2]u32 }{
+    .{ .label = "Project", .size = null },
+    .{ .label = "2160p", .size = .{ 3840, 2160 } },
+    .{ .label = "1080p", .size = .{ 1920, 1080 } },
+    .{ .label = "720p", .size = .{ 1280, 720 } },
+};
+const qualities = [_]struct { label: []const u8, qp: ?u8 }{
+    .{ .label = "High", .qp = 18 },
+    .{ .label = "Good", .qp = 23 },
+    .{ .label = "Small", .qp = 30 },
+};
+
+/// Export: smart (copy what's untouched) or a full render — then its format.
+fn exportDialog(u: *Ui, a: *App) void {
+    const st = &a.export_settings;
+    const d = w.dialog(u, "Export", 460);
+    defer d.end();
+    if (d.closed) a.dialog = .none;
+    {
+        const r = w.formRow(u, "Mode");
+        defer r.end();
+        if (w.choice(u, &.{ "Smart", "Full render" }, @intFromEnum(st.mode))) |i| st.mode = @enumFromInt(i);
+    }
+    _ = u.text(.{}, if (st.mode == .smart)
+        "Untouched footage is copied as is (lossless, fast); only edited stretches — effects, titles, transitions, layers — are re-encoded. MKV."
+    else
+        "Every frame rendered and encoded at the format below. MP4.", .{ .face = .label, .color = u.theme.colors.on_surface_dim, .wrap = true });
+    if (st.mode == .full) {
+        {
+            const r = w.formRow(u, "Codec");
+            defer r.end();
+            if (w.choice(u, &.{ "H.264", "HEVC" }, @intFromEnum(st.codec))) |i| st.codec = @enumFromInt(i);
+        }
+        {
+            const r = w.formRow(u, "Size");
+            defer r.end();
+            var cur: usize = 0;
+            for (sizes, 0..) |x, i| if (std.meta.eql(x.size, st.size)) {
+                cur = i;
+            };
+            var labels: [sizes.len][]const u8 = undefined;
+            for (&labels, sizes) |*l, x| l.* = x.label;
+            if (w.choice(u, &labels, cur)) |i| st.size = sizes[i].size;
+        }
+        {
+            const r = w.formRow(u, "Quality");
+            defer r.end();
+            var cur: usize = 0;
+            for (qualities, 0..) |x, i| if (x.qp == st.qp) {
+                cur = i;
+            };
+            var labels: [qualities.len][]const u8 = undefined;
+            for (&labels, qualities) |*l, x| l.* = x.label;
+            if (w.choice(u, &labels, cur)) |i| st.qp = qualities[i].qp;
+        }
+    }
+    field(u, "Frame rate", "{d} fps (project)", .{a.session.project.settings.fps});
+    const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 8 });
+    defer row.end();
+    u.spacer(M.init().weighted(1));
+    if (w.textButton(u, "Cancel", .{}).clicked) a.dialog = .none;
+    if (w.textButton(u, "Export", .{ .icon = icons.@"file-video" }).clicked) {
+        a.dialog = .none;
+        a.act(.{ .edit = .{ .export_project = st.* } });
+    }
+}
+
+const canvases = [_]struct { label: []const u8, size: [2]u32 }{
+    .{ .label = "1920×1080", .size = .{ 1920, 1080 } },
+    .{ .label = "3840×2160", .size = .{ 3840, 2160 } },
+    .{ .label = "1280×720", .size = .{ 1280, 720 } },
+    .{ .label = "1080×1920", .size = .{ 1080, 1920 } },
+    .{ .label = "1080×1080", .size = .{ 1080, 1080 } },
+};
+const rates = [_]u32{ 24, 25, 30, 50, 60 };
+
+/// The project's canvas and frame rate.
+fn settingsDialog(u: *Ui, a: *App) void {
+    const dr = &a.settings_draft;
+    const d = w.dialog(u, "Project settings", 460);
+    defer d.end();
+    if (d.closed) a.dialog = .none;
+    {
+        const r = w.formRow(u, "Canvas");
+        defer r.end();
+        const col = u.column(M.init(), .{ .spacing = 4 });
+        defer col.end();
+        var cur: usize = canvases.len;
+        for (canvases, 0..) |x, i| if (std.meta.eql(x.size, dr.canvas)) {
+            cur = i;
+        };
+        var labels: [canvases.len][]const u8 = undefined;
+        for (&labels, canvases) |*l, x| l.* = x.label;
+        if (w.choice(u, labels[0..3], if (cur < 3) cur else 99)) |i| dr.canvas = canvases[i].size;
+        u.key(50);
+        if (w.choice(u, labels[3..], if (cur >= 3 and cur < canvases.len) cur - 3 else 99)) |i| dr.canvas = canvases[3 + i].size;
+        if (cur == canvases.len) u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "now {d}×{d}", .{ dr.canvas[0], dr.canvas[1] });
+    }
+    {
+        const r = w.formRow(u, "Frame rate");
+        defer r.end();
+        var cur: usize = 99;
+        for (rates, 0..) |x, i| if (x == dr.fps) {
+            cur = i;
+        };
+        if (w.choice(u, &.{ "24", "25", "30", "50", "60" }, cur)) |i| dr.fps = rates[i];
+    }
+    const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 8 });
+    defer row.end();
+    u.spacer(M.init().weighted(1));
+    if (w.textButton(u, "Cancel", .{}).clicked) a.dialog = .none;
+    if (w.textButton(u, "Apply", .{ .icon = icons.check }).clicked) {
+        a.dialog = .none;
+        a.act(.{ .edit = .{ .settings = dr.* } });
+    }
 }

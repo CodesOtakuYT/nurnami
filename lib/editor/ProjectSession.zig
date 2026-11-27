@@ -73,6 +73,8 @@ pub const Op = union(enum) {
     key_ease: struct { clip: Project.ClipId, index: usize, ease: Project.Ease },
     /// The playhead to the selected clip's previous / next keyframe.
     jump_key: i32,
+    /// The canvas and frame rate (one undo step; a new canvas remakes the player).
+    settings: Project.Settings,
     /// The project rendered to a file (next to its first file: <name>-edit-N.mp4).
     export_project: Export.Settings,
     /// A title (5 s) at the playhead, on top of every picture.
@@ -246,6 +248,20 @@ pub fn replace(s: *ProjectSession, next: Project) !void {
 fn absolutePath(gpa: std.mem.Allocator, rt: *rtm.Runtime, path: []const u8) ![]u8 {
     if (rt.files) |f| return f.absolute(gpa, path) catch gpa.dupe(u8, path);
     return gpa.dupe(u8, path);
+}
+
+/// The canvas changed (settings, undo, redo): the player, titles and the
+/// sources' fitted sizes remade at it.
+fn followSettings(s: *ProjectSession, at: i64) !void {
+    if (std.meta.eql(s.canvas, s.project.settings.canvas)) return s.sync(at);
+    s.ctx.device.deviceWaitIdle() catch {};
+    s.player.destroy();
+    s.texts.deinit(s.ctx, s.heap);
+    s.canvas = s.project.settings.canvas;
+    s.texts = try TextLayers.init(s.gpa, s.opts.font, s.canvas);
+    try s.startPlayer(s);
+    try s.player.seek(std.math.clamp(at, 0, @max(0, s.player.duration() - 1)), .exact);
+    s.player.setPaused(true);
 }
 
 /// The project as a document (store.Document): saved as ZON, loaded in its place.
@@ -994,6 +1010,11 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
         .export_project => |st| try s.startExport(st),
+        .settings => |st| {
+            p.apply(.{ .set_settings = st }) catch |e| return s.refused(e);
+            try s.followSettings(head);
+            s.sayf(.moved, "Project: {d}×{d}, {d} fps", .{ st.canvas[0], st.canvas[1], st.fps });
+        },
         .add_text => |words| {
             const src = try s.textSource(words, .{});
             const len: i64 = 5 * std.time.ns_per_s;
@@ -1127,7 +1148,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             if (s.selected) |id| if (p.clip(id) == null) {
                 s.selected = if (s.sel.items.len > 0) s.sel.items[0] else null;
             };
-            try s.sync(head);
+            try s.followSettings(head); // the canvas may have changed back
             s.sayf(if (op == .undo) .undone else .redone, "{s}", .{if (op == .undo) "Undone" else "Redone"});
         },
         .select => |id| if (id) |x| s.setSelection(&.{x}) else s.setSelection(&.{}),

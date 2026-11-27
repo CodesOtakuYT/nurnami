@@ -26,6 +26,8 @@ const store = rtm.store;
 
 pub const Panel = enum { media, source, preview, inspector, timeline };
 
+pub const Dialog = enum { none, export_project, project_settings };
+
 pub const Action = union(enum) {
     toggle_pause,
     /// ±frames (pauses first).
@@ -65,6 +67,8 @@ pub const Action = union(enum) {
     doc_discard,
     /// Media into the bin, through the desktop's file dialog.
     import,
+    /// A dialog over the panels (and closing it).
+    show: Dialog,
     quit,
 };
 
@@ -95,6 +99,10 @@ loop: bool = false,
 was_dirty: bool = false,
 /// The import dialog open.
 importing: ?*rtm.portal.FileChooser = null,
+/// The dialog shown over the panels, and what it's editing.
+dialog: Dialog = .none,
+export_settings: editor.Export.Settings = .{},
+settings_draft: @import("timeline").Project.Settings = .{},
 quit: bool = false,
 /// The bin's selected file.
 bin_selected: ?u32 = null,
@@ -115,7 +123,7 @@ pub const Options = struct {
 pub fn init(a: *Workspace, rt: *rtm.Runtime, o: Options) !void {
     const gpa = rt.gpa;
     a.* = .{ .rt = rt };
-    try a.shell.init(rt, .preview, .{ .title = app_name, .font = fonts.inter_regular, .host = .{ .ctx = a, .frame = panels.frame, .label = panels.panelLabel, .content = panels.content, .prepare = prepareGpu, .busy = busy } });
+    try a.shell.init(rt, .preview, .{ .title = app_name, .font = fonts.inter_regular, .host = .{ .ctx = a, .frame = panels.frame, .label = panels.panelLabel, .content = panels.content, .prepare = prepareGpu, .busy = busy, .overlay = panels.overlay } });
     errdefer a.shell.deinit();
     // (media | source | program | inspector) over the timeline.
     const d = &a.shell.dock;
@@ -319,6 +327,10 @@ fn actOrFail(a: *Workspace, action: Action) !void {
                     .{ .name = "All files", .globs = &.{"*"} },
                 },
             });
+        },
+        .show => |d| {
+            a.dialog = d;
+            if (d == .project_settings) a.settings_draft = a.session.project.settings;
         },
         .quit => a.quit = true,
     }

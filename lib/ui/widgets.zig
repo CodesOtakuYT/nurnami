@@ -490,3 +490,70 @@ test "a tooltip over a small button gets its full text width, centered" {
     try testing.expect(tip.w > 100); // the whole label, not the 40-unit anchor
     try testing.expectApproxEqAbs(anchor.x + anchor.w / 2, tip.x + tip.w / 2, 0.5);
 }
+
+// ── dialogs and forms ──────────────────────────────────────────────────────
+
+pub const DialogResult = struct {
+    scrim: Ui.Scope,
+    body: Ui.Scope,
+    /// Dismissed this frame (a click on the scrim, or Escape).
+    closed: bool,
+
+    pub fn end(d: DialogResult) void {
+        d.body.end();
+        d.scrim.end();
+    }
+};
+
+/// A modal dialog: a dimmed scrim over everything (a click on it, or Escape,
+/// closes), a card in the middle titled `title`. Fill it, then `end` it.
+pub fn dialog(u: *Ui, title: []const u8, width: f32) DialogResult {
+    const scrim = u.box(Modifier.init().fillMaxSize().background(u.theme.colors.scrim).floatingOver().clickable(), .{ .content_align = .{ .center, .center } });
+    var closed = scrim.interaction.clicked;
+    for (u.keys()) |k| if (k.keysym == 0xff1b) {
+        closed = true;
+    };
+    const body = u.column(Modifier.init().width(width).background(u.theme.colors.surface).rounded(12).shadow(16).padding(.all(18)).clickable(), .{ .spacing = 12 });
+    _ = u.text(.{}, title, .{ .face = .title });
+    return .{ .scrim = scrim, .body = body, .closed = closed };
+}
+
+/// A row in a form: a label on the left, the control on the right (the returned
+/// row: put the control in it, then `end` it).
+pub fn formRow(u: *Ui, label: []const u8) Ui.Scope {
+    const r = u.row(Modifier.init().fillMaxWidth(), .{ .spacing = 10, .cross = .center });
+    _ = u.text(Modifier.init().width(120), label, .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    return r;
+}
+
+/// One of `options` (labels), as a row of chips; the new index when one is
+/// clicked this frame.
+pub fn choice(u: *Ui, options: []const []const u8, selected: usize) ?usize {
+    const r = u.row(Modifier.init(), .{ .spacing = 4 });
+    defer r.end();
+    var picked: ?usize = null;
+    for (options, 0..) |o, i| {
+        u.key(i + 1);
+        const on = i == selected;
+        const c = chip(u, o, if (on) u.theme.colors.primary else withAlpha(u.theme.colors.on_surface, 0.06), if (on) u.theme.colors.on_primary else u.theme.colors.on_surface, Modifier.init().clickable());
+        if (c.clicked and !on) picked = i;
+    }
+    return picked;
+}
+
+test "a dialog: Escape closes it" {
+    const testing = std.testing;
+    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular));
+    defer u.deinit();
+    var closed = false;
+    for (0..2) |frame| {
+        if (frame == 1) u.feed(.{ .key = .{ .keysym = 0xff1b, .codepoint = 0, .repeat = false } });
+        u.begin(.{ 800, 600 }, 1, 0);
+        const d = dialog(&u, "Settings", 300);
+        if (choice(&u, &.{ "A", "B" }, 0)) |_| {}
+        d.end();
+        u.end();
+        if (frame == 1) closed = d.closed;
+    }
+    try testing.expect(closed);
+}
