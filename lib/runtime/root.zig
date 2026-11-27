@@ -1115,7 +1115,11 @@ test "video: frame queue presents on vsync, blending mismatched rates" {
     // 320x180 at 30 fps, shown at 480x270 (compositor scales) on the 75 Hz output.
     const v = try Video.open(rt, w.root, @import("test_media").h264, false, .{ .x = 80, .y = 45, .width = 480, .height = 270 });
     const t0 = sys.time.monotonicNs();
-    while (!v.finished) try rt.tick();
+    try rt.pumpUntil(v, struct {
+        fn f(x: *Video) bool {
+            return x.finished;
+        }
+    }.f);
     const elapsed = sys.time.monotonicNs() - t0;
     try std.testing.expectEqual(@as(u64, 30), v.stream.received);
     // 30 frames + one held duration ≈ 1.03 s of vsyncs.
@@ -1139,7 +1143,12 @@ test "player: audio-master A/V sync measured at scanout" {
     // the frames presented so far have their feedback.
     while (p.status().phase != .playing or p.status().playhead < 1900 * std.time.ns_per_ms) try rt.tick();
     const st = p.view.syncStats().?;
-    while (!p.finished()) try rt.tick();
+    errdefer std.debug.print("player: {any} state {t} sound done {} video finished {}\n", .{ p.status(), p.state, p.sound.?.done, p.video.finished() });
+    try rt.pumpUntil(p, struct {
+        fn f(x: *Player) bool {
+            return x.finished();
+        }
+    }.f);
     try std.testing.expectEqual(@as(u64, 60), p.video.received); // 2 s at 30 fps, none lost
     try std.testing.expect(st.samples >= 40);
     // Within one 75 Hz refresh on average, never more than ~2 refreshes.
@@ -1297,7 +1306,11 @@ test "one stream, two views: both draw every frame; slots outlive the slower vie
     const s = try VideoStream.create(rt, w.root.device, .{ .path = @import("test_media").h264, .looping = false });
     const a = try s.addView(w.root, .{ .width = 320, .height = 180 });
     const b = try s.addView(w.root, .{ .x = 320, .y = 180, .width = 320, .height = 180 });
-    while (!s.finished()) try rt.tick();
+    try rt.pumpUntil(s, struct {
+        fn f(x: *VideoStream) bool {
+            return x.finished();
+        }
+    }.f);
     try std.testing.expectEqual(@as(u64, 30), s.received); // decoded once
     try std.testing.expect(a.shown >= 30 and b.shown >= 30); // shown on both
     a.destroy();

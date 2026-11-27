@@ -38,8 +38,10 @@ pub const Loop = struct {
     /// A short real timeout while workers are busy (virtual time).
     glance: Op = .{ .callback = onGlance },
     glance_pending: bool = false,
-    /// Real time virtual time has been held since (diagnostics).
+    /// Real time virtual time has been held since (diagnostics), and whether
+    /// that was reported.
     held_since: i64 = 0,
+    held_told: bool = false,
 
     fn onGlance(op: *Op, _: i32) void {
         const self: *Loop = @fieldParentPtr("glance", op);
@@ -89,11 +91,22 @@ pub const Loop = struct {
         _ = self.ring.submit() catch |e| std.debug.panic("io_uring submit: {t}", .{e});
         while (true) {
             if (self.held_since == 0) self.held_since = time.realNs();
-            if (time.realNs() - self.held_since > 2 * std.time.ns_per_s) {
-                self.held_since = time.realNs();
+            // Held for long: a deadlock (nothing can move it) or a worker that
+            // never stops being busy. Fail with why, instead of hanging.
+            if (self.held_since != 0 and time.realNs() - self.held_since > 10 * std.time.ns_per_s)
+                std.debug.panic("virtual time stuck for 10 s: {d} worker(s) busy, deadline {?d} (now {d})", .{ time.busyCount(), self.virtual_deadline, time.monotonicNs() });
+            if (time.realNs() - self.held_since > 2 * std.time.ns_per_s and !self.held_told) {
+                self.held_told = true;
                 std.log.warn("virtual time held 2 s: {d} worker(s) busy, deadline {?d} (now {d})", .{ time.busyCount(), self.virtual_deadline, time.monotonicNs() });
             }
-            if (self.dispatchReady() > 0 or min == 0) return;
+            const ready = self.dispatchReady();
+            if (ready.real > 0) {
+                // Something happened (not just our own glance): progress.
+                self.held_since = 0;
+                self.held_told = false;
+                return;
+            }
+            if (ready.total > 0 or min == 0) return;
             if (self.virtual_deadline) |d| if (d <= time.monotonicNs()) {
                 self.virtual_deadline = null;
                 return;
@@ -112,23 +125,27 @@ pub const Loop = struct {
             }
             time.advanceTo(self.virtual_deadline.?);
             self.held_since = 0;
+            self.held_told = false;
             self.virtual_deadline = null;
             return;
         }
     }
 
-    /// Dispatch every ready completion; how many.
-    fn dispatchReady(self: *Loop) usize {
+    /// Dispatch every ready completion; how many, and how many weren't the
+    /// virtual loop's own glance timeout.
+    fn dispatchReady(self: *Loop) struct { total: usize, real: usize } {
         var cqes: [64]linux.io_uring_cqe = undefined;
         var total: usize = 0;
+        var real: usize = 0;
         while (true) {
             const n = self.ring.copy_cqes(&cqes, 0) catch |e| std.debug.panic("io_uring cq: {t}", .{e});
             for (cqes[0..n]) |cqe| {
                 const op: *Op = @ptrFromInt(cqe.user_data);
+                if (op != &self.glance) real += 1;
                 op.callback(op, cqe.res);
             }
             total += n;
-            if (n < cqes.len) return total;
+            if (n < cqes.len) return .{ .total = total, .real = real };
         }
     }
 

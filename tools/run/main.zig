@@ -41,6 +41,9 @@ const Options = struct {
     reap: bool = false,
     yes: bool = false,
     retry: bool = false,
+    events: bool = false,
+    /// Further runs named after the first (--events).
+    more: std.ArrayList([]const u8) = .empty,
     log: []const u8 = "",
     argv: []const [*:0]const u8 = &.{},
 };
@@ -51,6 +54,7 @@ const usage =
     \\       nurnami-run --follow <log> [--from-start] [--cap S]
     \\       nurnami-run --show <log> [--failures] [--grep P] [--around N] [--last N]
     \\       nurnami-run --list | --reap [--yes] | --kill <log> | --retry <log>
+    \\       nurnami-run --events [<log>...] [--cap S]   (failures, stalls, ends: one line each)
     \\  --gui: an app with a window (keeps the display and sound; no stall limit)
     \\  <log>: a path, or a name (a run in $XDG_STATE_HOME/nurnami/runs)
     \\
@@ -92,6 +96,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.yes = true;
         } else if (std.mem.eql(u8, a, "--retry")) {
             o.retry = true;
+        } else if (std.mem.eql(u8, a, "--events")) {
+            o.events = true;
         } else if (std.mem.eql(u8, a, "--wait")) {
             o.wait = true;
         } else if (std.mem.eql(u8, a, "--follow")) {
@@ -113,6 +119,8 @@ pub fn main(init: std.process.Init) !u8 {
             o.query.last = try std.fmt.parseInt(usize, args[i], 10);
         } else if (o.log.len == 0) {
             o.log = a;
+        } else if (o.events) {
+            try o.more.append(arena, a);
         } else {
             std.debug.print(usage, .{});
             return 2;
@@ -120,6 +128,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (o.list) return listRuns(arena, init.io, init.environ_map);
     if (o.reap) return reap(arena, init.io, init.environ_map, o.yes);
+    if (o.events) return events(arena, init.io, init.environ_map, o);
     if (o.log.len == 0) {
         std.debug.print(usage, .{});
         return 2;
@@ -556,6 +565,57 @@ fn reap(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
     }
     if (found == 0) std.debug.print("no orphans\n", .{}) else if (!yes) std.debug.print("(nurnami-run --reap --yes kills them)\n", .{});
     return 0;
+}
+
+/// The moments to act on, one line each, for the named runs (none named: every
+/// run running now): a failure, a stall, held virtual time, the end. Exits when
+/// all of them ended (at most --cap). For an agent's monitor: it wakes on
+/// these, not on every line.
+fn events(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, o: Options) !u8 {
+    const d = try runs.dir(arena, env);
+    var names: std.ArrayList([]const u8) = .empty;
+    if (o.log.len > 0) try names.append(arena, o.log);
+    try names.appendSlice(arena, o.more.items);
+    var watched: std.ArrayList(runs.Run) = .empty;
+    if (names.items.len == 0) {
+        for (try runs.list(arena, io, d)) |p| {
+            const r = try load(arena, p);
+            if (r.running()) try watched.append(arena, try runs.Run.init(arena, p));
+        }
+    } else for (names.items) |n| {
+        const p = if (std.mem.indexOfScalar(u8, n, '/') != null) n else try std.fmt.allocPrint(arena, "{s}/{s}.log", .{ d, n });
+        try watched.append(arena, try runs.Run.init(arena, p));
+    }
+    if (watched.items.len == 0) {
+        std.debug.print("nothing running\n", .{});
+        return 0;
+    }
+    const seen = try arena.alloc(usize, watched.items.len);
+    @memset(seen, 0);
+    const until = now() + o.cap_s * std.time.ns_per_s;
+    var w = std.Io.File.stdout().writer(io, &.{});
+    const out = &w.interface;
+    while (now() < until) {
+        var all_ended = true;
+        for (watched.items, seen) |*r, *k| {
+            _ = try r.update();
+            const name = std.fs.path.stem(r.path);
+            for (r.lines.items[k.*..]) |l| {
+                const say = switch (l.kind) {
+                    .failure, .held => true,
+                    .supervisor => std.mem.startsWith(u8, l.text, "== stall") or std.mem.startsWith(u8, l.text, "== timeout") or std.mem.startsWith(u8, l.text, "== end"),
+                    else => false,
+                };
+                if (say) try out.print("{s} {d:.1}s: {s}\n", .{ name, l.t, l.text[0..@min(l.text.len, 300)] });
+            }
+            k.* = r.lines.items.len;
+            if (r.running()) all_ended = false;
+        }
+        if (all_ended) return 0;
+        sleepMs(300);
+    }
+    try out.print("still running after {d} s\n", .{o.cap_s});
+    return 124;
 }
 
 // ── reading runs (lib/runs) ──
