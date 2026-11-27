@@ -77,7 +77,7 @@ const libs = [_]Lib{
     // path rasterizer.
     .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_bin.comp", "vector_flatten.comp", "vector_measure.comp", "vector_stroke.comp", "vector_raster.comp" } },
     .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
-    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp", "thumb.comp", "fit.comp", "composite.comp" } },
+    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp", "thumb.comp", "fit.comp", "composite.comp", "wave_peaks.comp" } },
     .{ .name = "annotate", .deps = &.{ "sys", "gpu", "media", "vector" }, .c_from = "container" },
     .{ .name = "ml", .deps = &.{"gpu"} },
     // Editing: a cut timeline (clips, edits, undo) — pure data, no GPU.

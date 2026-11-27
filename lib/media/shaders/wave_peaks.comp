@@ -1,0 +1,23 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Audio peaks: one invocation per bucket of 256 stereo frames (each frame two
+// halves packed in a uint) → the largest |sample| of the bucket.
+layout(local_size_x = 64) in;
+layout(buffer_reference, scalar) readonly buffer Frames { uint f[]; };
+layout(buffer_reference, scalar) writeonly buffer Peaks { float p[]; };
+layout(push_constant, scalar) uniform Push { uint64_t frames; uint64_t peaks; uint first; uint count; uint bucket0; } p;
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    uint start = b * 256u;
+    if (start >= p.count) return;
+    uint end = min(start + 256u, p.count);
+    Frames fr = Frames(p.frames);
+    float m = 0.0;
+    for (uint i = start; i < end; i++) {
+        vec2 s = unpackHalf2x16(fr.f[p.first + i]);
+        m = max(m, max(abs(s.x), abs(s.y)));
+    }
+    Peaks(p.peaks).p[p.bucket0 + b] = min(m, 1.0);
+}

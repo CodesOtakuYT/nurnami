@@ -116,7 +116,10 @@ pub fn alloc(self: *Arena, ctx: *const Context, class: Class, size: u64, alignme
     for (self.blocks.items) |b| if (b.class == class) {
         if (b.ranges.alloc(size, alignment)) |a| return slice(b, a, size);
     };
-    const b = try self.newBlock(ctx, class, @max(block_size, std.mem.alignForward(u64, size, 1 << 16)));
+    // A large request gets its own block, with headroom: TLSF rounds a request
+    // up to its size class, so a block exactly the request's size can't hold it.
+    const big = std.mem.alignForward(u64, size + size / 8 + alignment, 1 << 16);
+    const b = try self.newBlock(ctx, class, @max(block_size, big));
     return slice(b, b.ranges.alloc(size, alignment).?, size);
 }
 
@@ -146,4 +149,17 @@ fn newBlock(self: *Arena, ctx: *const Context, class: Class, size: u64) !*Block 
     b.* = .{ .handle = handle, .allocation = allocation, .address = ctx.device.getBufferDeviceAddress(&.{ .buffer = handle }), .class = class, .ranges = try sys.RangeAllocator.init(self.gpa, size, max_per_block) };
     try self.blocks.append(self.gpa, b);
     return b;
+}
+
+test "arena: allocations larger than a block get their own" {
+    const gpa = std.testing.allocator;
+    var single: @import("root.zig").Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    // 121 MB (10.5 min of stereo half-float audio) and an odd size above a block.
+    for ([_]u64{ 121_708_544, block_size + 12_345 }) |size| {
+        const id = try ctx.resources.createDeviceBuffer(ctx, "test: big", size);
+        ctx.resources.destroy(ctx, .buffer, id);
+    }
 }

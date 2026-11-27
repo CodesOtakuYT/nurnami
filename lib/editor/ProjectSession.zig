@@ -55,8 +55,8 @@ player: *rtm.Player,
 thumbs: std.ArrayList(?*media.Thumbnails) = .empty,
 /// Each source's picture size (0×0 without video), for placing it in the canvas.
 sizes: std.ArrayList([2]u32) = .empty,
-/// Each source's audio envelope (null without audio), for the timeline.
-waves: std.ArrayList(?*media.Waveform) = .empty,
+/// Each source's audio on the GPU (null without audio): the timeline's waveforms now, more processing later.
+waves: std.ArrayList(?*media.GpuAudio) = .empty,
 selected: ?Project.ClipId = null,
 canvas: [2]u32,
 /// A transform being dragged: shown live (composited each vsync), not an edit
@@ -102,7 +102,7 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     for (p.sources.items) |src| {
         const th: ?*media.Thumbnails = if (src.has_video) media.Thumbnails.start(gpa, ctx, heap, src.path, .{}) catch null else null;
         try s.thumbs.append(gpa, th);
-        const wv: ?*media.Waveform = if (src.has_audio) media.Waveform.start(gpa, src.path, src.duration) catch null else null;
+        const wv: ?*media.GpuAudio = if (src.has_audio) media.GpuAudio.start(gpa, ctx, src.path, src.duration) catch null else null;
         try s.waves.append(gpa, wv);
     }
     return s;
@@ -383,7 +383,7 @@ pub fn importFiles(s: *ProjectSession, files: []const []const u8) !usize {
         const th: ?*media.Thumbnails = if (info.has_video) media.Thumbnails.start(s.gpa, s.ctx, s.heap, f, .{}) catch null else null;
         try s.thumbs.append(s.gpa, th);
         try s.sizes.append(s.gpa, info.size);
-        const wv: ?*media.Waveform = if (info.has_audio) media.Waveform.start(s.gpa, f, info.duration) catch null else null;
+        const wv: ?*media.GpuAudio = if (info.has_audio) media.GpuAudio.start(s.gpa, s.ctx, f, info.duration) catch null else null;
         try s.waves.append(s.gpa, wv);
         n += 1;
     }
