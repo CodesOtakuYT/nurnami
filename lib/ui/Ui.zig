@@ -85,6 +85,9 @@ pub const TextStyle = struct {
     align_lines: Align = .start,
     /// Draw an outline (readability over video).
     outline: ?[4]f32 = null,
+    /// Single-line text wider than its space: shortened with "…" (default), or
+    /// left to overflow.
+    overflow: enum { ellipsis, visible } = .ellipsis,
     face: Theme.Face = .body,
 };
 
@@ -560,7 +563,12 @@ fn measureContent(u: *Ui, i: u32, c: Constraints) [2]f32 {
                 for (l.lines) |ln| widest = @max(widest, ln.width);
                 return .{ widest / u.scale, l.height / u.scale };
             }
-            const r = f.shape(u.gpa, n.str) catch @panic("oom");
+            var r = f.shape(u.gpa, n.str) catch @panic("oom");
+            if (n.style.overflow == .ellipsis and std.math.isFinite(c.max_w) and r.advance / u.scale > c.max_w + 0.5) {
+                r.deinit(u.gpa);
+                n.str = u.ellipsize(f, n.str, c.max_w * u.scale);
+                r = f.shape(u.gpa, n.str) catch @panic("oom");
+            }
             n.run = r;
             return .{ r.advance / u.scale, line_h };
         },
@@ -629,6 +637,29 @@ fn flowCount(u: *const Ui, i: u32) u32 {
     var ch = u.nodes.items[i].first;
     while (ch != none) : (ch = u.nodes.items[ch].next) k += @intFromBool(!u.nodes.items[ch].m.floating);
     return k;
+}
+
+/// The longest prefix of `s` (at codepoint boundaries) that fits `max_px` with "…"
+/// appended (binary search over the prefix length; shaped with the real font).
+fn ellipsize(u: *Ui, f: *txt.Font, s: []const u8, max_px: f32) []const u8 {
+    const a = u.arena.allocator();
+    var bounds: std.ArrayList(usize) = .empty;
+    var it = (std.unicode.Utf8View.init(s) catch return s).iterator();
+    while (it.nextCodepointSlice()) |cs| bounds.append(a, @intFromPtr(cs.ptr) - @intFromPtr(s.ptr) + cs.len) catch @panic("oom");
+    var lo: usize = 0;
+    var hi: usize = bounds.items.len;
+    var best: []const u8 = "…";
+    while (lo < hi) {
+        const mid = (lo + hi + 1) / 2;
+        const cand = std.mem.concat(a, u8, &.{ std.mem.trimEnd(u8, s[0..bounds.items[mid - 1]], " "), "…" }) catch @panic("oom");
+        const r = f.shape(u.gpa, cand) catch @panic("oom");
+        defer r.deinit(u.gpa);
+        if (r.advance <= max_px) {
+            best = cand;
+            lo = mid;
+        } else hi = mid - 1;
+    }
+    return best;
 }
 
 /// Positions: `x`,`y` is where the node's margin box starts.
@@ -731,6 +762,17 @@ pub const Painter = struct {
         const c = p.fade(premul(color));
         const rad = @min(radius, @min(r.w, r.h) / 2);
         p.quads.rect(r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale, c, rad * p.scale) catch {};
+    }
+
+    /// A segment `width` units wide, round caps, antialiased (straight sRGB color).
+    pub fn line(p: Painter, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: [4]f32) void {
+        p.quads.line(x0 * p.scale, y0 * p.scale, x1 * p.scale, y1 * p.scale, width * p.scale, p.fade(premul(color))) catch {};
+    }
+
+    /// Connected segments through `pts` (round joins from the caps).
+    pub fn polyline(p: Painter, pts: []const [2]f32, width: f32, color: [4]f32) void {
+        if (pts.len < 2) return;
+        for (pts[0 .. pts.len - 1], pts[1..]) |a, b| p.line(a[0], a[1], b[0], b[1], width, color);
     }
 
     pub fn gradient(p: Painter, r: Rect, top: [4]f32, bottom: [4]f32) void {
@@ -869,6 +911,17 @@ test "text measures with the font; wrapping respects the width" {
     const n = u.nodes.items;
     try testing.expect(n[2].rect.w > 30 and n[2].rect.w < 70);
     try testing.expect(n[3].rect.h > 2 * n[2].rect.h); // several lines
+}
+
+test "text that doesn't fit ends with an ellipsis and fits" {
+    var u = testUi();
+    defer u.deinit();
+    u.begin(.{ 80, 40 }, 1, 0);
+    _ = u.text(.{}, "a long label that cannot fit", .{ .size = 16 });
+    u.end();
+    const n = u.nodes.items[1];
+    try testing.expect(std.mem.endsWith(u8, n.str, "…"));
+    try testing.expect(n.rect.w <= 80);
 }
 
 test "remember: kept by position, keyed items follow their key, forgotten when gone" {

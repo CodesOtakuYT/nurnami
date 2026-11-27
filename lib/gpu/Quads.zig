@@ -19,7 +19,9 @@ const color = @import("color.zig");
 /// solid: `color`; image: texture × color; coverage: color × texture.r;
 /// gradient: `color` at the top edge easing to `color_end` at the bottom (smooth,
 /// dithered against banding).
-pub const Mode = enum(u32) { solid = 0, image = 1, coverage = 2, gradient = 3 };
+/// line: a segment from (rect.x, rect.y) to (rect.z, rect.w), `radius` = half its
+/// width, round caps, antialiased at any angle.
+pub const Mode = enum(u32) { solid = 0, image = 1, coverage = 2, gradient = 3, line = 4 };
 
 pub const Quad = extern struct {
     /// x, y, w, h in pixels.
@@ -63,6 +65,11 @@ pub fn add(self: *Quads, q: Quad) !void {
 pub fn rect(self: *Quads, x: f32, y: f32, w: f32, h: f32, srgb: [4]f32, radius: f32) !void {
     if (w <= 0 or h <= 0) return;
     try self.add(.{ .rect = .{ x, y, w, h }, .color = color.srgbToLinear(srgb), .radius = radius });
+}
+
+/// A line segment `width` pixels wide with round caps (color as for `rect`).
+pub fn line(self: *Quads, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, srgb: [4]f32) !void {
+    try self.add(.{ .rect = .{ x0, y0, x1, y1 }, .color = color.srgbToLinear(srgb), .radius = width / 2, .mode = .line });
 }
 
 /// A vertical gradient (colors as for `rect`): `top` at the top edge easing to

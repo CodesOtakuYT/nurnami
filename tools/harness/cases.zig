@@ -270,6 +270,9 @@ fn quadsCase(h: *H) !gpu.ImageId {
     const run = try font.shape(h.gpa, "quads");
     defer run.deinit(h.gpa);
     try text.draw.run(&q, &atlas, &font, run, 12, 80 + font.ascent(), .{ 1, 1, 1, 1 });
+    // Line primitive: a diagonal and a horizontal segment, 4 px wide, round caps.
+    try q.line(120, 70, 190, 110, 4, .{ 0.3, 0.9, 0.4, 1 });
+    try q.line(120, 115, 180, 115, 4, .{ 1, 1, 1, 1 });
 
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);

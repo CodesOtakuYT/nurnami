@@ -17,6 +17,27 @@ const vec2 corners[6] = vec2[](vec2(0,0), vec2(1,0), vec2(0,1), vec2(1,0), vec2(
 void main() {
     Quad q = p.quads.q[gl_InstanceIndex];
     vec2 c = corners[gl_VertexIndex];
+    if (q.mode == 4u) {
+        // Line: an oriented box around the segment, padded by the half-width + 1 px
+        // for the antialiased edge; `local` is in the segment's frame (along, across).
+        vec2 a = q.rect.xy, b = q.rect.zw;
+        vec2 d = b - a;
+        float len = max(length(d), 1e-4);
+        vec2 dir = d / len, nrm = vec2(-dir.y, dir.x);
+        float pad = q.radius + 1.0;
+        vec2 lp = vec2(mix(-pad, len + pad, c.x), mix(-pad, pad, c.y));
+        vec2 px = a + dir * lp.x + nrm * lp.y;
+        gl_Position = vec4(px / p.target_size * 2.0 - 1.0, 0, 1);
+        uv = vec2(0);
+        color = q.color;
+        half_size = vec2(len, 0);
+        local = lp;
+        radius = q.radius;
+        tex = uvec3(q.texture, q.sampler_index, q.mode);
+        color_end = q.color_end;
+        along = c.y;
+        return;
+    }
     vec2 px = q.rect.xy + c * q.rect.zw;
     gl_Position = vec4(px / p.target_size * 2.0 - 1.0, 0, 1);
     uv = mix(q.uv.xy, q.uv.zw, c);

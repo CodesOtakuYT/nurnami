@@ -212,7 +212,8 @@ fn recent(d: *const Debug, which: usize) ?f32 {
 /// tabs are clickable, D cycles). When the picture freezes, the red box / flat line
 /// shows which stage stopped.
 pub fn content(u: *Ui, a: *App) void {
-    const dock = u.box(M.init().fillMaxSize().padding(.all(8)), .{});
+    // Below the title line.
+    const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 8, .top = 64, .right = 8, .bottom = 8 }), .{});
     defer dock.end();
     const panel = u.column(M.init().width(panel_width).background(.{ 0.11, 0.115, 0.13, 0.94 }).rounded(10).padding(.all(10)).hoverable(), .{ .spacing = 8 });
     defer panel.end();
@@ -409,12 +410,23 @@ const GraphDraw = struct {
         const full = if (gr.signed) r.h / 2 else r.h;
         const base = r.y + full;
         if (gr.signed) p.rect(.{ .x = r.x, .y = base, .w = r.w, .h = 1 }, dim, 0);
+        // Band (min…max) as a soft fill per bucket; the mean as one antialiased
+        // polyline through the bucket centers (broken where data is missing).
         const bw = r.w / @as(f32, n_buckets);
+        var pts: [n_buckets][2]f32 = undefined;
+        var np: usize = 0;
+        var bad_any = false;
         for (0..n_buckets) |i| {
-            const bk = d.dbg.back(n_buckets - 1 - i) orelse continue;
             const x = r.x + @as(f32, @floatFromInt(i)) * bw;
+            const bk = d.dbg.back(n_buckets - 1 - i) orelse {
+                p.polyline(pts[0..np], 1.5, if (bad_any) amber else blue);
+                np = 0;
+                continue;
+            };
             if (gr.stat == 0 and bk.clock_down) {
                 p.rect(.{ .x = x, .y = r.y, .w = bw, .h = r.h }, .{ 0.4, 0.12, 0.12, 1 }, 0);
+                p.polyline(pts[0..np], 1.5, if (bad_any) amber else blue);
+                np = 0;
                 continue;
             }
             const st = bk.stats[gr.stat];
@@ -422,9 +434,12 @@ const GraphDraw = struct {
             const hi = yAt(st.max, base, full, gr.scale);
             const lo = yAt(st.min, base, full, gr.scale);
             const bad = gr.warn > 0 and @abs(m) > gr.warn;
-            p.rect(.{ .x = x, .y = hi, .w = @max(1, bw), .h = @max(1, lo - hi) }, if (bad) .{ 0.45, 0.33, 0.1, 1 } else .{ 0.2, 0.3, 0.48, 1 }, 0);
-            p.rect(.{ .x = x, .y = yAt(m, base, full, gr.scale) - 1, .w = @max(1, bw), .h = 2 }, if (bad) amber else blue, 0);
+            bad_any = bad_any or bad;
+            p.rect(.{ .x = x, .y = hi, .w = bw + 0.5, .h = @max(1, lo - hi) }, if (bad) .{ 0.45, 0.33, 0.1, 0.55 } else .{ 0.25, 0.4, 0.7, 0.35 }, 0);
+            pts[np] = .{ x + bw / 2, yAt(m, base, full, gr.scale) };
+            np += 1;
         }
+        p.polyline(pts[0..np], 1.5, if (bad_any) amber else blue);
     }
     fn yAt(v: f32, base: f32, full: f32, scale: f32) f32 {
         return base - std.math.clamp(v / scale, -1, 1) * full;
@@ -461,7 +476,7 @@ fn statRow(u: *Ui, name: []const u8, frac: ?f32, color: [4]f32, active: bool, co
     defer r.end();
     _ = u.text(M.init().width(118), name, .{ .color = if (active) white else dim, .face = .label });
     if (frac) |v| w.meter(u, M.init().size(90, 12), v, color, off) else u.spacer(M.init().width(90));
-    u.textf(M.init().weighted(1), .{ .color = if (active) white else dim, .face = .label }, f, args);
+    u.textf(M.init().weighted(1), .{ .color = if (active) white else dim, .face = .label, .wrap = true }, f, args);
 }
 
 fn gpuRows(u: *Ui, a: *App) void {
