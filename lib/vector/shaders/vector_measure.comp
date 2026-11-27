@@ -1,30 +1,52 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "vector_common.glsl"
-// Per shape (stroked ones): arc length along its stroke segments — each segment's
-// start within its run and the run's total — for trim paths in the raster. A run is
-// a subpath (a gap between consecutive segments) when trimming per subpath, else
-// the whole path.
+// Per stroked shape, walking its stroke segments in order: arc length (each
+// segment's start within its run and the run's total — runs are subpaths when
+// trimming per subpath, else the whole path), and the stroke topology: which
+// segment joins the previous one (with its direction), and where open subpaths
+// start and end (caps). A gap between consecutive segments starts a subpath; a
+// subpath whose end meets its start is closed (joined around, no caps).
 layout(local_size_x = 64) in;
+
+vec2 dirOf(vec4 sg) { vec2 d = sg.zw - sg.xy; float l = length(d); return l > 1e-6 ? d / l : vec2(1, 0); }
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= p.n_shapes) return;
     Shape s = p.shapes.s[i];
     if (s.stroke_paint == none) return;
-    // Pass 1: positions; pass 2: write each run's total once its end is known.
     uint run_start = 0u;
     float at = 0.0;
-    vec2 prev_end = vec2(1e30);
-    for (uint k = 0; k < s.stroke_segs; k++) {
-        vec4 sg = p.segs.s[s.seg_start + k];
-        if (k != 0u && s.trim_each != 0u && distance(sg.xy, prev_end) > 1e-3) {
-            for (uint j = run_start; j < k; j++) p.meta.m[s.seg_start + j].y = at;
+    uint sub_start = 0u; // first segment of the current subpath
+    for (uint k = 0; k <= s.stroke_segs; k++) {
+        bool end = k == s.stroke_segs;
+        vec4 sg = end ? vec4(0) : p.segs.s[s.seg_start + k];
+        bool gap = k != 0u && !end && distance(sg.xy, p.segs.s[s.seg_start + k - 1u].zw) > 1e-3;
+        if (k != 0u && (gap || end)) {
+            // Close out the subpath [sub_start, k).
+            vec4 first = p.segs.s[s.seg_start + sub_start], last = p.segs.s[s.seg_start + k - 1u];
+            bool closed = k - sub_start > 1u && distance(first.xy, last.zw) < 1e-3;
+            if (closed) {
+                p.meta.m[s.seg_start + sub_start].prev_dir = dirOf(last);
+                p.meta.m[s.seg_start + sub_start].flags |= seg_joined;
+            } else {
+                p.meta.m[s.seg_start + sub_start].flags |= seg_cap_start;
+                p.meta.m[s.seg_start + k - 1u].flags |= seg_cap_end;
+            }
+            sub_start = k;
+        }
+        if (k != 0u && (end || (s.trim_each != 0u && gap))) {
+            for (uint j = run_start; j < k; j++) p.meta.m[s.seg_start + j].total = at;
             run_start = k;
             at = 0.0;
         }
-        p.meta.m[s.seg_start + k].x = at;
+        if (end) break;
+        p.meta.m[s.seg_start + k].at = at;
+        if (k != sub_start) {
+            p.meta.m[s.seg_start + k].prev_dir = dirOf(p.segs.s[s.seg_start + k - 1u]);
+            p.meta.m[s.seg_start + k].flags |= seg_joined;
+        }
         at += length(sg.zw - sg.xy);
-        prev_end = sg.zw;
     }
-    for (uint j = run_start; j < s.stroke_segs; j++) p.meta.m[s.seg_start + j].y = at;
 }

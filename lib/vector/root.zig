@@ -90,6 +90,14 @@ pub const Shape = extern struct {
     trim_begin: f32,
     trim_end: f32,
     trim_each: u32,
+    /// 0 butt / miter, 1 round, 2 square / bevel.
+    cap: u32,
+    join: u32,
+    miter_limit: f32,
+    /// Dash pattern in `Scene.dashes` (shape units, on/off alternating); 0 = solid.
+    dash_start: u32,
+    dash_count: u32,
+    dash_offset: f32,
 };
 const ShapeOut = extern struct { bbox: [4]f32, inv: [6]f32, stroke_half: f32 };
 pub const Curve = extern struct { shape: u32, kind: u32, p: u32, seg: u32 };
@@ -115,6 +123,7 @@ pub const Scene = struct {
     curves: std.ArrayList(Curve) = .empty,
     paints: std.ArrayList(Paint) = .empty,
     stops: std.ArrayList(Stop) = .empty,
+    dashes: std.ArrayList(f32) = .empty,
     segments: u32 = 0,
 
     pub fn deinit(s: *Scene) void {
@@ -123,6 +132,7 @@ pub const Scene = struct {
         s.curves.deinit(s.gpa);
         s.paints.deinit(s.gpa);
         s.stops.deinit(s.gpa);
+        s.dashes.deinit(s.gpa);
     }
 
     fn addPaint(s: *Scene, p: c.nvv_paint, opacity_rgba: bool) !u32 {
@@ -219,7 +229,14 @@ pub const Scene = struct {
             .trim_begin = sh.trim_begin,
             .trim_end = sh.trim_end,
             .trim_each = sh.trim_each,
+            .cap = sh.cap,
+            .join = sh.join,
+            .miter_limit = if (sh.miter_limit > 0) sh.miter_limit else 4,
+            .dash_start = @intCast(s.dashes.items.len),
+            .dash_count = sh.n_dash,
+            .dash_offset = sh.dash_offset,
         });
+        if (sh.n_dash > 0) try s.dashes.appendSlice(s.gpa, sh.dash[0..sh.n_dash]);
     }
 
     fn addCurve(s: *Scene, shape: u32, kind: u32, p: u32) !void {
@@ -290,10 +307,11 @@ pub const Renderer = struct {
         const curves = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.curves.items));
         const paints = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.paints.items));
         const stops = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.stops.items));
+        const dashes = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.dashes.items));
         // GPU-written scratch (also from the ring: lives until this submission is done).
         const outs = (try rec.upload(ctx, @max(16, s.shapes.items.len * @sizeOf(ShapeOut)), 16)).address;
         const segs = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 16), 16)).address;
-        const meta = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 8), 16)).address;
+        const meta = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 20), 16)).address; // Meta: 5 × 4 bytes
         const Push = extern struct {
             shapes: u64,
             outs: u64,
@@ -303,6 +321,7 @@ pub const Renderer = struct {
             paints: u64,
             stops: u64,
             meta: u64,
+            dashes: u64,
             n_shapes: u32,
             n_curves: u32,
             view_scale: [2]f32,
@@ -320,6 +339,7 @@ pub const Renderer = struct {
             .paints = paints,
             .stops = stops,
             .meta = meta,
+            .dashes = dashes,
             .n_shapes = @intCast(s.shapes.items.len),
             .n_curves = @intCast(s.curves.items.len),
             .view_scale = view.scale,
@@ -618,4 +638,11 @@ test "heavy scene: GPU time per pass (tiled raster)" {
     };
     std.debug.print("heavy scene ({d} shapes, {d} segments) at {d}²: bounds {d:.3} ms, flatten {d:.3} ms, measure {d:.3} ms, raster {d:.3} ms, total {d:.3} ms\n", .{ s.shapes.items.len, s.segments, n, @as(f64, @floatFromInt(passes[0])) / 1e6, @as(f64, @floatFromInt(passes[1])) / 1e6, @as(f64, @floatFromInt(passes[2])) / 1e6, @as(f64, @floatFromInt(passes[3])) / 1e6, @as(f64, @floatFromInt(total)) / 1e6 });
     try std.testing.expect(total < 50 * std.time.ns_per_ms);
+}
+
+test "strokes: joins (miter, bevel, round, miter limit), caps, dashes, closed paths match the reference" {
+    const bytes = @embedFile("test_strokes_svg");
+    const d = try Doc.load(bytes, .svg);
+    defer d.deinit();
+    try expectMatchesReference(d, bytes, .svg, 0);
 }

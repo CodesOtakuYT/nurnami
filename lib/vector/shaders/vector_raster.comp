@@ -20,7 +20,7 @@ layout(descriptor_heap) uniform writeonly image2D images[];
 const uint chunk = 256u;
 const float fixed_one = 65536.0;
 shared vec4 local_seg[chunk];
-shared vec2 local_meta[chunk];
+shared Meta local_meta[chunk];
 shared uint n_local;
 shared int backdrop[16];
 
@@ -49,14 +49,127 @@ float distSeg(vec2 q, vec2 a, vec2 b) {
 
 bool trimmed(Shape s) { return s.trim_begin > 0.0001 || s.trim_end < 0.9999; }
 
-// Distance to the kept part of a segment spanning [at, at+len) of a run whose kept
-// range is [b, e) (wrapping when b > e: [b, total) and [0, e)).
-float keptDistance(vec2 q, vec2 a, vec2 b2, float at, float len, float b, float e) {
+// ── exact stroke geometry: signed distances to the convex pieces of a stroke ──
+
+// Box along a→b, `hw` either side, extended by e0 before a and e1 after b.
+float sdSegBox(vec2 q, vec2 a, vec2 b, float hw, float e0, float e1) {
+    vec2 d = b - a;
+    float L = length(d);
+    vec2 u = L > 1e-6 ? d / L : vec2(1, 0);
+    vec2 r = q - a;
+    float x = dot(r, u), y = dot(r, vec2(-u.y, u.x));
+    float cx = (L + e1 - e0) * 0.5, hx = (L + e1 + e0) * 0.5;
+    vec2 dd = abs(vec2(x - cx, y)) - vec2(hx, hw);
+    return length(max(dd, 0.0)) + min(max(dd.x, dd.y), 0.0);
+}
+
+// Convex polygon v0..v3 (a triangle repeats a vertex), Inigo Quilez's sdPolygon.
+float sdQuad(vec2 q, vec2 v0, vec2 v1, vec2 v2, vec2 v3) {
+    vec2 v[4] = vec2[4](v0, v1, v2, v3);
+    float d = dot(q - v[0], q - v[0]);
+    float sgn = 1.0;
+    for (int i = 0, j = 3; i < 4; j = i, i++) {
+        vec2 e = v[j] - v[i], w = q - v[i];
+        vec2 bb = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-12), 0.0, 1.0);
+        d = min(d, dot(bb, bb));
+        bvec3 c = bvec3(q.y >= v[i].y, q.y < v[j].y, e.x * w.y > e.y * w.x);
+        if (all(c) || all(not(c))) sgn = -sgn;
+    }
+    return sgn * sqrt(d);
+}
+
+// The join piece at vertex v between incoming direction pd and outgoing cd. Pieces
+// of a union must overlap, not touch: where two share an edge inside the stroke the
+// minimum distance is 0 there (half coverage — a seam). So the wedge's inner corner
+// moves into the stroke and its outer corners slide back along the boxes' outer
+// edges; the only shared edges are on the true outline.
+float sdJoin(vec2 q, vec2 v, vec2 pd, vec2 cd, float hw, uint join, float miter_limit, bool smooth_) {
+    float turn = pd.x * cd.y - pd.y * cd.x;
+    bool straight = abs(turn) < 1e-4 && dot(pd, cd) > 0.0;
+    // Round joins, curve interiors and straight continuations: a disc covers the seam.
+    if (smooth_ || join == 1u || straight) return length(q - v) - hw;
+    float sgn = turn > 0.0 ? 1.0 : -1.0;
+    vec2 np = vec2(-pd.y, pd.x) * hw, nc = vec2(-cd.y, cd.x) * hw;
+    float back = min(hw, 1.0); // slide-back along the outer edges (inside the boxes)
+    vec2 A = v - sgn * np - pd * back, B = v - sgn * nc + cd * back;
+    vec2 inner = v + sgn * normalize(np + nc + vec2(1e-6)) * min(hw, 1.0) * 0.5;
+    vec2 Ae = v - sgn * np, Be = v - sgn * nc; // exact outer corners
+    if (join == 0u) {
+        // Miter tip: |m| = hw / cos(θ/2); past the limit it's a bevel.
+        float den = hw * hw + dot(np, nc);
+        if (den > 1e-9) {
+            vec2 m = (np + nc) * (hw * hw / den);
+            if (length(m) <= miter_limit * hw) return min(sdQuad(q, inner, A, Ae, v - sgn * m), sdQuad(q, inner, v - sgn * m, Be, B));
+        }
+    }
+    return min(sdQuad(q, inner, A, Ae, Be), sdQuad(q, inner, Be, B, B)); // bevel
+}
+
+// Signed distance to the kept part of one stroke segment: its pieces between
+// [r0, r1] of arc length (dash/trim intervals), caps where an interval or an open
+// subpath ends, the join at its start when that vertex is kept.
+float strokePiece(vec2 q, vec4 sg, Meta mt, float r0, float r1, float hw, Shape s) {
+    float len = length(sg.zw - sg.xy);
+    float at = mt.at;
+    float t0 = clamp((r0 - at) / max(len, 1e-6), 0.0, 1.0), t1 = clamp((r1 - at) / max(len, 1e-6), 0.0, 1.0);
+    if (t1 <= t0 && len > 1e-6) return 1e30;
+    vec2 p0 = mix(sg.xy, sg.zw, t0), p1 = mix(sg.xy, sg.zw, t1);
+    // A piece starts/ends with a cap where the kept interval ends inside the segment,
+    // or at an open subpath's end; otherwise it continues into a join.
+    bool cap0 = r0 > at + 1e-3 || (mt.flags & seg_cap_start) != 0u;
+    bool cap1 = r1 < at + len - 1e-3 || (mt.flags & seg_cap_end) != 0u;
+    float e0 = cap0 && s.cap == 2u ? hw : 0.0, e1 = cap1 && s.cap == 2u ? hw : 0.0;
+    float d = sdSegBox(q, p0, p1, hw, e0, e1);
+    if (s.cap == 1u) {
+        if (cap0) d = min(d, length(q - p0) - hw);
+        if (cap1) d = min(d, length(q - p1) - hw);
+    }
+    if (!cap0 && (mt.flags & seg_joined) != 0u && t0 == 0.0) {
+        vec2 cd = len > 1e-6 ? (sg.zw - sg.xy) / len : mt.prev_dir;
+        d = min(d, sdJoin(q, sg.xy, mt.prev_dir, cd, hw, s.join, s.miter_limit, (mt.flags & seg_smooth) != 0u));
+    }
+    return d;
+}
+
+// The stroke's signed distance at q from one segment: its kept intervals — the
+// trim range(s) intersected with the dash pattern's "on" spans — as pieces.
+float strokeDistance(vec2 q, vec4 sg, Meta mt, float hw, float px_per_unit, Shape s) {
+    float len = length(sg.zw - sg.xy);
+    float at = mt.at, total = mt.total;
     float d = 1e30;
-    for (int part = 0; part < 2; part++) {
-        float lo = part == 0 ? b : 0.0, hi = part == 0 ? (e >= b ? e : 1e30) : (e < b ? e : -1.0);
-        float t0 = clamp((lo - at) / max(len, 1e-6), 0.0, 1.0), t1 = clamp((hi - at) / max(len, 1e-6), 0.0, 1.0);
-        if (t1 > t0) d = min(d, distSeg(q, mix(a, b2, t0), mix(a, b2, t1)));
+    bool trim = trimmed(s);
+    float tb = s.trim_begin * total, te = s.trim_end * total;
+    for (int tr = 0; tr < 2; tr++) {
+        // Trim ranges: [b, e], or wrapping [b, total] then [0, e].
+        float lo, hi;
+        if (!trim) { if (tr == 1) break; lo = -1e30; hi = 1e30; }
+        else if (te >= tb) { if (tr == 1) break; lo = tb; hi = te; }
+        else { lo = tr == 0 ? tb : -1e30; hi = tr == 0 ? 1e30 : te; }
+        lo = max(lo, at);
+        hi = min(hi, at + len);
+        if (hi < lo || (hi == lo && len > 1e-6)) continue;
+        if (s.dash_count == 0u) {
+            d = min(d, strokePiece(q, sg, mt, lo, hi, hw, s));
+            continue;
+        }
+        // Dash spans (pattern in shape units → pixels), cycles overlapping [lo, hi].
+        float period = 0.0;
+        for (uint k = 0; k < s.dash_count; k++) period += p.dashes.d[s.dash_start + k];
+        period *= px_per_unit;
+        if (period < 1e-3) { d = min(d, strokePiece(q, sg, mt, lo, hi, hw, s)); continue; }
+        float off = s.dash_offset * px_per_unit;
+        float cycle = floor((lo + off) / period) * period - off;
+        for (int n = 0; n < 64 && cycle < hi; n++, cycle += period) {
+            float x = cycle;
+            for (uint k = 0; k < s.dash_count; k++) {
+                float dl = p.dashes.d[s.dash_start + k] * px_per_unit;
+                if (k % 2u == 0u) {
+                    float a0 = max(x, lo), a1 = min(x + dl, hi);
+                    if (a1 > a0 || (dl == 0.0 && x >= lo && x <= hi)) d = min(d, strokePiece(q, sg, mt, a0, max(a1, a0), hw, s));
+                }
+                x += dl;
+            }
+        }
     }
     return d;
 }
@@ -160,8 +273,9 @@ void main() {
         }
 
         if (s.stroke_paint != none && o.stroke_half > 0.0) {
-            bool trim = trimmed(s);
-            float reach = o.stroke_half + 1.0;
+            float hw = o.stroke_half;
+            float px_per_unit = hw / max(0.5 * s.stroke_width, 1e-6);
+            float reach = hw * max(s.miter_limit, 1.5) + 1.0;
             float d = 1e30;
             for (uint base = 0; base < s.stroke_segs; base += chunk) {
                 if (t == 0u) n_local = 0u;
@@ -178,16 +292,10 @@ void main() {
                 }
                 barrier();
                 uint n = n_local;
-                for (uint j = 0; j < n; j++) {
-                    vec4 sg = local_seg[j];
-                    if (trim) {
-                        vec2 mt = local_meta[j];
-                        d = min(d, keptDistance(c, sg.xy, sg.zw, mt.x, length(sg.zw - sg.xy), s.trim_begin * mt.y, s.trim_end * mt.y));
-                    } else d = min(d, distSeg(c, sg.xy, sg.zw));
-                }
+                for (uint j = 0; j < n; j++) d = min(d, strokeDistance(c, local_seg[j], local_meta[j], hw, px_per_unit, s));
                 barrier();
             }
-            float cov = clamp(o.stroke_half - d + 0.5, 0.0, 1.0);
+            float cov = clamp(0.5 - d, 0.0, 1.0);
             if (inside && cov > 0.0) acc = over(acc, paint(s.stroke_paint, q), cov * s.opacity);
         }
     }

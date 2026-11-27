@@ -226,6 +226,7 @@ pub fn build(b: *std.Build) void {
         m.addImport("test_fonts", test_fonts);
         m.addImport("test_media", test_media);
         m.addAnonymousImport("test_shapes_svg", .{ .root_source_file = b.path("tests/vector/shapes.svg") });
+        m.addAnonymousImport("test_strokes_svg", .{ .root_source_file = b.path("tests/vector/strokes.svg") });
         m.addAnonymousImport("test_slide_lottie", .{ .root_source_file = b.path("tests/vector/slide.json") });
         m.addAnonymousImport("test_spinner_lottie", .{ .root_source_file = b.path("app/player/assets/spinner.json") });
         const t = b.addTest(.{ .name = l.name, .root_module = m });

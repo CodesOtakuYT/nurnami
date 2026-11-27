@@ -16,6 +16,10 @@ struct Shape {
     uint stroke_segs;                     // leading segments the stroke follows
     float trim_begin; float trim_end;     // stroked fraction of the length
     uint trim_each;                       // per subpath (else over the whole path)
+    uint cap; uint join;                  // 0 butt/miter, 1 round, 2 square/bevel
+    float miter_limit;
+    uint dash_start; uint dash_count;     // into Dashes (shape units), 0 = solid
+    float dash_offset;
 };
 struct ShapeOut {
     vec4 bbox;                       // pixels: x0 y0 x1 y1
@@ -39,12 +43,19 @@ layout(buffer_reference, scalar) readonly buffer Points { vec2 p[]; };
 layout(buffer_reference, scalar) buffer Segs { vec4 s[]; };
 layout(buffer_reference, scalar) readonly buffer Paints { Paint p[]; };
 layout(buffer_reference, scalar) readonly buffer Stops { Stop s[]; };
-// Per segment: arc length at its start within its run, and the run's total
-// (vector_measure.comp; runs = subpaths when trimming per subpath).
-layout(buffer_reference, scalar) buffer SegMeta { vec2 m[]; };
+// Per segment, for strokes: arc length at its start within its run and the run's
+// total (runs = subpaths when trimming per subpath), the previous segment's
+// direction (for the join at its start), and flags (vector_flatten/measure).
+struct Meta { float at; float total; vec2 prev_dir; uint flags; };
+const uint seg_smooth = 1u;     // starts inside a curve (joined smoothly to the previous)
+const uint seg_joined = 2u;     // has a previous segment at its start (a join)
+const uint seg_cap_start = 4u;  // starts an open subpath (a cap)
+const uint seg_cap_end = 8u;    // ends an open subpath (a cap)
+layout(buffer_reference, scalar) buffer SegMeta { Meta m[]; };
+layout(buffer_reference, scalar) readonly buffer Dashes { float d[]; };
 
 layout(push_constant, scalar) uniform Push {
-    Shapes shapes; ShapeOuts outs; Curves curves; Points points; Segs segs; Paints paints; Stops stops; SegMeta meta;
+    Shapes shapes; ShapeOuts outs; Curves curves; Points points; Segs segs; Paints paints; Stops stops; SegMeta meta; Dashes dashes;
     uint n_shapes; uint n_curves;
     vec2 view_scale; vec2 view_offset;   // document → pixels
     uint target; uvec2 size;

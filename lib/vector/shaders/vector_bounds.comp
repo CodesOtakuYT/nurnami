@@ -19,8 +19,8 @@ void main() {
     float det = c0.x * c1.y - c1.x * c0.y;
     float half_w = 0.0;
     if (s.stroke_paint != none) half_w = 0.5 * s.stroke_width * sqrt(abs(det));
-    // Miter joins can reach out further; grow by 2× the half width (+1 px AA).
-    float grow = 2.0 * half_w + 1.0;
+    // Joins and caps reach out further: a miter up to its limit, a square cap by √2.
+    float grow = max(s.miter_limit, 1.5) * half_w + 1.0;
     ShapeOut o;
     o.bbox = vec4(lo - grow, hi + grow);
     float id = abs(det) > 1e-12 ? 1.0 / det : 0.0;

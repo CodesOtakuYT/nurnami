@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <g fill="none" stroke-width="7">
+    <polyline points="6,30 22,10 38,30 54,10" stroke="#e04040" stroke-linejoin="miter"/>
+    <polyline points="6,52 22,32 38,52 54,32" stroke="#40c040" stroke-linejoin="bevel"/>
+    <polyline points="6,74 22,54 38,74 54,54" stroke="#4060e0" stroke-linejoin="round"/>
+    <polyline points="66,40 76,12 86,40" stroke="#e0a020" stroke-linejoin="miter" stroke-miterlimit="2"/>
+    <line x1="70" y1="54" x2="118" y2="54" stroke="#ffffff" stroke-linecap="butt"/>
+    <line x1="70" y1="70" x2="118" y2="70" stroke="#ffffff" stroke-linecap="square"/>
+    <line x1="70" y1="86" x2="118" y2="86" stroke="#ffffff" stroke-linecap="round"/>
+    <path d="M8 112 C 30 88, 50 128, 70 104 S 110 92, 120 118" stroke="#c060e0" stroke-width="4" stroke-dasharray="10 6" stroke-linecap="round"/>
+    <polygon points="20,82 46,82 33,100" stroke="#20c0c0" stroke-width="4" stroke-linejoin="miter"/>
+  </g>
+</svg>

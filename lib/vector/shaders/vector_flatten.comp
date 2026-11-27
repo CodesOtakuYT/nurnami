@@ -16,6 +16,7 @@ void main() {
     vec2 a = toPixels(s, p.points.p[c.p]);
     if (c.kind == 1u) {
         p.segs.s[c.seg] = vec4(a, toPixels(s, p.points.p[c.p + 1]));
+        p.meta.m[c.seg].flags = 0u;
         return;
     }
     vec2 b = toPixels(s, p.points.p[c.p + 1]);
@@ -25,6 +26,7 @@ void main() {
     for (uint k = 1; k <= cubic_segs; k++) {
         vec2 q = cubic(a, b, cc, d, float(k) / float(cubic_segs));
         p.segs.s[c.seg + k - 1] = vec4(prev, q);
+        p.meta.m[c.seg + k - 1].flags = k > 1u ? seg_smooth : 0u; // inside the curve: smooth joint
         prev = q;
     }
 }
