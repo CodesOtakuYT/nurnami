@@ -124,7 +124,7 @@ fn bin(u: *Ui, a: *App) void {
     const list = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 2 });
     defer list.end();
     for (pr.sources.items, 0..) |src, i| {
-        if (src.text != null) continue; // titles live on the timeline
+        if (src.text != null or src.camera) continue; // titles and the camera live on the timeline
         u.key(i + 1);
         const on = if (a.bin_selected) |b| b == i else false;
         const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 6)).rounded(8).background(if (on) .{ 1, 1, 1, 0.09 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 10, .cross = .center });
@@ -773,6 +773,7 @@ fn panel(u: *Ui, a: *App) void {
         if (w.textButton(u, "Video", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
         if (w.textButton(u, "Audio", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
         if (w.textButton(u, "Title", .{ .icon = icons.type, .tooltip = "Add a title at the playhead (T)" }).clicked) a.act(.{ .edit = .{ .add_text = "Title" } });
+        if (w.textButton(u, "Camera", .{ .icon = icons.webcam, .tooltip = "Add the live camera at the playhead (PipeWire)" }).clicked) a.act(.{ .edit = .add_camera });
     }
     const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } };
     const r = editor.tracks.tracks(u, s, &a.view, M.init(), topts);

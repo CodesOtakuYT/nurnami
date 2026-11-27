@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// A camera's packed YUY2 frame (Y0 U Y1 V per pixel pair; BT.601, limited
+// range, sRGB transfer) into linear-light premultiplied RGBA, fitted (contain)
+// and centred in the output, transparent around; optionally mirrored. Nearest
+// pixel pairs, chroma shared by each pair.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(descriptor_heap) uniform writeonly image2D images[];
+layout(buffer_reference, scalar) readonly buffer Words { uint w[]; };
+layout(push_constant, scalar) uniform Push { uint64_t src; uvec2 src_size; uint stride; uint dst; uvec2 dst_size; uint mirror; } p;
+
+float decode(float v) { // sRGB → linear
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, p.dst_size))) return;
+    vec2 ds = vec2(p.dst_size);
+    vec2 ss = vec2(p.src_size);
+    float k = min(ds.x / ss.x, ds.y / ss.y);
+    vec2 off = (ds - ss * k) * 0.5;
+    vec2 q = (vec2(id) + 0.5 - off) / k;
+    if (any(lessThan(q, vec2(0.0))) || any(greaterThanEqual(q, ss))) {
+        imageStore(images[p.dst], ivec2(id), vec4(0.0));
+        return;
+    }
+    uint x = uint(q.x);
+    uint y = uint(q.y);
+    if (p.mirror != 0u) x = p.src_size.x - 1u - x;
+    // A pixel pair is one 32-bit word (rows are 4-byte aligned: even widths).
+    uint word = Words(p.src).w[(y * p.stride + (x & ~1u) * 2u) / 4u];
+    float Y = float((word >> ((x & 1u) * 16u)) & 0xffu);
+    float U = float((word >> 8u) & 0xffu) - 128.0;
+    float V = float(word >> 24u) - 128.0;
+    float yy = (Y - 16.0) * (255.0 / 219.0);
+    vec3 rgb = vec3(yy + 1.402 * (255.0 / 224.0) * V,
+                    yy - 0.344136 * (255.0 / 224.0) * U - 0.714136 * (255.0 / 224.0) * V,
+                    yy + 1.772 * (255.0 / 224.0) * U) / 255.0;
+    rgb = clamp(rgb, 0.0, 1.0);
+    imageStore(images[p.dst], ivec2(id), vec4(decode(rgb.r), decode(rgb.g), decode(rgb.b), 1.0));
+}

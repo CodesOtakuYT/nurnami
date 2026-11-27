@@ -68,7 +68,7 @@ const libs = [_]Lib{
         },
     },
     .{ .name = "pipewire", .deps = &.{"sys"}, .c_libs = &.{"libpipewire-0.3"} },
-    .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats" }, .c_from = "pipewire" },
+    .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats" }, .c_from = "pipewire", .shaders = &.{"yuy2.comp"} },
     .{ .name = "audio", .deps = &.{ "sys", "formats", "pipewire" }, .c_from = "pipewire" },
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak" }, .vendored = &.{"sheenbidi"} },
@@ -89,7 +89,7 @@ const libs = [_]Lib{
     // L4 — runtime: orchestrates everything
     .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft" } },
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
-    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline" } },
+    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture" } },
 };
 
 pub fn build(b: *std.Build) void {
