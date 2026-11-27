@@ -18,6 +18,8 @@ pub const Item = union(enum) {
     image: Resources.ImageId,
     buffer: Resources.BufferId,
     shader: Resources.ShaderId,
+    /// A semaphore pending submissions still wait on or signal.
+    semaphore: Resources.Id(.semaphore),
 };
 
 const Entry = struct { semaphore: vk.Semaphore, value: u64, item: Item };
@@ -84,5 +86,6 @@ fn free(ctx: *const Context, item: *Item) void {
         .image => |id| ctx.resources.destroy(ctx, .image, id),
         .buffer => |id| ctx.resources.destroy(ctx, .buffer, id),
         .shader => |id| ctx.resources.destroy(ctx, .shader, id),
+        .semaphore => |id| ctx.resources.destroy(ctx, .semaphore, id),
     }
 }

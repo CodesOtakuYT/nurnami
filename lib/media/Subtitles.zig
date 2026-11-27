@@ -25,14 +25,24 @@ gpa: std.mem.Allocator,
 demux: *Demux,
 codec: *c.AVCodecContext,
 stream: u32,
-time_base: c.AVRational,
 /// Cue text storage (append-only while loading).
 arena: std.heap.ArenaAllocator,
 cues: std.ArrayList(Cue) = .empty,
 lock: sys.SpinLock = .{},
 thread: ?sys.thread.Thread = null,
 stop: std.atomic.Value(bool) = .init(false),
-loaded: std.atomic.Value(bool) = .init(false),
+status: std.atomic.Value(Status) = .init(.loading),
+/// Packets the decoder rejected (their cues are missing); final once not `.loading`.
+skipped: std.atomic.Value(u32) = .init(0),
+
+/// The load's one published state (set only by `load`).
+pub const Status = enum(u8) {
+    loading,
+    /// Every cue is in (`skipped` packets could not be decoded).
+    loaded,
+    /// Reading stopped on an error: the cues so far are all there will be.
+    failed,
+};
 
 /// Stream `index` of `path` (null = the file's first subtitle stream — for an
 /// external subtitle file).
@@ -58,7 +68,7 @@ pub fn open(gpa: std.mem.Allocator, path: []const u8, index: ?u32) !*Subtitles {
     codec.*.pkt_timebase = st.time_base;
     r = c.avcodec_open2(codec, dec, null);
     if (r < 0) return averr("avcodec_open2(subtitles)", r);
-    self.* = .{ .gpa = gpa, .demux = demux, .codec = codec, .stream = stream, .time_base = st.time_base, .arena = .init(gpa) };
+    self.* = .{ .gpa = gpa, .demux = demux, .codec = codec, .stream = stream, .arena = .init(gpa) };
     self.thread = try sys.thread.spawn("subs", load, .{self});
     return self;
 }
@@ -75,8 +85,14 @@ pub fn close(self: *Subtitles) void {
 }
 
 fn load(self: *Subtitles) void {
-    self.loadAll() catch |e| log.err("loading subtitles: {t}", .{e});
-    self.loaded.store(true, .release);
+    self.loadAll() catch |e| {
+        log.err("loading subtitles: {t}", .{e});
+        self.status.store(.failed, .release);
+        return;
+    };
+    const skipped = self.skipped.load(.monotonic);
+    if (skipped > 0) log.warn("{d} subtitle packets could not be decoded", .{skipped});
+    self.status.store(.loaded, .release);
 }
 
 fn loadAll(self: *Subtitles) !void {
@@ -91,10 +107,18 @@ fn loadAll(self: *Subtitles) !void {
         var sub: c.AVSubtitle = undefined;
         var got: c_int = 0;
         const r = c.avcodec_decode_subtitle2(self.codec, &sub, &got, pkt);
-        if (r < 0 or got == 0) continue;
+        if (r < 0) {
+            _ = self.skipped.fetchAdd(1, .monotonic);
+            continue;
+        }
+        if (got == 0) continue;
         defer c.avsubtitle_free(&sub);
-        const pts = if (pkt.*.pts != c.AV_NOPTS_VALUE) c.av_rescale_q(pkt.*.pts, self.time_base, Demux.ns_base) else continue;
-        const dur: i64 = if (pkt.*.duration > 0) c.av_rescale_q(pkt.*.duration, self.time_base, Demux.ns_base) else @as(i64, sub.end_display_time) * std.time.ns_per_ms;
+        if (pkt.*.pts == c.AV_NOPTS_VALUE) {
+            _ = self.skipped.fetchAdd(1, .monotonic);
+            continue;
+        }
+        const pts = self.demux.toNs(self.stream, pkt.*.pts);
+        const dur: i64 = if (pkt.*.duration > 0) c.av_rescale_q(pkt.*.duration, self.demux.fmt.streams[self.stream].*.time_base, Demux.ns_base) else @as(i64, sub.end_display_time) * std.time.ns_per_ms;
         var text: std.ArrayList(u8) = .empty;
         for (sub.rects[0..sub.num_rects]) |rect| {
             const raw = if (rect.*.ass != null) std.mem.span(rect.*.ass) else if (rect.*.text != null) std.mem.span(rect.*.text) else continue;
@@ -178,7 +202,8 @@ test "external SRT: cues by time" {
     const gpa = std.testing.allocator;
     const s = try open(gpa, @import("test_media").srt, null);
     defer s.close();
-    while (!s.loaded.load(.acquire)) std.Thread.yield() catch {};
+    while (s.status.load(.acquire) == .loading) std.Thread.yield() catch {};
+    try std.testing.expectEqual(Status.loaded, s.status.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), s.count());
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("First line\nsecond line", s.active(500 * std.time.ns_per_ms, &buf));
@@ -193,7 +218,8 @@ test "embedded subtitle stream" {
     var buf: [4]@import("tracks.zig").Track = undefined;
     const s = try open(gpa, @import("test_media").multi, l.of(.subtitle, &buf)[0].index);
     defer s.close();
-    while (!s.loaded.load(.acquire)) std.Thread.yield() catch {};
+    while (s.status.load(.acquire) == .loading) std.Thread.yield() catch {};
+    try std.testing.expectEqual(Status.loaded, s.status.load(.acquire));
     var tb: [256]u8 = undefined;
     try std.testing.expectEqualStrings("First line\nsecond line", s.active(500 * std.time.ns_per_ms, &tb));
 }

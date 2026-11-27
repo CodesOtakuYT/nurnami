@@ -47,21 +47,28 @@ pub fn open(o: Options) !*AudioEncoder {
     var swr: ?*c.SwrContext = null;
     r = c.swr_alloc_set_opts2(&swr, &codec.*.ch_layout, codec.*.sample_fmt, codec.*.sample_rate, &codec.*.ch_layout, @import("formats").f32_interleaved.av, codec.*.sample_rate, 0, null);
     if (r < 0) return averr("swr_alloc_set_opts2", r);
+    errdefer c.swr_free(&swr);
     r = c.swr_init(swr);
     if (r < 0) return averr("swr_init", r);
+    const fifo = c.av_audio_fifo_alloc(codec.*.sample_fmt, @intCast(o.channels), @max(codec.*.frame_size, 1024) * 4) orelse return error.OutOfMemory;
+    errdefer c.av_audio_fifo_free(fifo);
+    var frame: [*c]c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
+    errdefer c.av_frame_free(&frame);
+    var params: [*c]c.AVCodecParameters = c.avcodec_parameters_alloc() orelse return error.OutOfMemory;
+    errdefer c.avcodec_parameters_free(&params);
+    r = c.avcodec_parameters_from_context(params, codec);
+    if (r < 0) return averr("avcodec_parameters_from_context", r);
 
     const self = try std.heap.c_allocator.create(AudioEncoder);
     self.* = .{
         .codec = codec,
         .out = .{ .codec = codec },
         .swr = swr.?,
-        .fifo = c.av_audio_fifo_alloc(codec.*.sample_fmt, @intCast(o.channels), @max(codec.*.frame_size, 1024) * 4) orelse return error.OutOfMemory,
-        .frame = c.av_frame_alloc() orelse return error.OutOfMemory,
-        .params = c.avcodec_parameters_alloc() orelse return error.OutOfMemory,
+        .fifo = fifo,
+        .frame = frame,
+        .params = params,
         .channels = o.channels,
     };
-    r = c.avcodec_parameters_from_context(self.params, codec);
-    if (r < 0) return averr("avcodec_parameters_from_context", r);
     return self;
 }
 
@@ -84,11 +91,36 @@ pub fn timeBase(self: *const AudioEncoder) c.AVRational {
 }
 
 /// Queue interleaved f32 `samples` whose first sample is at `pts` (samples). Whole
-/// codec frames go to the encoder; packets come out of `receive`.
-pub fn encode(self: *AudioEncoder, samples: []const f32, pts: i64) !void {
+/// codec frames go to the encoder; packets come out of `receive`. The output
+/// stays on the input's timeline: a gap is filled with silence, an overlap is
+/// dropped (a couple of samples of rounding either way count as continuous).
+pub fn encode(self: *AudioEncoder, samples_in: []const f32, pts: i64) !void {
+    var samples = samples_in;
+    if (samples.len / self.channels == 0) return;
+    if (self.next_pts) |np| {
+        const expected = np + c.av_audio_fifo_size(self.fifo);
+        const off = pts - expected;
+        if (off > 2) {
+            const zeros: [1024 * 8]f32 = @splat(0);
+            var left: usize = @intCast(off);
+            while (left > 0) {
+                const k = @min(left, zeros.len / self.channels);
+                try self.queue(zeros[0 .. k * self.channels]);
+                left -= k;
+            }
+        } else if (off < -2) {
+            const drop = @min(@as(usize, @intCast(-off)) * self.channels, samples.len);
+            samples = samples[drop - drop % self.channels ..];
+            if (samples.len == 0) return;
+        }
+    } else self.next_pts = pts;
+    try self.queue(samples);
+    try self.drainFifo(false);
+}
+
+/// Interleaved f32 into the planar fifo.
+fn queue(self: *AudioEncoder, samples: []const f32) !void {
     const n: c_int = @intCast(samples.len / self.channels);
-    if (n == 0) return;
-    if (self.next_pts == null) self.next_pts = pts;
     // Convert into planar scratch, then into the fifo.
     var planes: [8][*c]u8 = undefined;
     var scratch: [8][4096]f32 = undefined;
@@ -102,7 +134,6 @@ pub fn encode(self: *AudioEncoder, samples: []const f32, pts: i64) !void {
         if (c.av_audio_fifo_write(self.fifo, @ptrCast(&planes), got) < got) return error.OutOfMemory;
         done += chunk;
     }
-    try self.drainFifo(false);
 }
 
 fn drainFifo(self: *AudioEncoder, final: bool) !void {

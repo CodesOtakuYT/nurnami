@@ -29,6 +29,7 @@ pub const GpuAudio = @import("GpuAudio.zig");
 pub const nal = @import("nal.zig");
 pub const Interpolator = @import("Interpolator.zig");
 pub const Eval = @import("Eval.zig");
+pub const av_color = @import("av_color.zig");
 
 const std = @import("std");
 /// This library's embedded shaders (tools enumerate them).
@@ -208,6 +209,29 @@ test "seek: exact to the very end lands on the last frame (not end of stream)" {
     // clip was removed): the frame on screen there is the last one.
     const last = try r.seek(end - 1, .exact); // seek() fails on end of stream
     try std.testing.expect(last.pts > end - 2 * frame_ns and last.pts < end);
+}
+
+test "a file whose timestamps don't start at 0: times are ns from its start" {
+    const path = @import("test_media").ts_offset;
+    const dm = try @import("container").Demux.open(std.testing.allocator, path);
+    const origin = dm.origin_ns;
+    dm.close();
+    try std.testing.expect(origin > 1000 * ms); // the fixture really is offset
+    var r: SeekRig = undefined;
+    try r.init(path);
+    defer r.deinit();
+    // The first frame plays at the start (video begins a few ms after the audio).
+    const first = r.next();
+    try std.testing.expect(!first.eof and first.pts >= 0 and first.pts < 50 * ms);
+    // Back to the start (the stream's first timestamp is ~1.4 s in the file).
+    for (0..10) |_| _ = r.next();
+    const a = try r.seek(0, .exact);
+    try std.testing.expect(a.pts >= 0 and a.pts < 50 * ms);
+    // Audio is on the same clock.
+    const ad = try AudioDecoder.open(std.testing.allocator, path, .{}, null);
+    defer ad.close();
+    const ch = (try ad.next()).?;
+    try std.testing.expect(ch.pts_ns > -50 * ms and ch.pts_ns < 50 * ms);
 }
 
 test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference" {

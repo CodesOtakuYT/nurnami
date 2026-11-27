@@ -69,26 +69,30 @@ fn newSurface(pc: *PoolCtx) ![*c]c.AVBufferRef {
     const families = [_]u32{ ctx.main.family, ctx.video_decode.family, ctx.video_encode.family, ctx.compute.family };
     const usage: vk.ImageUsageFlags = @bitCast(@as(u32, @intCast(vkfc.usage)));
     const flags: vk.ImageCreateFlags = @bitCast(@as(u32, @intCast(vkfc.img_flags)));
+    const image_id = try ctx.resources.createImage(ctx, "media: frame pool surface", .{
+        .format = @enumFromInt(vkfc.format[0]),
+        .extent = .{ .width = @intCast(hwfc.width), .height = @intCast(hwfc.height) },
+        .usage = usage,
+        .flags = flags,
+        .tiling = .device,
+        .p_next = vkfc.create_pnext,
+        .queue_families = &families,
+    });
+    errdefer ctx.resources.destroy(ctx, .image, image_id);
+    const vkf = c.av_vk_frame_alloc() orelse return error.OutOfMemory;
+    errdefer c.av_free(vkf);
+    var sem = try gpu.Timeline.init(ctx, "media: frame timeline");
+    errdefer sem.deinit(ctx);
     s.* = .{
         .ctx = ctx,
         .gpa = pc.gpa,
         .image_usage = usage,
         .image_flags = flags,
-        .image_id = try ctx.resources.createImage(ctx, "media: frame pool surface", .{
-            .format = @enumFromInt(vkfc.format[0]),
-            .extent = .{ .width = @intCast(hwfc.width), .height = @intCast(hwfc.height) },
-            .usage = usage,
-            .flags = flags,
-            .tiling = .device,
-            .p_next = vkfc.create_pnext,
-            .queue_families = &families,
-        }),
-        .image = undefined,
-        .sem = undefined,
-        .vkf = c.av_vk_frame_alloc() orelse return error.OutOfMemory,
+        .image_id = image_id,
+        .image = ctx.resources.get(.image, image_id),
+        .sem = sem,
+        .vkf = vkf,
     };
-    s.image = ctx.resources.get(.image, s.image_id);
-    s.sem = try gpu.Timeline.init(ctx, "media: frame timeline");
     const f = s.vkf;
     f.img[0] = Device.raw(c.VkImage, s.image.handle);
     f.tiling = c.VK_IMAGE_TILING_OPTIMAL;
@@ -102,7 +106,7 @@ fn newSurface(pc: *PoolCtx) ![*c]c.AVBufferRef {
     f.sem_value[0] = 0;
     f.queue_family[0] = c.VK_QUEUE_FAMILY_IGNORED;
     s.image.needs_init = false; // FFmpeg transitions from f.layout itself
-    return c.av_buffer_create(@ptrCast(f), @sizeOf(c.AVVkFrame), freeSurface, s, 0);
+    return c.av_buffer_create(@ptrCast(f), @sizeOf(c.AVVkFrame), freeSurface, s, 0) orelse error.OutOfMemory;
 }
 
 fn freeSurface(opaque_: ?*anyopaque, _: [*c]u8) callconv(.c) void {

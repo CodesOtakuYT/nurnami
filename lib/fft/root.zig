@@ -17,11 +17,11 @@ pub const Fft = struct {
     spectrum: gpu.Shader.Ref,
 
     pub fn init(ctx: *const gpu.Context) !Fft {
-        return .{
-            .fft = try gpu.Shader.create(ctx, spirv.@"fft.comp"),
-            .load = try gpu.Shader.create(ctx, spirv.@"fft_load.comp"),
-            .spectrum = try gpu.Shader.create(ctx, spirv.@"fft_spectrum.comp"),
-        };
+        const fft = try gpu.Shader.create(ctx, spirv.@"fft.comp");
+        errdefer gpu.Shader.destroy(ctx, fft);
+        const load = try gpu.Shader.create(ctx, spirv.@"fft_load.comp");
+        errdefer gpu.Shader.destroy(ctx, load);
+        return .{ .fft = fft, .load = load, .spectrum = try gpu.Shader.create(ctx, spirv.@"fft_spectrum.comp") };
     }
 
     pub fn deinit(f: *Fft, ctx: *const gpu.Context) void {

@@ -11,7 +11,9 @@
 //!
 //! Negotiation is a state machine: offer formats × modifiers → the producer picks a
 //! format; if it left the modifier open (DONT_FIXATE) we fixate one and re-offer →
-//! fixed format → we ask for dma-buf buffers → streaming.
+//! fixed format → we ask for dma-buf buffers → streaming. After that the stream's
+//! own state (paused, unconnected: the share stopped, the node gone) and errors
+//! move it on. Every transition is in `on`; `state` is the one published status.
 const Screen = @This();
 const std = @import("std");
 const gpu = @import("gpu");
@@ -23,13 +25,36 @@ const c = @import("c");
 const vk = gpu.vk;
 const log = std.log.scoped(.capture);
 
-pub const State = enum { negotiating, fixating, streaming, failed };
+pub const State = enum {
+    /// Formats offered, waiting for the producer's choice.
+    negotiating,
+    /// The producer left the modifier open: ours re-offered.
+    fixating,
+    /// Format fixed, dma-buf buffers asked for; no frame yet.
+    awaiting_buffers,
+    /// Frames arriving.
+    streaming,
+    /// The producer paused (no frames until it resumes).
+    paused,
+    /// The stream is gone (share stopped, node removed): no more frames.
+    ended,
+    failed,
+};
+
+const Event = union(enum) {
+    format_open,
+    format_fixed,
+    frame,
+    pw: c.enum_pw_stream_state,
+    failed,
+};
 
 pub const Frame = struct {
     image: *const gpu.Image,
     /// Wait for the producer's write before reading `image` (sync_file semaphore).
     wait: vk.SemaphoreSubmitInfo,
-    /// Monotonic ns when the frame arrived.
+    /// CLOCK_MONOTONIC ns of the PipeWire cycle that delivered the frame (the
+    /// reference audio capture is stamped on).
     at_ns: i64,
     slot: usize,
 };
@@ -43,6 +68,8 @@ const Slot = struct {
     held: ?struct { timeline: *const gpu.Timeline, value: u64 } = null,
     /// Producer-write fence semaphore for the frame in this slot.
     fence: ?gpu.SyncFileSemaphore = null,
+    /// When the frame in this slot arrived (see `Frame.at_ns`).
+    at_ns: i64 = 0,
 };
 
 gpa: std.mem.Allocator,
@@ -140,10 +167,31 @@ fn from(data: ?*anyopaque) *Screen {
 
 fn onState(data: ?*anyopaque, _: c.enum_pw_stream_state, state: c.enum_pw_stream_state, err: [*c]const u8) callconv(.c) void {
     const self = from(data);
-    if (state == c.PW_STREAM_STATE_ERROR) {
-        log.err("stream error: {s}", .{if (err != null) std.mem.span(err) else "?"});
-        self.state = .failed;
-    }
+    if (state == c.PW_STREAM_STATE_ERROR) log.err("stream error: {s}", .{if (err != null) std.mem.span(err) else "?"});
+    self.on(.{ .pw = state });
+}
+
+/// The state machine: every change of `state` happens here.
+fn on(self: *Screen, ev: Event) void {
+    const before = self.state;
+    if (before == .failed or before == .ended) return; // final
+    self.state = switch (ev) {
+        .failed => .failed,
+        .format_open => .fixating,
+        .format_fixed => .awaiting_buffers,
+        .frame => switch (before) {
+            .awaiting_buffers, .paused, .streaming => .streaming,
+            else => before,
+        },
+        .pw => |s| switch (s) {
+            c.PW_STREAM_STATE_ERROR => .failed,
+            // Disconnected after it was up: the share/node is gone.
+            c.PW_STREAM_STATE_UNCONNECTED => if (before == .negotiating) before else .ended,
+            c.PW_STREAM_STATE_PAUSED => if (before == .streaming) .paused else before,
+            else => before, // CONNECTING, STREAMING: frames decide `streaming`
+        },
+    };
+    if (self.state != before) log.info("screen: {t} → {t}", .{ before, self.state });
 }
 
 /// The negotiated format: fixate the modifier if left open, else ask for dma-bufs.
@@ -169,7 +217,7 @@ fn negotiated(self: *Screen, r: pod.Reader) !void {
         var params: [4][*c]const c.struct_spa_pod = undefined;
         const n = try self.offer(&b, &params, .{ .spa = spa_fmt, .modifier = m });
         _ = c.pw_stream_update_params(self.stream, &params, @intCast(n));
-        self.state = .fixating;
+        self.on(.format_open);
         return;
     }
     self.format = row.vk;
@@ -183,7 +231,7 @@ fn negotiated(self: *Screen, r: pod.Reader) !void {
     } });
     var params = [_][*c]const c.struct_spa_pod{bufs};
     _ = c.pw_stream_update_params(self.stream, &params, 1);
-    self.state = .streaming;
+    self.on(.format_fixed);
 }
 
 fn onAddBuffer(data: ?*anyopaque, pwb: [*c]c.struct_pw_buffer) callconv(.c) void {
@@ -204,10 +252,14 @@ fn onRemoveBuffer(data: ?*anyopaque, pwb: [*c]c.struct_pw_buffer) callconv(.c) v
 
 fn dropSlot(self: *Screen, s: *Slot) void {
     // Still being read by the consumer: freed when its GPU work passes (no wait).
-    if (s.image) |img| {
-        if (s.held) |h| self.ctx.retire.after(h.timeline, h.value, .{ .image = img }) else self.ctx.resources.destroy(self.ctx, .image, img);
+    // The fence too: the consumer's submission waits on it.
+    if (s.held) |h| {
+        if (s.image) |img| self.ctx.retire.after(h.timeline, h.value, .{ .image = img });
+        if (s.fence) |f| self.ctx.retire.after(h.timeline, h.value, .{ .semaphore = f.id });
+    } else {
+        if (s.image) |img| self.ctx.resources.destroy(self.ctx, .image, img);
+        if (s.fence) |*f| f.deinit(self.ctx);
     }
-    if (s.fence) |*f| f.deinit(self.ctx);
     if (self.latest) |l| if (&self.slots[l] == s) {
         self.latest = null;
     };
@@ -218,6 +270,9 @@ fn dropSlot(self: *Screen, s: *Slot) void {
 fn onProcess(data: ?*anyopaque) callconv(.c) void {
     const self = from(data);
     self.recycle();
+    // This cycle's graph time (CLOCK_MONOTONIC), as audio capture is stamped.
+    var t: c.struct_pw_time = undefined;
+    const at_ns: i64 = if (c.pw_stream_get_time_n(self.stream, &t, @sizeOf(c.struct_pw_time)) == 0 and t.now != 0) t.now else sys.time.monotonicNs();
     while (c.pw_stream_dequeue_buffer(self.stream)) |pwb| {
         const s: *Slot = @ptrCast(@alignCast(pwb.*.user_data));
         const d = &pwb.*.buffer.*.datas[0];
@@ -230,7 +285,9 @@ fn onProcess(data: ?*anyopaque) callconv(.c) void {
             self.dropped += 1;
         }
         self.latest = (@intFromPtr(s) - @intFromPtr(&self.slots)) / @sizeOf(Slot);
+        s.at_ns = at_ns;
         self.frames += 1;
+        self.on(.frame);
     }
 }
 
@@ -250,24 +307,32 @@ pub fn take(self: *Screen) !?Frame {
     const i = self.latest orelse return null;
     self.latest = null;
     const s = &self.slots[i];
+    // Failing here hands the buffer straight back (never lost to the producer).
+    errdefer _ = c.pw_stream_queue_buffer(self.stream, s.pw);
     const buf = s.pw.?.*.buffer;
-    if (s.image == null) {
-        // First time we see this buffer: import its planes.
-        var planes: [4]@typeInfo(@FieldType(gpu.Image.Import, "planes")).pointer.child = undefined;
-        const n = buf.*.n_datas;
-        for (0..n) |p| planes[p] = .{ .offset = buf.*.datas[p].chunk.*.offset, .stride = @intCast(buf.*.datas[p].chunk.*.stride) };
-        s.image = try self.ctx.resources.createImage(self.ctx, "capture: screencast buffer", .{
-            .format = self.format,
-            .extent = self.extent,
-            .usage = .{ .sampled = true, .transfer_src = true },
-            .tiling = .{ .import = .{ .fd = @intCast(buf.*.datas[0].fd), .modifier = self.modifier, .planes = planes[0..n] } },
-        });
-        s.fence = try gpu.SyncFileSemaphore.init(self.ctx, "capture: implicit-sync read fence");
-    }
+    if (s.image == null) try self.importSlot(s);
     // Implicit sync → explicit: wait for the producer's writes to this buffer.
     const fence = try sys.dmabuf.exportReadFence(@intCast(buf.*.datas[0].fd));
     try s.fence.?.importSyncFile(self.ctx, fence);
-    return .{ .image = self.ctx.resources.get(.image, s.image.?), .wait = s.fence.?.wait(.{ .compute_shader = true, .copy = true }), .at_ns = sys.time.monotonicNs(), .slot = i };
+    return .{ .image = self.ctx.resources.get(.image, s.image.?), .wait = s.fence.?.wait(.{ .compute_shader = true, .copy = true }), .at_ns = s.at_ns, .slot = i };
+}
+
+/// First time we see this buffer: import its planes and make its fence (both or
+/// neither).
+fn importSlot(self: *Screen, s: *Slot) !void {
+    const buf = s.pw.?.*.buffer;
+    var planes: [4]@typeInfo(@FieldType(gpu.Image.Import, "planes")).pointer.child = undefined;
+    const n = buf.*.n_datas;
+    for (0..n) |p| planes[p] = .{ .offset = buf.*.datas[p].chunk.*.offset, .stride = @intCast(buf.*.datas[p].chunk.*.stride) };
+    const image = try self.ctx.resources.createImage(self.ctx, "capture: screencast buffer", .{
+        .format = self.format,
+        .extent = self.extent,
+        .usage = .{ .sampled = true, .transfer_src = true },
+        .tiling = .{ .import = .{ .fd = @intCast(buf.*.datas[0].fd), .modifier = self.modifier, .planes = planes[0..n] } },
+    });
+    errdefer self.ctx.resources.destroy(self.ctx, .image, image);
+    s.fence = try gpu.SyncFileSemaphore.init(self.ctx, "capture: implicit-sync read fence");
+    s.image = image;
 }
 
 /// The consumer's GPU reads of `frame` finish at `value` on `timeline`; the buffer
@@ -278,5 +343,5 @@ pub fn release(self: *Screen, frame: Frame, timeline: *const gpu.Timeline, value
 
 fn fail(self: *Screen, why: []const u8) void {
     log.err("{s}", .{why});
-    self.state = .failed;
+    self.on(.failed);
 }

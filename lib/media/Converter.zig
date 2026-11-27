@@ -50,6 +50,7 @@ pub fn record(self: *Converter, cmd: vk.CommandBufferProxy, heap: *gpu.Heap, f: 
     const cfg = try self.config(heap, f);
     const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(f.frames_ctx.hwctx));
     vkfc.lock_frame.?(f.frames_ctx, s.vkf);
+    errdefer vkfc.unlock_frame.?(f.frames_ctx, s.vkf);
 
     if (s.ycbcr == null or s.ycbcr.?.conversion != &cfg.ycbcr) {
         if (s.ycbcr) |old| old.heap.release(old.index);
@@ -82,6 +83,14 @@ pub fn record(self: *Converter, cmd: vk.CommandBufferProxy, heap: *gpu.Heap, f: 
         .wait = .{ .semaphore = s.sem.semaphore, .value = v, .stage_mask = .{ .compute_shader = true }, .device_index = 0 },
         .signal = .{ .semaphore = s.sem.semaphore, .value = v + 1, .stage_mask = .{ .compute_shader = true }, .device_index = 0 },
     };
+}
+
+/// `record`'s commands will never be submitted (an error in between): unlock the
+/// frame unchanged (FFmpeg would otherwise block on it for good). Callers pair
+/// every `record` with exactly one of `submitted` / `abandon`.
+pub fn abandon(_: *const Converter, f: Decoder.Frame) void {
+    const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(f.frames_ctx.hwctx));
+    vkfc.unlock_frame.?(f.frames_ctx, f.surface.vkf);
 }
 
 /// After submitting `record`'s commands with its `Sync`: publish the new semaphore

@@ -7,6 +7,7 @@
 //! the one nearest a time (`nearest`) and gets it once it's ready.
 const Thumbnails = @This();
 const std = @import("std");
+const sys = @import("sys");
 const gpu = @import("gpu");
 const spirv = @import("spirv");
 const Device = @import("Device.zig");
@@ -42,7 +43,7 @@ o: Options,
 slots: []Slot,
 /// The time each slot stands for (its keyframe may be earlier).
 duration: std.atomic.Value(i64) = .init(0),
-thread: std.Thread = undefined,
+thread: sys.thread.Thread = undefined,
 stop: std.atomic.Value(bool) = .init(false),
 finished: std.atomic.Value(bool) = .init(false),
 result: anyerror!void = {},
@@ -55,7 +56,7 @@ pub fn start(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, p
     for (slots) |*s| s.* = .{};
     t.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .path = try gpa.dupe(u8, path), .o = o, .slots = slots };
     errdefer gpa.free(t.path);
-    t.thread = try std.Thread.spawn(.{}, run, .{t});
+    t.thread = try sys.thread.spawn("thumbs", run, .{t});
     return t;
 }
 
@@ -159,10 +160,13 @@ fn work(t: *Thumbnails) !void {
         const th: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(tw)) * @as(f32, @floatFromInt(f.height)) / @as(f32, @floatFromInt(f.width))))));
         // Host-transferable (small): readable back (tests, saving one).
         const tid = try ctx.resources.createImage(ctx, "media: thumbnail", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = tw, .height = th }, .usage = .{ .storage = true, .sampled = true }, .tiling = .host });
+        // Until it's in its slot (ready), a failure frees it here.
+        errdefer ctx.resources.destroy(ctx, .image, tid);
         const timg = ctx.resources.get(.image, tid);
         const tstore = try t.heap.image(ctx, .storage, timg.handle, timg.format);
         defer t.heap.release(tstore);
         const tsampled = try t.heap.image(ctx, .sampled, timg.handle, timg.format);
+        errdefer t.heap.release(tsampled);
 
         const cmd = try rec.begin(ctx);
         if (fresh) ctx.resources.get(.image, sc.id).initBarrier(cmd, gpu.Scope.compute_write);
@@ -184,8 +188,12 @@ fn work(t: *Thumbnails) !void {
         cmd.dispatch((tw + 15) / 16, (th + 7) / 8, 1);
         // Ready for sampling by anyone (the UI draws on the main queue).
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.fragment_sample);
-        try rec.wait(ctx, try rec.submit(ctx, &.{sync.wait}, &.{sync.signal}));
+        const point = rec.submit(ctx, &.{sync.wait}, &.{sync.signal}) catch |e| {
+            conv.abandon(f);
+            return e;
+        };
         conv.submitted(f);
+        try rec.wait(ctx, point);
         slot.id = tid;
         slot.thumb = .{ .sampled = tsampled, .pts = f.pts_ns, .size = .{ tw, th } };
         slot.ready.store(true, .release);

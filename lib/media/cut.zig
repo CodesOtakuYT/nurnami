@@ -17,6 +17,7 @@
 //! scaling or conversion here); the output carries the first's stream parameters,
 //! with each span's parameter sets in band at its start (MKV).
 const std = @import("std");
+const sys = @import("sys");
 const c = @import("c");
 const gpu = @import("gpu");
 const container = @import("container");
@@ -154,8 +155,8 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
         const roles = try gpa.alloc(Role, gops.items.len);
         defer gpa.free(roles);
         for (gops.items, roles) |g, *r| {
-            const lo = c.av_rescale_q(g.min_pts, vtb, ns);
-            const hi = c.av_rescale_q(g.max_pts, vtb, ns);
+            const lo = src.toNs(vi, g.min_pts);
+            const hi = src.toNs(vi, g.max_pts);
             r.* = if (hi < sp.in or lo >= sp.out) .skip else if (lo >= sp.in and hi < sp.out) .copy else .re;
         }
         var changed = true;
@@ -186,8 +187,8 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
         // The decisions, in output time (each GOP clipped to the span).
         if (o.gop) |cb| for (gops.items, roles) |g, r| {
             if (r != .copy and r != .re) continue;
-            const lo = @max(sp.in, c.av_rescale_q(g.min_pts, vtb, ns));
-            const hi = @min(sp.out, c.av_rescale_q(g.max_pts, vtb, ns) + frameNs(src.fmt.streams[vi].*.avg_frame_rate));
+            const lo = @max(sp.in, src.toNs(vi, g.min_pts));
+            const hi = @min(sp.out, src.toNs(vi, g.max_pts) + frameNs(src.fmt.streams[vi].*.avg_frame_rate));
             if (hi > lo) cb.f(cb.ctx, at_ns + (lo - sp.in), at_ns + (hi - sp.in), r == .re);
         };
         var first_needed: ?usize = null;
@@ -206,7 +207,8 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
         };
         const fi = first_needed orelse return error.EmptySpan;
 
-        const shift_ns = at_ns - sp.in;
+        // Source stream time → output time (the output starts at 0).
+        const shift_ns = at_ns - sp.in - src.origin_ns;
         const v_shift = c.av_rescale_q(shift_ns, ns, vtb);
         const a_shift: i64 = if (ai) |x| c.av_rescale_q(shift_ns, ns, src.stream(x).time_base) else 0;
 
@@ -241,16 +243,15 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
         defer seg.freeRing();
 
         // From the first needed GOP's keyframe (the demuxer lands at or before it).
-        try src.seek(vi, c.av_rescale_q(gops.items[fi].kf_pts, vtb, ns));
+        try src.seek(vi, src.toNs(vi, gops.items[fi].kf_pts));
         var cur: ?usize = null; // GOP of the current video packet
         var video_done = false;
         const audio_until = sp.out + 500 * std.time.ns_per_ms; // audio interleaves late
         while (try src.read(pkt)) {
             const si: u32 = @intCast(pkt.stream_index);
             if (ai != null and si == ai.?) {
-                const atb = src.stream(si).time_base;
                 if (pkt.pts == c.AV_NOPTS_VALUE) continue;
-                const t = c.av_rescale_q(pkt.pts, atb, ns);
+                const t = src.toNs(si, pkt.pts);
                 if (t >= sp.in and t < sp.out) {
                     pkt.pts += a_shift;
                     if (pkt.dts != c.AV_NOPTS_VALUE) pkt.dts += a_shift;
@@ -363,7 +364,7 @@ pub const Job = struct {
     heap: *gpu.Heap,
     spans: []Span,
     out: []u8,
-    thread: std.Thread = undefined,
+    thread: sys.thread.Thread = undefined,
     done_spans: std.atomic.Value(usize) = .init(0),
     finished: std.atomic.Value(bool) = .init(false),
     result: anyerror!Stats = error.NotFinished,
@@ -381,13 +382,16 @@ pub const Job = struct {
             d.* = .{ .path = try gpa.dupe(u8, x.path), .in = x.in, .out = x.out };
             made += 1;
         }
-        j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .spans = copy, .out = try gpa.dupe(u8, out) };
-        j.thread = try std.Thread.spawn(.{}, run, .{j});
+        const out_copy = try gpa.dupe(u8, out);
+        errdefer gpa.free(out_copy);
+        j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .spans = copy, .out = out_copy };
+        j.thread = try sys.thread.spawn("cut", run, .{j});
         return j;
     }
 
     /// 0 … 1 (by spans).
     pub fn progress(j: *const Job) f32 {
+        if (j.spans.len == 0) return 1;
         return @as(f32, @floatFromInt(j.done_spans.load(.acquire))) / @as(f32, @floatFromInt(j.spans.len));
     }
 

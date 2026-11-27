@@ -103,7 +103,9 @@ pub fn update(q: *FrameQueue, target: i64, culled: *std.ArrayList(u32), gpa: std
 
     // EOF: hold the last frame for one frame duration, then stop.
     if (q.len == 1 and q.finished) {
-        if (q.fps_ns == 0 or target < first.pts + q.fps_ns) return .{ .ok, single(first) };
+        // Unknown frame rate (a one-frame stream): held for a vsync instead.
+        const hold = if (q.fps_ns > 0) q.fps_ns else q.vsync_ns;
+        if (hold == 0 or target < first.pts + hold) return .{ .ok, single(first) };
         try culled.append(gpa, first.id);
         q.len = 0;
         return .{ .eof, .{} };
@@ -223,6 +225,22 @@ test "eof holds the last frame one frame duration, then reports eof" {
     try std.testing.expectEqual(@as(u32, 1), m1.ids[0]);
     const st2, _ = try q.update(2 * f + 10, &culled, gpa);
     try std.testing.expectEqual(Status.eof, st2);
+}
+
+test "a one-frame stream (no frame rate) shows its frame, then reports eof" {
+    const gpa = std.testing.allocator;
+    var culled: std.ArrayList(u32) = .empty;
+    defer culled.deinit(gpa);
+    var q: FrameQueue = .{};
+    _ = q.push(.{ .pts = 0, .id = 7 });
+    q.finish();
+    const v: i64 = 16_666_667;
+    const st0, const m0 = try q.update(0, &culled, gpa);
+    try std.testing.expectEqual(Status.ok, st0);
+    try std.testing.expectEqual(@as(u32, 7), m0.ids[0]);
+    _ = try q.update(v / 2, &culled, gpa);
+    const st, _ = try q.update(v / 2 + v, &culled, gpa);
+    try std.testing.expectEqual(Status.eof, st);
 }
 
 test "update on an empty queue (after a seek reset) is safe" {

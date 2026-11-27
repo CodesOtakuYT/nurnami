@@ -9,6 +9,7 @@
 //! on the GPU (`recordDraw`, wave_draw.comp) — nothing comes back to the CPU.
 const GpuAudio = @This();
 const std = @import("std");
+const sys = @import("sys");
 const gpu = @import("gpu");
 const spirv = @import("spirv");
 const AudioDecoder = @import("AudioDecoder.zig");
@@ -35,7 +36,7 @@ buckets: usize,
 /// Frames decoded and peaks computed so far (`ready` buckets are final).
 frames: std.atomic.Value(u64) = .init(0),
 ready: std.atomic.Value(usize) = .init(0),
-thread: std.Thread = undefined,
+thread: sys.thread.Thread = undefined,
 stop: std.atomic.Value(bool) = .init(false),
 finished: std.atomic.Value(bool) = .init(false),
 result: anyerror!void = {},
@@ -62,7 +63,7 @@ pub fn start(gpa: std.mem.Allocator, ctx: *const gpu.Context, path: []const u8, 
     errdefer ctx.resources.destroy(ctx, .buffer, peaks);
     a.* = .{ .gpa = gpa, .ctx = ctx, .path = try gpa.dupe(u8, path), .samples = samples, .kept = kept, .kept_bytes = if (kept) bytes else 0, .peaks = peaks, .buckets = buckets };
     errdefer gpa.free(a.path);
-    a.thread = try std.Thread.spawn(.{}, run, .{a});
+    a.thread = try sys.thread.spawn("gpu audio", run, .{a});
     return a;
 }
 

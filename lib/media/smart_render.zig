@@ -121,14 +121,9 @@ pub fn smartRender(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, in_pat
     // run's in-band sets reuse the same ids).
     var frm = try nal.framing(gpa, if (codec == .h264) .h264 else .hevc, if (vst.params.extradata) |e| e[0..@intCast(vst.params.extradata_size)] else &.{});
     defer frm.deinit(gpa);
-    const toNs = struct {
-        fn f(t: i64, base: c.AVRational) i64 {
-            return c.av_rescale_q(t, base, container.Demux.ns_base);
-        }
-    }.f;
     const re = try gpa.alloc(bool, gops.items.len);
     defer gpa.free(re);
-    for (gops.items, re) |g, *r| r.* = o.overlay.drawnIn(o.overlay.ctx, toNs(g.min_pts, tb), toNs(g.max_pts, tb));
+    for (gops.items, re) |g, *r| r.* = o.overlay.drawnIn(o.overlay.ctx, src.toNs(vi, g.min_pts), src.toNs(vi, g.max_pts));
     var changed = true;
     while (changed) {
         changed = false;
@@ -313,6 +308,7 @@ pub const Segment = struct {
     const Slot = struct { id: gpu.ImageId, image: *const gpu.Image, storage: gpu.Heap.Index, done: u64, size: [2]u32 };
 
     pub fn start(s: *Segment, reorder: i64) !void {
+        try Encoder.checkSource(s.params);
         s.reorder = reorder;
         if (s.dec) |d| d.reset();
         s.enc = try Encoder.open(s.gpa, s.dev, .{
@@ -385,19 +381,17 @@ pub const Segment = struct {
 
     fn frame(s: *Segment, f: Decoder.Frame) !void {
         const enc = s.enc.?;
-        if (s.keep) |k| {
-            const raw = if (f.av.pts != c.AV_NOPTS_VALUE) f.av.pts else f.av.best_effort_timestamp;
-            const t = c.av_rescale_q(raw, s.tb, container.Demux.ns_base);
-            if (t < k[0] or t >= k[1]) return; // reference only
-        }
+        if (s.keep) |k| if (f.pts_ns < k[0] or f.pts_ns >= k[1]) return; // reference only
         const slot = try s.slotFor(f);
         // The encoder must be done reading this image (the ring's previous use).
         try enc.timeline().wait(s.ctx, slot.done);
         const cmd = try s.rec.begin(s.ctx);
         s.heap.bind(cmd);
         const sync = try s.conv.record(cmd, s.heap, f, slot.storage);
+        var locked = true; // until `submitted`
+        errdefer if (locked) s.conv.abandon(f);
         const raw = if (f.av.pts != c.AV_NOPTS_VALUE) f.av.pts else f.av.best_effort_timestamp;
-        const pts_ns = c.av_rescale_q(raw, s.tb, container.Demux.ns_base);
+        const pts_ns = f.pts_ns;
         if (s.overlay) |ov| if (ov.drawnIn(ov.ctx, pts_ns, pts_ns)) {
             const rw: gpu.Scope = .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_storage_read = true, .shader_storage_write = true } };
             gpu.barrier(cmd, gpu.Scope.compute_write, rw);
@@ -406,6 +400,7 @@ pub const Segment = struct {
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
         const value = try s.rec.submit(s.ctx, &.{sync.wait}, &.{sync.signal});
         s.conv.submitted(f);
+        locked = false;
         slot.done = try enc.encodeImage(slot.image, .{ .semaphore = s.rec.timeline.semaphore, .value = value, .stage_mask = .{ .compute_shader = true }, .device_index = 0 }, raw + s.shift);
         s.stats.frames_encoded += 1;
     }

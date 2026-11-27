@@ -17,18 +17,36 @@ pub const Chunk = struct {
     pts_ns: i64,
 };
 
+/// What the resampler was configured for (decoded frames may change it mid-stream).
+/// (The layout's own fields, not the struct: a custom layout's map belongs to its frame.)
+const Input = struct {
+    format: c_int,
+    rate: c_int,
+    order: c_uint,
+    channels: c_int,
+    mask: u64,
+
+    fn of(format: c_int, rate: c_int, layout: *const c.AVChannelLayout) Input {
+        return .{ .format = format, .rate = rate, .order = @intCast(layout.order), .channels = layout.nb_channels, .mask = if (layout.order == c.AV_CHANNEL_ORDER_NATIVE) layout.u.mask else 0 };
+    }
+};
+
 gpa: std.mem.Allocator,
 /// Packets come from here (CPU, container lib); we decode one stream of them.
 demux: *Demux,
 stream: c_int,
 codec: *c.AVCodecContext,
 swr: *c.SwrContext,
+input: Input,
 packet: *c.AVPacket,
 frame: *c.AVFrame,
 out: Output,
-time_base: c.AVRational,
 buf: std.ArrayList(f32) = .empty,
 eof_sent: bool = false,
+/// The resampler's buffered tail was emitted (end of stream reached).
+drained: bool = false,
+/// ns just after the last chunk handed out (where the resampler's tail starts).
+end_ns: i64 = 0,
 
 /// `track`: the container stream index to decode (null = the container's best
 /// audio stream).
@@ -45,20 +63,19 @@ pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output, track: ?u32) 
     demux.only(@intCast(stream));
     const st = fmt.*.streams[@intCast(stream)];
     const dec = c.avcodec_find_decoder(st.*.codecpar.*.codec_id) orelse return error.NoDecoder;
-    const codec = c.avcodec_alloc_context3(dec);
+    var codec: [*c]c.AVCodecContext = c.avcodec_alloc_context3(dec) orelse return error.OutOfMemory;
+    errdefer c.avcodec_free_context(&codec);
     r = c.avcodec_parameters_to_context(codec, st.*.codecpar);
     if (r < 0) return averr("avcodec_parameters_to_context", r);
     codec.*.pkt_timebase = st.*.time_base;
     r = c.avcodec_open2(codec, dec, null);
     if (r < 0) return averr("avcodec_open2", r);
 
-    var out_layout: c.AVChannelLayout = undefined;
-    c.av_channel_layout_default(&out_layout, @intCast(out.channels));
-    var swr: ?*c.SwrContext = null;
-    r = c.swr_alloc_set_opts2(&swr, &out_layout, @import("formats").f32_interleaved.av, @intCast(out.rate), &codec.*.ch_layout, codec.*.sample_fmt, codec.*.sample_rate, 0, null);
-    if (r < 0) return averr("swr_alloc_set_opts2", r);
-    r = c.swr_init(swr);
-    if (r < 0) return averr("swr_init", r);
+    var swr: ?*c.SwrContext = try resampler(out, codec.*.sample_fmt, codec.*.sample_rate, &codec.*.ch_layout);
+    errdefer c.swr_free(&swr);
+    var packet: [*c]c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
+    errdefer c.av_packet_free(&packet);
+    const frame = c.av_frame_alloc() orelse return error.OutOfMemory;
 
     self.* = .{
         .gpa = gpa,
@@ -66,12 +83,25 @@ pub fn open(gpa: std.mem.Allocator, path: []const u8, out: Output, track: ?u32) 
         .stream = stream,
         .codec = codec,
         .swr = swr.?,
-        .packet = c.av_packet_alloc(),
-        .frame = c.av_frame_alloc(),
+        .input = .of(codec.*.sample_fmt, codec.*.sample_rate, &codec.*.ch_layout),
+        .packet = packet,
+        .frame = frame,
         .out = out,
-        .time_base = st.*.time_base,
     };
     return self;
+}
+
+/// A resampler from the given input to interleaved f32 at `out`.
+fn resampler(out: Output, format: c_int, rate: c_int, layout: *const c.AVChannelLayout) !*c.SwrContext {
+    var out_layout: c.AVChannelLayout = undefined;
+    c.av_channel_layout_default(&out_layout, @intCast(out.channels));
+    var swr: ?*c.SwrContext = null;
+    var r = c.swr_alloc_set_opts2(&swr, &out_layout, @import("formats").f32_interleaved.av, @intCast(out.rate), layout, format, rate, 0, null);
+    if (r < 0) return averr("swr_alloc_set_opts2", r);
+    errdefer c.swr_free(&swr);
+    r = c.swr_init(swr);
+    if (r < 0) return averr("swr_init", r);
+    return swr.?;
 }
 
 pub fn close(self: *AudioDecoder) void {
@@ -99,44 +129,62 @@ pub fn seek(self: *AudioDecoder, ns: i64) !void {
     try self.demux.seek(@intCast(self.stream), ns);
     c.avcodec_flush_buffers(self.codec);
     self.eof_sent = false;
-    self.resetResampler();
-}
-
-/// Drop samples the resampler holds from before a seek/rewind.
-fn resetResampler(self: *AudioDecoder) void {
+    self.drained = false;
+    // Drop samples the resampler holds from before the seek.
     c.swr_close(self.swr);
-    _ = c.swr_init(self.swr);
+    const r = c.swr_init(self.swr);
+    if (r < 0) return averr("swr_init", r);
 }
 
-pub fn rewind(self: *AudioDecoder) !void {
-    try self.demux.seek(@intCast(self.stream), 0);
-    c.avcodec_flush_buffers(self.codec);
-    self.eof_sent = false;
-    self.resetResampler();
-}
-
-/// Next chunk of converted audio, or null at end of stream.
+/// Next chunk of converted audio, or null at end of stream (after the
+/// resampler's buffered tail).
 pub fn next(self: *AudioDecoder) !?Chunk {
     while (true) {
         const r = c.avcodec_receive_frame(self.codec, self.frame);
         if (r == 0) {
             defer c.av_frame_unref(self.frame);
-            const max_out = c.swr_get_out_samples(self.swr, self.frame.*.nb_samples);
-            try self.buf.resize(self.gpa, @as(usize, @intCast(max_out)) * self.out.channels);
-            var out_ptr: [*c]u8 = @ptrCast(self.buf.items.ptr);
-            const n = c.swr_convert(self.swr, &out_ptr, max_out, @ptrCast(&self.frame.*.extended_data[0]), self.frame.*.nb_samples);
-            if (n < 0) return averr("swr_convert", n);
-            const pts = if (self.frame.*.pts == c.AV_NOPTS_VALUE) self.frame.*.best_effort_timestamp else self.frame.*.pts;
-            return .{
-                .samples = self.buf.items[0 .. @as(usize, @intCast(n)) * self.out.channels],
-                .frames = @intCast(n),
-                .pts_ns = c.av_rescale_q(pts, self.time_base, .{ .num = 1, .den = 1_000_000_000 }),
-            };
+            const f = self.frame;
+            const in: Input = .of(f.format, f.sample_rate, &f.ch_layout);
+            if (!std.meta.eql(in, self.input)) {
+                // Mid-stream layout/rate/format change: a resampler for the new input.
+                const swr = try resampler(self.out, f.format, f.sample_rate, &f.ch_layout);
+                var old: ?*c.SwrContext = self.swr;
+                c.swr_free(&old);
+                self.swr = swr;
+                self.input = in;
+            }
+            const raw = if (self.frame.*.pts == c.AV_NOPTS_VALUE) self.frame.*.best_effort_timestamp else self.frame.*.pts;
+            // The first output sample is the oldest one the resampler still holds.
+            const delay_ns = c.swr_get_delay(self.swr, std.time.ns_per_s);
+            const pts_ns = self.demux.toNs(@intCast(self.stream), raw) - delay_ns;
+            return try self.convert(@ptrCast(&self.frame.*.extended_data[0]), self.frame.*.nb_samples, pts_ns);
         }
-        if (r == c.AVERROR_EOF) return null;
+        if (r == c.AVERROR_EOF) {
+            if (self.drained) return null;
+            self.drained = true;
+            // The resampler's tail (rate conversion keeps a filter's worth).
+            const tail = try self.convert(null, 0, self.end_ns);
+            return if (tail.frames > 0) tail else null;
+        }
         if (r != c.AVERROR(c.EAGAIN)) return averr("avcodec_receive_frame", r);
         try self.feed();
     }
+}
+
+/// Resample `in` (null: flush) into `buf`.
+fn convert(self: *AudioDecoder, in: [*c]const [*c]const u8, n_in: c_int, pts_ns: i64) !Chunk {
+    const max_out = c.swr_get_out_samples(self.swr, n_in);
+    if (max_out < 0) return averr("swr_get_out_samples", max_out);
+    try self.buf.resize(self.gpa, @as(usize, @intCast(max_out)) * self.out.channels);
+    var out_ptr: [*c]u8 = @ptrCast(self.buf.items.ptr);
+    const n = c.swr_convert(self.swr, &out_ptr, max_out, in, n_in);
+    if (n < 0) return averr("swr_convert", n);
+    self.end_ns = pts_ns + @divTrunc(@as(i64, n) * std.time.ns_per_s, self.out.rate);
+    return .{
+        .samples = self.buf.items[0 .. @as(usize, @intCast(n)) * self.out.channels],
+        .frames = @intCast(n),
+        .pts_ns = pts_ns,
+    };
 }
 
 fn feed(self: *AudioDecoder) !void {

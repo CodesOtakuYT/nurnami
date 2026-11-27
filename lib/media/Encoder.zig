@@ -19,6 +19,7 @@ const Device = @import("Device.zig");
 const Decoder = @import("Decoder.zig");
 const Frames = @import("Frames.zig");
 const Output = @import("Output.zig");
+const av_color = @import("av_color.zig");
 const averr = @import("container").averr;
 const vk = gpu.vk;
 
@@ -76,6 +77,9 @@ params: *c.AVCodecParameters,
 frames_in: u64 = 0,
 signal: Signal,
 rgb: ?Rgb = null,
+/// Tagged with a source's own colour (`Options.tags_from`): `encode` (plane copies)
+/// is only valid then.
+copies_source: bool,
 
 pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
     const self = try gpa.create(Encoder);
@@ -130,16 +134,23 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
         _ = c.av_opt_set(codec.*.priv_data, "rc_mode", "cqp", 0);
     }
 
+    var frames_ref: [*c]c.AVBufferRef = c.av_hwframe_ctx_alloc(device.hw) orelse return error.OutOfMemory;
+    errdefer c.av_buffer_unref(&frames_ref);
+    var rec = try gpu.Recorder.init(device.ctx, gpa, device.ctx.main);
+    errdefer rec.deinit(device.ctx);
+    var params: [*c]c.AVCodecParameters = c.avcodec_parameters_alloc() orelse return error.OutOfMemory;
+    errdefer c.avcodec_parameters_free(&params);
     self.* = .{
         .gpa = gpa,
         .ctx = device.ctx,
         .codec = codec,
         .out = .{ .codec = codec },
-        .frames_ref = c.av_hwframe_ctx_alloc(device.hw) orelse return error.OutOfMemory,
-        .rec = try gpu.Recorder.init(device.ctx, gpa, device.ctx.main),
-        .params = c.avcodec_parameters_alloc() orelse return error.OutOfMemory,
+        .frames_ref = frames_ref,
+        .rec = rec,
+        .params = params,
         .signal = o.signal,
         .rgb = o.rgb,
+        .copies_source = o.tags_from != null,
     };
     // Source frames: ours (Frames), usable by any encode profile (video
     // maintenance 1), filled by transfer copies.
@@ -155,6 +166,13 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
         // Per-plane storage views for the RGB conversion.
         vkfc.usage |= c.VK_IMAGE_USAGE_STORAGE_BIT;
         vkfc.img_flags |= c.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | c.VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    }
+    errdefer {
+        for (self.pools.items) |p| {
+            var pool: ?*c.AVBufferPool = p;
+            c.av_buffer_pool_uninit(&pool);
+        }
+        self.pools.deinit(gpa);
     }
     try Frames.usePool(gpa, device.ctx, hwfc, &self.pools);
     var r = c.av_hwframe_ctx_init(self.frames_ref);
@@ -186,6 +204,7 @@ pub fn close(self: *Encoder) void {
 /// Encode a decoded frame: GPU copy into a source frame, then hand it to the
 /// encoder (its pts is the decoded frame's, in the decoder's time base).
 pub fn encode(self: *Encoder, src: Decoder.Frame) !void {
+    std.debug.assert(self.copies_source); // the source's planes: tagged as the source
     const dst: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
     defer {
         var f: [*c]c.AVFrame = dst;
@@ -217,12 +236,18 @@ pub fn encodeImage(self: *Encoder, src: *const gpu.Image, wait: ?vk.SemaphoreSub
     const fc: *c.AVHWFramesContext = @ptrCast(@alignCast(dst.hw_frames_ctx.*.data));
     const vkfc: *c.AVVulkanFramesContext = @ptrCast(@alignCast(fc.hwctx));
     vkfc.lock_frame.?(fc, d.vkf);
+    var locked = true; // until the submit is published below
+    errdefer if (locked) vkfc.unlock_frame.?(fc, d.vkf);
 
     // Views for this conversion; their slots are freed once the GPU is past it.
     const src_i = try heap.image(self.ctx, .sampled, src.handle, src.format);
+    var views_retired = false;
+    errdefer if (!views_retired) heap.release(src_i);
     const plane_fmt = gpu.ColorConvert.planeFormats(self.signal.yuv.depth);
     const y_i = try heap.plane(self.ctx, .storage, d.image.handle, plane_fmt[0], 0);
+    errdefer if (!views_retired) heap.release(y_i);
     const uv_i = try heap.plane(self.ctx, .storage, d.image.handle, plane_fmt[1], 1);
+    errdefer if (!views_retired) heap.release(uv_i);
 
     const cmd = try self.rec.begin(self.ctx);
     const range: vk.ImageSubresourceRange = .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 };
@@ -247,10 +272,12 @@ pub fn encodeImage(self: *Encoder, src: *const gpu.Image, wait: ?vk.SemaphoreSub
     const signal: vk.SemaphoreSubmitInfo = .{ .semaphore = d.sem.semaphore, .value = d.vkf.sem_value[0] + 1, .stage_mask = .{ .compute_shader = true }, .device_index = 0 };
     const value = try self.rec.submit(self.ctx, waits[0..nw], &.{signal});
     for ([_]gpu.Heap.Index{ src_i, y_i, uv_i }) |i| self.ctx.retire.after(&self.rec.timeline, value, .{ .heap_slot = .{ .heap = heap, .index = i } });
+    views_retired = true;
     d.vkf.sem_value[0] += 1;
     d.vkf.layout[0] = c.VK_IMAGE_LAYOUT_GENERAL;
     d.vkf.access[0] = c.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     vkfc.unlock_frame.?(fc, d.vkf);
+    locked = false;
 
     dst.pts = pts;
     try self.out.send(dst);
@@ -300,7 +327,7 @@ fn copy(self: *Encoder, src: Decoder.Frame, dst_av: *c.AVFrame) !void {
     const h: u32 = @intCast(dst_av.height);
     const regions = [_]vk.ImageCopy{
         .{ .src_subresource = plane(.{ .plane_0 = true }), .src_offset = .{ .x = 0, .y = 0, .z = 0 }, .dst_subresource = plane(.{ .plane_0 = true }), .dst_offset = .{ .x = 0, .y = 0, .z = 0 }, .extent = .{ .width = w, .height = h, .depth = 1 } },
-        .{ .src_subresource = plane(.{ .plane_1 = true }), .src_offset = .{ .x = 0, .y = 0, .z = 0 }, .dst_subresource = plane(.{ .plane_1 = true }), .dst_offset = .{ .x = 0, .y = 0, .z = 0 }, .extent = .{ .width = w / 2, .height = h / 2, .depth = 1 } },
+        .{ .src_subresource = plane(.{ .plane_1 = true }), .src_offset = .{ .x = 0, .y = 0, .z = 0 }, .dst_subresource = plane(.{ .plane_1 = true }), .dst_offset = .{ .x = 0, .y = 0, .z = 0 }, .extent = .{ .width = (w + 1) / 2, .height = (h + 1) / 2, .depth = 1 } },
     };
     cmd.copyImage(s.image.handle, gpu.Image.layout, d.image.handle, gpu.Image.layout, &regions);
     const waits = [_]vk.SemaphoreSubmitInfo{
@@ -323,31 +350,32 @@ fn plane(aspect: vk.ImageAspectFlags) vk.ImageSubresourceLayers {
     return .{ .aspect_mask = aspect, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
 }
 
-/// The signal a stream carries, from its codec parameters (unspecified → BT.709 SDR).
+/// The signal a stream carries, from its codec parameters, with the decoder's
+/// defaults for unspecified tags (`av_color`): the maths for converting into it.
+/// Several tags collapse into one model value (every SDR curve is `gamma22`), so
+/// a stream holding the source's planes is tagged from the source (`tags_from`),
+/// never from this.
 pub fn signalOf(p: *const c.AVCodecParameters) Encoder.Signal {
     const desc = c.av_pix_fmt_desc_get(p.format);
     return .{
         .yuv = .{
-            .matrix = switch (p.color_space) {
-                c.AVCOL_SPC_BT2020_NCL, c.AVCOL_SPC_BT2020_CL => .bt2020,
-                c.AVCOL_SPC_SMPTE170M, c.AVCOL_SPC_BT470BG => .bt601,
-                else => .bt709,
-            },
-            .range = if (p.color_range == c.AVCOL_RANGE_JPEG) .full else .limited,
+            .matrix = av_color.matrix(p.color_space, p.height),
+            .range = av_color.range(p.color_range),
             .depth = if (desc != null and desc.*.comp[0].depth > 8) 10 else 8,
         },
-        .transfer = switch (p.color_trc) {
-            c.AVCOL_TRC_SMPTE2084 => .pq,
-            c.AVCOL_TRC_ARIB_STD_B67 => .hlg,
-            c.AVCOL_TRC_LINEAR => .linear,
-            else => .gamma22,
-        },
-        .primaries = switch (p.color_primaries) {
-            c.AVCOL_PRI_BT2020 => .bt2020,
-            c.AVCOL_PRI_SMPTE432 => .display_p3,
-            c.AVCOL_PRI_BT470BG => .bt601_625,
-            c.AVCOL_PRI_SMPTE170M => .bt601_525,
-            else => .bt709,
-        },
+        .transfer = av_color.transfer(p.color_trc),
+        .primaries = av_color.primaries(p.color_primaries, p.height),
     };
+}
+
+/// A source the encoder can take planes or conversions from: 4:2:0 Y'CbCr at 8
+/// or 10 bits (its frames are NV12 / P010). Anything else fails here, at the
+/// start, instead of recording an invalid copy.
+pub fn checkSource(p: *const c.AVCodecParameters) !void {
+    const desc = c.av_pix_fmt_desc_get(p.format) orelse return error.UnsupportedPixelFormat;
+    const depth = desc.*.comp[0].depth;
+    if (desc.*.log2_chroma_w != 1 or desc.*.log2_chroma_h != 1 or desc.*.nb_components != 3 or (depth != 8 and depth != 10)) {
+        std.log.scoped(.media).err("encoder source {s}: only 4:2:0 at 8 or 10 bits", .{std.mem.span(desc.*.name)});
+        return error.UnsupportedPixelFormat;
+    }
 }

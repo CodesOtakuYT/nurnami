@@ -191,6 +191,10 @@ pub fn build(b: *std.Build) void {
         // Video + audio (1 kHz tone, AAC 48 kHz stereo), 2 s: A/V sync tests.
         const av = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000", "-t", "2", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-ar", "48000" });
         opts.addOptionPath("av", av.addOutputFileArg("av.mkv"));
+        // MPEG-TS: timestamps start at ~1.4 s (the muxer's default offset), audio a
+        // little before video — times must still read as ns from the file's start.
+        const ts = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000", "-t", "2", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", "30", "-c:a", "aac", "-ac", "2", "-ar", "48000" });
+        opts.addOptionPath("ts_offset", ts.addOutputFileArg("offset.ts"));
         // 60 fps, a still aperiodic texture (blurred noise, made once and repeated:
         // a periodic pattern lets a wrong vector match a whole period away) in
         // colour, scrolling diagonally (≈ −3.2, −1.8 px/frame: content moves up-left),

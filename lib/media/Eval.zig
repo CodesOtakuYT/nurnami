@@ -118,8 +118,12 @@ pub fn run(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, path: []const 
         var cmd = try rec.begin(ctx);
         heap.bind(cmd);
         const sync = try conv.record(cmd, heap, f, slot.storage);
-        try rec.wait(ctx, try rec.submit(ctx, &.{sync.wait}, &.{sync.signal}));
+        const done = rec.submit(ctx, &.{sync.wait}, &.{sync.signal}) catch |e| {
+            conv.abandon(f);
+            return e;
+        };
         conv.submitted(f);
+        try rec.wait(ctx, done);
         if (i % o.step != 0) continue;
 
         // A kept frame: motion against the previous kept one, then the interval.

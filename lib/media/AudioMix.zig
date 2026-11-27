@@ -52,6 +52,7 @@ pub fn addLane(m: *AudioMix, paths: []const []const u8, list: EditList, looping:
     const first = try AudioDecoder.open(m.gpa, paths[0], m.out, null);
     errdefer first.close();
     l.* = .{ .first = first, .play = try AudioPlayback.initFiles(m.gpa, first, paths, list, looping) };
+    errdefer l.play.deinit();
     try m.lanes.append(m.gpa, l);
     return l;
 }
