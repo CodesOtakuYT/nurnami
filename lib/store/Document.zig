@@ -6,13 +6,17 @@
 //!     atomically (a temporary file renamed over the old one);
 //!   * dirty tracking against the app's change counter (`version`), the title
 //!     ("name — app", a "•" when unsaved);
-//!   * autosave: while unsaved, every `autosave_ns` its bytes go to a recovery
-//!     file in the app's state directory; a clean exit (or a save) removes it, so
-//!     one found at start-up is work a crash would have lost (`recovered`);
+//!   * autosave: while unsaved, every `autosave_ns` its bytes go to this run's
+//!     recovery file in the app's state directory (recovery-<pid>.<ext>: two
+//!     runs never share one); a clean exit (or a save) removes it, so one found
+//!     at start-up whose run is gone is work a crash would have lost
+//!     (`recovered`, never written over: autosave writes this run's own);
 //!   * recent documents (most recent first), kept in the state directory.
 //!
 //! State machine of the dialogs: idle ──open/saveAs──► asking ──chosen──► idle
-//! (the load / write done), cancelled ──► idle.
+//! (the load / write done), cancelled ──► idle. An action waiting on a save
+//! (`after_save`: "Save" answered to quit / new / open) belongs to that save:
+//! done when it succeeded, dropped when it was cancelled or failed.
 const Document = @This();
 const std = @import("std");
 const portal = @import("portal");
@@ -85,11 +89,29 @@ const max_recent = 12;
 
 pub fn init(gpa: std.mem.Allocator, chooser: ?Chooser, files: Files, kind: Kind, codec: Codec) !Document {
     var d: Document = .{ .chooser = chooser, .files = files, .gpa = gpa, .kind = kind, .codec = codec, .saved_version = codec.version(codec.ctx), .autosaved_version = codec.version(codec.ctx) };
-    d.loadRecent() catch {};
-    // A recovery file left behind: a run that didn't finish cleanly.
-    const rec = try d.recoveryPath();
-    if (files.exists(rec)) d.recovered = rec else gpa.free(rec);
+    d.loadRecent() catch |e| log.warn("recent: {t}", .{e});
+    // A recovery file left behind by a run that's gone: one that didn't finish
+    // cleanly (another one running keeps its own).
+    const found = try files.stateFiles(gpa, "recovery", kind.extension);
+    defer {
+        for (found) |p| gpa.free(p);
+        gpa.free(found);
+    }
+    for (found) |p| if (d.recovered == null and !runAlive(files, p)) {
+        d.recovered = try gpa.dupe(u8, p);
+    };
     return d;
+}
+
+/// The run a recovery file belongs to is still going ("recovery-<pid>.<ext>";
+/// an older "recovery.<ext>": none).
+fn runAlive(files: Files, path: []const u8) bool {
+    const name = std.fs.path.stem(path);
+    const dash = std.mem.indexOfScalar(u8, name, '-') orelse return false;
+    const pid = std.fmt.parseInt(i32, name[dash + 1 ..], 10) catch return false;
+    if (pid == std.os.linux.getpid()) return true; // ours
+    var buf: [32]u8 = undefined;
+    return files.exists(std.fmt.bufPrint(&buf, "/proc/{d}", .{pid}) catch return false);
 }
 
 /// A clean exit: no recovery needed.
@@ -165,13 +187,17 @@ pub fn answer(d: *Document, ans: Answer) !void {
         .cancel => {},
         .discard => try d.perform(a),
         .save => {
-            d.after_save = a;
-            // Saved where it lives right away; else once the dialog chose where.
+            // Saved where it lives right away; else once the dialog chose where
+            // (the action waits on that save, and goes with it if it doesn't
+            // happen).
             if (d.path != null) {
                 try d.save();
-                d.after_save = null;
                 try d.perform(a);
-            } else try d.saveAs();
+            } else {
+                d.after_save = a;
+                errdefer d.after_save = null;
+                try d.saveAs();
+            }
         },
     }
 }
@@ -202,13 +228,19 @@ pub fn openPath(d: *Document, path: []const u8) !void {
     d.event(.{ .opened = path });
 }
 
-/// The recovered work instead of what's open (it stays unsaved: "Save" asks where).
+/// The recovered work instead of what's open: unsaved, and no longer where the
+/// open document lives ("Save" asks where). It becomes this run's to recover.
 pub fn restoreRecovered(d: *Document) !void {
     const p = d.recovered orelse return;
     const bytes = try d.files.read(d.gpa, p, 512 << 20);
     defer d.gpa.free(bytes);
     try d.codec.load(d.codec.ctx, bytes, p);
     d.saved_version = d.codec.version(d.codec.ctx) -% 1; // unsaved
+    if (d.path) |old| d.gpa.free(old);
+    d.path = null;
+    // Kept as this run's recovery (written first), the left-over file goes.
+    try d.autosave();
+    d.files.delete(p);
     d.gpa.free(p);
     d.recovered = null;
 }
@@ -223,6 +255,10 @@ pub fn discardRecovered(d: *Document) void {
 /// Per app frame: finished dialogs acted on; autosave when due.
 pub fn tick(d: *Document) void {
     if (d.dialog) |c| if (c.done()) {
+        // The action waiting on this dialog's save: done below if it saved;
+        // dropped otherwise (cancelled, failed).
+        const then = d.after_save;
+        d.after_save = null;
         defer {
             c.deinit();
             d.dialog = null;
@@ -240,8 +276,7 @@ pub fn tick(d: *Document) void {
                         d.writeTo(w) catch |e| d.event(.{ .failed = e });
                     } else |e| d.event(.{ .failed = e });
                     // Saved for an action waiting on it: do it now.
-                    if (d.after_save) |a| if (!d.dirty()) {
-                        d.after_save = null;
+                    if (then) |a| if (!d.dirty()) {
                         d.perform(a) catch |e| d.event(.{ .failed = e });
                     };
                 },
@@ -277,16 +312,18 @@ fn autosave(d: *Document) !void {
     try d.files.writeAtomic(p, bytes);
 }
 
+/// This run's recovery file goes (a previous run's stays until restored or
+/// discarded: it's another file).
 fn dropRecovery(d: *Document) void {
-    const p = d.recoveryPath() catch return;
+    const p = d.recoveryPath() catch |e| return log.warn("recovery: {t}", .{e});
     defer d.gpa.free(p);
-    // The recovered file of a previous run stays until restored or discarded.
-    if (d.recovered) |r| if (std.mem.eql(u8, r, p)) return;
     d.files.delete(p);
 }
 
+/// This run's recovery file: recovery-<pid>.<ext>.
 fn recoveryPath(d: *const Document) ![]u8 {
-    return d.files.statePath(d.gpa, d.kind.extension, "recovery");
+    var buf: [32]u8 = undefined;
+    return d.files.statePath(d.gpa, d.kind.extension, try std.fmt.bufPrint(&buf, "recovery-{d}", .{std.os.linux.getpid()}));
 }
 
 fn setPath(d: *Document, path: []const u8) !void {
@@ -405,4 +442,71 @@ test "document: save, dirty, reopen, recent, autosave recovery" {
         try std.testing.expectEqualStrings("hello", m.text.items);
         try std.testing.expect(!d.dirty());
     }
+}
+
+const TestModel = struct {
+    version: u64 = 0,
+    fn saveFn(_: *anyopaque, a: std.mem.Allocator, _: []const u8) anyerror![]u8 {
+        return a.dupe(u8, "now");
+    }
+    fn loadFn(ctx: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        const m: *@This() = @ptrCast(@alignCast(ctx));
+        m.version += 1;
+    }
+    fn ver(ctx: *anyopaque) u64 {
+        const m: *@This() = @ptrCast(@alignCast(ctx));
+        return m.version;
+    }
+    fn resetFn(ctx: *anyopaque) anyerror!void {
+        const m: *@This() = @ptrCast(@alignCast(ctx));
+        m.version += 1;
+    }
+    fn codec(m: *@This()) Codec {
+        return .{ .ctx = m, .save = saveFn, .load = loadFn, .version = ver, .reset = resetFn };
+    }
+};
+
+test "document: a save that doesn't happen drops the action waiting on it" {
+    const gpa = std.testing.allocator;
+    var t = try Files.Testing.init(gpa);
+    defer t.deinit(gpa);
+    var m: TestModel = .{};
+    var d = try init(gpa, null, t.files("doc-test"), .{ .noun = "Note", .extension = "note" }, m.codec());
+    defer d.deinit();
+    m.version += 1; // unsaved
+    try d.request(.quit);
+    try std.testing.expectEqual(@as(?Action, .quit), d.asking);
+    // "Save": no dialog to ask where (it fails): quitting isn't pending after.
+    try std.testing.expectError(error.NoDialogs, d.answer(.save));
+    try std.testing.expect(d.after_save == null);
+    try std.testing.expect(!d.quit_ok);
+}
+
+test "document: autosave never writes over a recovered file; another run's is left alone" {
+    const gpa = std.testing.allocator;
+    var t = try Files.Testing.init(gpa);
+    defer t.deinit(gpa);
+    const files = t.files("doc-test");
+    // A run that crashed (its process gone) left its work.
+    const left = try files.statePath(gpa, "note", "recovery-999999999");
+    defer gpa.free(left);
+    try files.writeAtomic(left, "lost work");
+    var m: TestModel = .{};
+    var d = try init(gpa, null, files, .{ .noun = "Note", .extension = "note" }, m.codec());
+    defer d.deinit();
+    try std.testing.expectEqualStrings(left, d.recovered.?);
+    // Edits before deciding: autosaved into this run's own file.
+    m.version += 1;
+    d.autosave_ns = 0;
+    d.tick();
+    const kept = try files.read(gpa, left, 100);
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("lost work", kept);
+    const own = try d.recoveryPath();
+    defer gpa.free(own);
+    try std.testing.expect(files.exists(own));
+    // Restored: it's ours now, unsaved, nowhere yet.
+    try d.restoreRecovered();
+    try std.testing.expect(d.path == null and d.dirty());
+    try std.testing.expect(!files.exists(left));
 }

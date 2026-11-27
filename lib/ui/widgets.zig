@@ -214,8 +214,10 @@ pub fn ink(u: *Ui, m: Modifier) InkResult {
 /// unique to it): a right press inside it opens `items` at the pointer.
 /// Returns the item picked (once). The menu itself is drawn by `contextLayer`
 /// (the shell's, over everything).
+/// Only for a press on it (or on an element inside it) as hit-tested: one on an
+/// overlay over it is the overlay's.
 pub fn contextMenu(u: *Ui, it: Ui.Interaction, id: u64, items: []const Ui.ContextItem) ?usize {
-    if (u.secondary_click) |p| if (it.rect.contains(p[0], p[1])) {
+    if (u.secondary_click) |p| if (it.rect.contains(p[0], p[1])) if (u.secondary_target) |hit| if (u.contains(it.id, hit)) {
         u.context = .{ .id = id, .at = p };
         u.secondary_click = null;
     };
@@ -253,7 +255,7 @@ pub fn contextLayer(u: *Ui) void {
     for (items, 0..) |it, i| {
         u.key(50000 + i);
         if (it.separator) {
-            u.spacer(Modifier.init().fillMaxWidth().height(1).margin(.xy(4, 4)).background(.{ 1, 1, 1, 0.08 }));
+            u.spacer(Modifier.init().fillMaxWidth().height(1).margin(.xy(4, 4)).background(u.theme.colors.divider));
             continue;
         }
         var m = Modifier.init().fillMaxWidth().height(30).padding(.xy(8, 0)).rounded(6);
@@ -478,8 +480,7 @@ pub fn textField(u: *Ui, m: Modifier, buf: *TextBuffer, placeholder: []const u8)
     if (focused) {
         // Caret after the text before the cursor (measured with the field's font).
         const f = u.font(.body, u.theme.sizes.body);
-        const r = f.shape(u.gpa, buf.bytes[0..buf.cursor]) catch return res;
-        defer r.deinit(u.gpa);
+        const r = u.shapeCached(f, buf.bytes[0..buf.cursor]);
         const blink = @mod(@divTrunc(u.now, 530 * std.time.ns_per_ms), 2) == 0;
         u.animating = true; // keep blinking
         if (blink) u.spacer(Modifier.init().size(1.5, 20).background(u.theme.colors.primary).floatingOver().offsetBy(r.advance / u.scale, 0));

@@ -14,19 +14,48 @@ app: []const u8,
 pub fn statePath(f: Files, gpa: std.mem.Allocator, ext: []const u8, stem: []const u8) ![]u8 {
     const base = if (f.env.get("XDG_STATE_HOME")) |s| try std.fs.path.join(gpa, &.{ s, "nurnami", f.app }) else try std.fs.path.join(gpa, &.{ f.env.get("HOME") orelse return error.NoHome, ".local", "state", "nurnami", f.app });
     defer gpa.free(base);
-    std.Io.Dir.cwd().createDirPath(f.io, base) catch {};
+    try std.Io.Dir.cwd().createDirPath(f.io, base);
     return std.fmt.allocPrint(gpa, "{s}/{s}.{s}", .{ base, stem, ext });
+}
+
+/// The files in the state directory named <prefix>*.<ext> (full paths; caller
+/// frees each and the list).
+pub fn stateFiles(f: Files, gpa: std.mem.Allocator, prefix: []const u8, ext: []const u8) ![][]u8 {
+    const any = try f.statePath(gpa, ext, "x");
+    defer gpa.free(any);
+    const dir = std.fs.path.dirname(any).?;
+    var d = try std.Io.Dir.cwd().openDir(f.io, dir, .{ .iterate = true });
+    defer d.close(f.io);
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| gpa.free(p);
+        out.deinit(gpa);
+    }
+    var it = d.iterate();
+    while (try it.next(f.io)) |e| {
+        if (e.kind != .file or !std.mem.startsWith(u8, e.name, prefix) or !std.mem.endsWith(u8, e.name, ext)) continue;
+        if (e.name.len <= ext.len or e.name[e.name.len - ext.len - 1] != '.') continue;
+        try out.append(gpa, try std.fs.path.join(gpa, &.{ dir, e.name }));
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 pub fn read(f: Files, gpa: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(f.io, path, gpa, .limited(limit));
 }
 
-/// Written whole or not at all.
+/// Written whole or not at all: into a temporary file, flushed to the disk,
+/// then renamed over (a crash leaves the old file or the new, never an empty
+/// one).
 pub fn writeAtomic(f: Files, path: []const u8, data: []const u8) !void {
     var tmp_buf: [4096]u8 = undefined;
     const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path});
-    try std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = tmp, .data = data });
+    {
+        const file = try std.Io.Dir.cwd().createFile(f.io, tmp, .{});
+        defer file.close(f.io);
+        try file.writeStreamingAll(f.io, data);
+        try file.sync(f.io);
+    }
     try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp, std.Io.Dir.cwd(), path, f.io);
 }
 

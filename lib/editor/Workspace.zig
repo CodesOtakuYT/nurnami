@@ -1,6 +1,12 @@
 //! The video editor as a workspace any app can host: its state and every command
 //! it understands. Input (keys, the panels' controls) becomes an `Action`; `act`
-//! is the one place actions change state. Editing itself is a ProjectSession (a
+//! queues it and `update` (outside the UI's frame — replacing a player destroys
+//! its layer, which can't happen while the frame is being prepared) applies it:
+//! the one place actions change state. Interactions that span frames (a title
+//! typed in place, a drag on the picture) are state machines here: they begin,
+//! change and end (commit or cancel) through actions, and whatever replaces what
+//! they work on — another selection, undo, a removal, another document, camera
+//! mode — ends them first. Editing itself is a ProjectSession (a
 //! multi-track project, the player playing it, thumbnails); the project is a
 //! store.Document (save / open / autosave / recovery / recent).
 //!
@@ -27,6 +33,18 @@ const store = rtm.store;
 pub const Panel = enum { media, source, preview, inspector, timeline };
 
 pub const Dialog = enum { none, export_project, project_settings };
+
+/// The in-place title edit's transitions.
+pub const TitleEdit = union(enum) {
+    /// Double-clicked: its words in an edit buffer, the title showing them.
+    begin: u64,
+    /// The buffer changed: shown live (nothing in the project changes).
+    typed,
+    /// Enter, a click elsewhere, another selection: the words kept (one edit).
+    commit,
+    /// Escape, undo, a removal: the words as they were.
+    cancel,
+};
 
 pub const Action = union(enum) {
     toggle_pause,
@@ -76,6 +94,19 @@ pub const Action = union(enum) {
     import,
     /// A dialog over the panels (and closing it).
     show: Dialog,
+    /// The in-place title edit.
+    title: TitleEdit,
+    /// A drag on the picture begins: a clip's handles, the camera's frame.
+    handle_begin: Handle,
+    camera_drag_begin: CameraDrag,
+    /// It ends: what it shows is kept (one edit), if it moved at all (a click
+    /// changes nothing).
+    drag_end,
+    /// The bin's selected file (null: none).
+    bin_select: ?u32,
+    /// The program monitor's timecode: typed into (click it), or left.
+    timecode_begin,
+    timecode_end,
     quit,
 };
 
@@ -97,13 +128,17 @@ preview_cell: flex.Node = undefined,
 source_pending: ?u32 = null,
 /// The camera, open in the source monitor (to record from).
 camera: ?*editor.CameraRecorder = null,
+/// Actions from the frame being prepared, applied by `update` (their slices
+/// copied into `queue_arena`).
+queue: std.ArrayList(Action) = .empty,
+queue_arena: std.heap.ArenaAllocator = undefined,
 /// A title's words being edited in place (double-click on it in the program
-/// monitor): applied on Enter or when the field loses focus, dropped on Esc.
-title_edit: ?struct { clip: u64, buf: lui.widgets.TextBuffer = .{}, frames: u32 = 0 } = null,
+/// monitor): see TitleEdit. `focused`: the field had the focus already.
+title_edit: ?struct { clip: u64, buf: lui.widgets.TextBuffer = .{}, focused: bool = false } = null,
 /// The name of the marker under the playhead, as typed in the inspector.
 marker_name: struct { index: ?usize = null, buf: lui.widgets.TextBuffer = .{} } = .{},
 /// The program monitor's timecode being typed (click it): Enter goes there.
-timecode_edit: ?struct { buf: lui.widgets.TextBuffer = .{}, frames: u32 = 0 } = null,
+timecode_edit: ?struct { buf: lui.widgets.TextBuffer = .{}, focused: bool = false } = null,
 view: editor.tracks.View = .{},
 ui_state: panels.State = .{},
 loop: bool = false,
@@ -115,22 +150,28 @@ dialog: Dialog = .none,
 export_settings: editor.Export.Settings = .{},
 settings_draft: @import("timeline").Project.Settings = .{},
 quit: bool = false,
-/// The window's close request was taken (once).
 /// The bin's selected file.
 bin_selected: ?u32 = null,
-/// The preview handles' drag: what it grabbed, where it started (the grab area
-/// stays there while dragging: its pointer is relative to it).
-handle: ?struct {
+/// The preview handles' drag: which clip, what it grabbed, where it started (the
+/// grab area stays there while dragging: its pointer is relative to it).
+/// `moved`: past a few pixels (before that, a press is a click: no preview, no
+/// edit).
+handle: ?Handle = null,
+/// The camera's frame dragged in camera mode (likewise).
+camera_drag: ?CameraDrag = null,
+
+pub const Handle = struct {
+    clip: u64,
     mode: enum { move, scale, rotate, side, corner },
     start_xf: @import("timeline").Project.Transform,
     start_ptr: [2]f32,
     area: [4]f32,
     from_area: bool = false,
-    /// A shape's side or corner: which (−1, 0, 1 along its width and height),
-    /// and its look when the drag began.
+    /// A shape's side or corner: which (−1, 0, 1 along its width and height).
     edge: [2]f32 = .{ 0, 0 },
-    start_shape: ?@import("timeline").Project.ShapeStyle = null,
-} = null,
+};
+
+pub const CameraDrag = struct { mode: enum { move, zoom, roll }, start: @import("timeline").Project.Transform, start_ptr: [2]f32 };
 
 /// Shown in the window title.
 pub const app_name = "nurnami-edit";
@@ -150,12 +191,12 @@ fn defaultLayout(d: *@TypeOf(@as(Workspace, undefined).shell.dock)) void {
 /// process (rt.setProcess) is set (documents, state).
 pub fn init(a: *Workspace, rt: *rtm.Runtime, o: Options) !void {
     const gpa = rt.gpa;
-    a.* = .{ .rt = rt };
+    a.* = .{ .rt = rt, .queue_arena = .init(gpa) };
     try a.shell.init(rt, .preview, .{ .title = app_name, .font = fonts.inter_regular, .layout = defaultLayout, .host = .{ .ctx = a, .frame = panels.frame, .label = panels.panelLabel, .content = panels.content, .prepare = prepareGpu, .busy = busy, .overlay = panels.overlay } });
     errdefer a.shell.deinit();
     // The monitors' pictures: above their 44 px of controls.
-    a.preview_cell = try a.shell.cell(.preview, 44);
-    a.source_cell = try a.shell.cell(.source, 44);
+    a.preview_cell = try a.shell.cell(.preview, panels.monitor_bar_h);
+    a.source_cell = try a.shell.cell(.source, panels.monitor_bar_h);
     // A project file opens as a project; media files make a new one.
     const project = for (o.files) |f| {
         if (std.mem.endsWith(u8, f, "." ++ project_extension)) break f;
@@ -208,6 +249,8 @@ pub fn deinit(a: *Workspace) void {
         c.destroy();
     }
     if (a.importing) |c| c.deinit();
+    a.queue.deinit(a.rt.gpa);
+    a.queue_arena.deinit();
     a.doc.deinit();
     if (a.source) |src| src.player.destroy();
     a.session.deinit();
@@ -239,12 +282,104 @@ pub fn toastf(a: *Workspace, icon: []const u8, comptime f: []const u8, args: any
     a.shell.toast(icon, f, args);
 }
 
+/// Queued: applied in `update`, in order (its slices copied).
 pub fn act(a: *Workspace, action: Action) void {
-    a.actOrFail(action) catch |e| a.toastf(icons.@"circle-alert", "Failed: {t}", .{e});
+    var x = action;
+    const ar = a.queue_arena.allocator();
+    switch (x) {
+        .edit => |*op| switch (op.*) {
+            .set_text => |*t| t.words = ar.dupe(u8, t.words) catch return a.toastf(icons.@"circle-alert", "Out of memory", .{}),
+            .set_marker => |*m| m.label = ar.dupe(u8, m.label) catch return a.toastf(icons.@"circle-alert", "Out of memory", .{}),
+            .add_text => |*w| w.* = ar.dupe(u8, w.*) catch return a.toastf(icons.@"circle-alert", "Out of memory", .{}),
+            else => {},
+        },
+        else => {},
+    }
+    a.queue.append(a.rt.gpa, x) catch a.toastf(icons.@"circle-alert", "Out of memory", .{});
+}
+
+/// What the UI's frame asked for, done (outside the frame).
+fn drain(a: *Workspace) void {
+    var i: usize = 0;
+    while (i < a.queue.items.len) : (i += 1) {
+        const x = a.queue.items[i];
+        a.actOrFail(x) catch |e| a.toastf(icons.@"circle-alert", "Failed: {t}", .{e});
+    }
+    a.queue.clearRetainingCapacity();
+    _ = a.queue_arena.reset(.retain_capacity);
+}
+
+/// A modal question is up (a dialog, the unsaved-changes question, a context
+/// menu): the editor's shortcuts and the picture's wheel wait.
+pub fn modal(a: *const Workspace) bool {
+    return a.dialog != .none or a.doc.asking != null or a.shell.ui.context != null;
+}
+
+/// Interactions an action ends first: what they work on is about to change.
+fn endInteractions(a: *Workspace, action: Action) !void {
+    const Ends = enum { none, commit, cancel };
+    const how: Ends = switch (action) {
+        .edit => |op| switch (op) {
+            // Another selection: a title typed keeps its words; a drag of
+            // another clip is over.
+            .select => |id| blk: {
+                if (a.title_edit) |te| if (id != te.clip) try a.titleCommit();
+                if (a.handle) |h| if (id != h.clip) a.cancelDrags();
+                break :blk .none;
+            },
+            .toggle_select, .select_all => .commit,
+            .undo, .redo, .remove, .cut, .remove_source, .settings, .split, .insert, .overwrite, .nudge => .cancel,
+            else => .none,
+        },
+        .toggle_camera_view, .doc_new, .doc_open, .doc_answer, .doc_restore => .cancel,
+        else => .none,
+    };
+    switch (how) {
+        .none => {},
+        .commit => {
+            try a.titleCommit();
+            a.cancelDrags();
+        },
+        .cancel => {
+            a.titleCancel();
+            a.cancelDrags();
+        },
+    }
+}
+
+/// Every drag dropped: its preview too (the project as it is).
+fn cancelDrags(a: *Workspace) void {
+    a.handle = null;
+    a.camera_drag = null;
+    a.session.preview(null, .{});
+    a.session.previewCamera(null);
+    a.session.previewStyle(null, .{});
+}
+
+/// The title being typed: its words kept (one edit, if they changed).
+fn titleCommit(a: *Workspace) !void {
+    const te = a.title_edit orelse return;
+    defer {
+        a.title_edit = null;
+        a.session.previewWords(null, "") catch {};
+    }
+    const s = &a.session;
+    const c = s.project.clip(te.clip) orelse return;
+    const src = s.project.sources.items[c.source];
+    const style = src.text orelse return;
+    const words = te.buf.text();
+    if (words.len > 0 and !std.mem.eql(u8, words, src.path)) try s.apply(.{ .set_text = .{ .clip = te.clip, .words = words, .style = style } });
+}
+
+fn titleCancel(a: *Workspace) void {
+    if (a.title_edit == null) return;
+    a.title_edit = null;
+    a.session.previewWords(null, "") catch {};
 }
 
 fn actOrFail(a: *Workspace, action: Action) !void {
     const p = a.player();
+    try a.endInteractions(action);
     switch (action) {
         .toggle_pause => {
             if (a.source) |src| src.player.setPaused(true);
@@ -271,6 +406,43 @@ fn actOrFail(a: *Workspace, action: Action) !void {
             a.session.setCameraView(!a.session.camera_view);
             a.toastf(icons.video, "{s}", .{if (a.session.camera_view) "Camera mode: drag the frame to aim the camera (Shift+C to leave)" else "Through the camera"});
         },
+        .title => |t| switch (t) {
+            .begin => |id| {
+                try a.titleCommit();
+                const c = a.session.project.clip(id) orelse return;
+                if (a.session.project.sources.items[c.source].text == null) return;
+                a.title_edit = .{ .clip = id };
+                a.title_edit.?.buf.set(a.session.shownWords(c));
+                a.title_edit.?.buf.cursor = a.title_edit.?.buf.len;
+            },
+            .typed => if (a.title_edit) |*te| try a.session.previewWords(te.clip, te.buf.text()),
+            .commit => try a.titleCommit(),
+            .cancel => a.titleCancel(),
+        },
+        .handle_begin => |h| a.handle = h,
+        .camera_drag_begin => |d| a.camera_drag = d,
+        .drag_end => {
+            const s = &a.session;
+            if (a.handle != null) {
+                // (Previewed only once it moved.)
+                if (s.live.xf) |l| try s.apply(.{ .transform = .{ .clip = l.clip, .xf = l.xf } });
+                a.handle = null;
+                s.preview(null, .{});
+            }
+            if (a.camera_drag != null) {
+                if (s.live.camera) |l| try s.apply(.{ .camera = l });
+                a.camera_drag = null;
+                s.previewCamera(null);
+            }
+        },
+        .bin_select => |b| a.bin_selected = b,
+        .timecode_begin => {
+            a.timecode_edit = .{};
+            var b: [32]u8 = undefined;
+            a.timecode_edit.?.buf.set(std.fmt.bufPrint(&b, "{f}", .{panels.Time{ .ns = a.session.playhead() }}) catch "");
+            a.timecode_edit.?.buf.cursor = a.timecode_edit.?.buf.len;
+        },
+        .timecode_end => a.timecode_edit = null,
         .camera_open => if (a.camera == null) {
             // The source monitor shows the camera instead of a file.
             if (a.source) |src| {
@@ -421,8 +593,10 @@ fn noTransform(_: *anyopaque, _: usize, _: i64) media.Composite.Transform {
 /// Per frame, before the runtime ticks: the monitors follow their panels; files
 /// dropped on the window go into the bin.
 pub fn update(a: *Workspace) !void {
+    // What the last frame's panels and keys asked for.
+    a.drain();
     // The window's close button: like Quit (asked first when unsaved).
-    if (a.shell.takeCloseRequest()) a.act(.quit);
+    if (a.shell.takeCloseRequest()) try a.actOrFail(.quit);
     if (a.doc.quit_ok) a.quit = true;
     a.session.poll();
     if (a.camera) |c| _ = c.update() catch |e| {

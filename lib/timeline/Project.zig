@@ -37,23 +37,33 @@ pub const Source = struct {
 
 pub const ShapeKind = enum { rect, ellipse, line, arrow };
 
-/// A vector shape: its kind, its size (fractions of the canvas: width of the
-/// canvas width, height of the canvas height; a line or an arrow goes across
-/// its width), fill and stroke (sRGB, straight alpha; stroke width a fraction
-/// of the canvas height; 0: none), corner radius (a rectangle's, a fraction of
-/// its shorter side, 0 … 0.5). Drawn centred in the canvas: its place, look
-/// and motion are the clip's transform and keys.
+/// A vector shape: its kind, fill and stroke (sRGB, straight alpha; stroke width
+/// a fraction of the canvas height; 0: none), corner radius (a rectangle's, a
+/// fraction of its shorter side, 0 … 0.5). Its size is not here: a shape is the
+/// canvas-sized box scaled by its clip's transform — `stretch_x` / `stretch_y`
+/// are its width and height (fractions of the canvas width and height; a line
+/// or an arrow goes across its width), so size animates and is keyed like
+/// position. Its place, look and motion are the clip's transform and keys.
 pub const ShapeStyle = struct {
     kind: ShapeKind = .rect,
-    w: f32 = 0.3,
-    h: f32 = 0.2,
     fill: [4]f32 = .{ 0.98, 0.56, 0.12, 1 },
     stroke: [4]f32 = .{ 1, 1, 1, 1 },
     stroke_w: f32 = 0,
     radius: f32 = 0,
 
     pub fn valid(s: ShapeStyle) bool {
-        return s.w > 0 and s.w <= 4 and s.h > 0 and s.h <= 4 and s.stroke_w >= 0 and s.stroke_w <= 0.5 and s.radius >= 0 and s.radius <= 0.5;
+        return s.stroke_w >= 0 and s.stroke_w <= 0.5 and s.radius >= 0 and s.radius <= 0.5;
+    }
+
+    /// A new shape's size (stretch) on a canvas of `canvas` pixels: a rectangle
+    /// 0.3 × 0.2 of it, a circle a fifth of its height across, a line or an
+    /// arrow 0.3 of its width.
+    pub fn defaultSize(kind: ShapeKind, canvas: [2]u32) [2]f32 {
+        return switch (kind) {
+            .rect => .{ 0.3, 0.2 },
+            .ellipse => .{ 0.2 * @as(f32, @floatFromInt(canvas[1])) / @as(f32, @floatFromInt(canvas[0])), 0.2 },
+            .line, .arrow => .{ 0.3, 0.05 },
+        };
     }
 };
 
@@ -79,7 +89,8 @@ pub const Transform = struct {
     y: f32 = 0,
     scale: f32 = 1,
     rotation: f32 = 0,
-    /// Width and height factors on top of `scale` (a shape dragged by one side).
+    /// Width and height factors on top of `scale` (a shape: its width and
+    /// height, fractions of the canvas's — see ShapeStyle).
     stretch_x: f32 = 1,
     stretch_y: f32 = 1,
     opacity: f32 = 1,
@@ -200,6 +211,13 @@ pub const Markers = struct {
         m.n -= 1;
     }
 
+    /// The same markers (only the used ones count).
+    pub fn eql(a: *const Markers, b: *const Markers) bool {
+        if (a.n != b.n) return false;
+        for (a.slice(), b.slice()) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+
     /// The first marker after `t` (dir > 0) or before it (dir < 0).
     pub fn next(m: *const Markers, t: i64, dir: i32) ?Marker {
         if (dir > 0) {
@@ -253,6 +271,51 @@ pub const Keys = struct {
     pub fn remove(k: *Keys, i: usize) void {
         std.mem.copyForwards(Key, k.items[i .. k.n - 1], k.items[i + 1 .. k.n]);
         k.n -= 1;
+    }
+
+    /// The same keys (only the used ones count).
+    pub fn eql(a: *const Keys, b: *const Keys) bool {
+        if (a.n != b.n) return false;
+        for (a.slice(), b.slice()) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+
+    /// Only the keys that matter over [lo, hi) (source times): those inside, and
+    /// for each property the two nearest keys setting it on either side (the
+    /// spline's tangents reach that far) — so a part of a split clip doesn't
+    /// carry every key of the whole, and animates exactly as it did.
+    pub fn within(k: *const Keys, lo: i64, hi: i64) Keys {
+        var out: Keys = .{};
+        const ks = k.slice();
+        for (ks, 0..) |key, i| {
+            const keep = if (key.t >= lo and key.t < hi) true else blk: {
+                for (0..animated.len) |fi| if (key.sets(fi)) {
+                    // Keys setting `fi` between this one and the span.
+                    var between: usize = 0;
+                    if (key.t < lo) {
+                        for (ks[i + 1 ..]) |o| {
+                            if (o.t < lo and o.sets(fi)) between += 1;
+                        }
+                    } else for (ks[0..i]) |o| {
+                        if (o.t >= hi and o.sets(fi)) between += 1;
+                    }
+                    if (between < 2) break :blk true;
+                };
+                break :blk false;
+            };
+            if (keep) {
+                out.items[out.n] = key;
+                out.n += 1;
+            }
+        }
+        return out;
+    }
+
+    /// Every key at or after `at` `by` later (camera keys: timeline times).
+    fn shiftFrom(k: *Keys, at: i64, by: i64) void {
+        for (k.items[0..k.n]) |*x| if (x.t >= at) {
+            x.t += by;
+        };
     }
 
     /// The animated fields at source time `t` (over `base`, whose other fields
@@ -371,6 +434,10 @@ pub const Camera = struct {
     pub fn at(c: Camera, t: i64) Transform {
         return c.keys.eval(c.xf, t);
     }
+
+    pub fn eql(a: *const Camera, b: *const Camera) bool {
+        return std.meta.eql(a.xf, b.xf) and a.keys.eql(&b.keys);
+    }
 };
 
 pub const Clip = struct {
@@ -393,7 +460,7 @@ pub const Clip = struct {
     }
     /// Its transform at timeline time `t`: `xf`, animated by its keyframes.
     pub fn transformAt(c: Clip, t: i64) Transform {
-        return c.keys.eval(c.xf, c.in + (t - c.at));
+        return c.keys.eval(c.xf, c.sourceAt(t));
     }
     pub fn end(c: Clip) i64 {
         return c.at + c.len();
@@ -401,6 +468,18 @@ pub const Clip = struct {
     /// Source time shown at timeline time `t` (inside the clip).
     pub fn sourceAt(c: Clip, t: i64) i64 {
         return c.in + (t - c.at);
+    }
+    /// The inverse: the timeline time source time `st` shows at.
+    pub fn timelineAt(c: Clip, st: i64) i64 {
+        return c.at + (st - c.in);
+    }
+    /// Timeline time `t` kept within the clip: [at, end − 1].
+    pub fn clampIn(c: Clip, t: i64) i64 {
+        return std.math.clamp(t, c.at, c.end() - 1);
+    }
+
+    pub fn eql(a: *const Clip, b: *const Clip) bool {
+        return a.id == b.id and a.link == b.link and a.source == b.source and a.in == b.in and a.out == b.out and a.at == b.at and std.meta.eql(a.xf, b.xf) and a.keys.eql(&b.keys);
     }
 };
 
@@ -435,12 +514,18 @@ pub const Track = struct {
     }
 
     /// Would [at, at+len) overlap a clip other than `except`?
-    fn overlaps(t: *const Track, at: i64, len: i64, except: ?ClipId) bool {
+    pub fn overlaps(t: *const Track, at: i64, len: i64, except: ?ClipId) bool {
         for (t.clips.items) |c| {
             if (except != null and c.id == except.?) continue;
             if (at < c.end() and c.at < at + len) return true;
         }
         return false;
+    }
+
+    fn eql(a: *const Track, b: *const Track) bool {
+        if (a.kind != b.kind or a.muted != b.muted or a.gain != b.gain or a.clips.items.len != b.clips.items.len) return false;
+        for (a.clips.items, b.clips.items) |*x, *y| if (!x.eql(y)) return false;
+        return true;
     }
 
     fn insertSorted(t: *Track, gpa: std.mem.Allocator, c: Clip) !void {
@@ -460,8 +545,9 @@ pub const Edit = union(enum) {
     add_track: Kind,
     /// Only an empty track.
     remove_track: usize,
-    /// A clip of `source` [in, out) on `track` at `at`.
-    place: struct { track: usize, source: SourceId, in: i64, out: i64, at: i64, xf: Transform = .{}, link: u64 = 0 },
+    /// A clip of `source` [in, out) on `track` at `at`, with its keys (source
+    /// times: a copy keeps its animation).
+    place: struct { track: usize, source: SourceId, in: i64, out: i64, at: i64, xf: Transform = .{}, keys: Keys = .{}, link: u64 = 0 },
     /// To `track` (same kind) at `at`.
     move: struct { clip: ClipId, track: usize, at: i64 },
     /// New start in the source; the clip's end stays where it is on the timeline.
@@ -473,6 +559,10 @@ pub const Edit = union(enum) {
     split: struct { clip: ClipId, at: i64, right_link: u64 = 0 },
     /// Delete; `ripple`: later clips on its track move back by its length.
     remove: struct { clip: ClipId, ripple: bool = false },
+    /// Time opened at `at` for `len` on every track: what crosses `at` is cut
+    /// there (the right parts of a linked group linked anew, together), and every
+    /// clip, marker and camera key from `at` on goes `len` later.
+    insert_space: struct { at: i64, len: i64 },
     set_muted: struct { track: usize, muted: bool },
     set_gain: struct { track: usize, gain: f32 },
     set_transform: struct { clip: ClipId, xf: Transform },
@@ -490,7 +580,7 @@ pub const Edit = union(enum) {
     set_removed: struct { source: SourceId, removed: bool },
 };
 
-pub const Error = error{ OutOfRange, TooShort, UnknownSource, UnknownClip, Overlap, WrongKind, TrackNotEmpty, NothingToUndo, NothingToRedo } || std.mem.Allocator.Error;
+pub const Error = error{ OutOfRange, TooShort, UnknownSource, RemovedSource, UnknownClip, Overlap, WrongKind, TrackNotEmpty, NothingToUndo, NothingToRedo } || std.mem.Allocator.Error;
 
 gpa: std.mem.Allocator,
 sources: std.ArrayList(Source) = .empty,
@@ -498,6 +588,14 @@ tracks: std.ArrayList(Track) = .empty,
 undo_stack: std.ArrayList(Snapshot) = .empty,
 redo_stack: std.ArrayList(Snapshot) = .empty,
 next_id: ClipId = 1,
+/// The next link a group of clips gets (`newLink`): project state, saved, so
+/// links made after reopening never join old groups.
+next_link: u64 = 1,
+/// Which state the project is in: every applied edit makes a new one; undo and
+/// redo bring a state back with its id (unsaved = it differs from the saved
+/// state's).
+state: u64 = 0,
+states: u64 = 0,
 camera: Camera = .{},
 markers: Markers = .{},
 /// Bumped by every change (views and playback rebuild on it).
@@ -516,6 +614,7 @@ pub const Settings = struct {
 
 const Snapshot = struct {
     tracks: []Track,
+    state: u64,
     next_id: ClipId,
     camera: Camera,
     settings: Settings,
@@ -527,6 +626,14 @@ const Snapshot = struct {
         for (s.tracks) |*t| t.clips.deinit(gpa);
         gpa.free(s.tracks);
         gpa.free(s.removed);
+    }
+
+    /// The project is as it was then (an edit that changed nothing).
+    fn same(s: Snapshot, p: *const Project) bool {
+        if (s.tracks.len != p.tracks.items.len or !std.meta.eql(s.settings, p.settings) or !s.camera.eql(&p.camera) or !s.markers.eql(&p.markers)) return false;
+        for (s.tracks, p.tracks.items) |*a, *b| if (!a.eql(b)) return false;
+        for (s.removed, p.sources.items[0..s.removed.len]) |r, x| if (r != x.removed) return false;
+        return true;
     }
 };
 
@@ -565,6 +672,8 @@ pub fn clone(p: *const Project, gpa: std.mem.Allocator) !Project {
         };
     }
     q.next_id = p.next_id;
+    q.next_link = p.next_link;
+    q.state = p.state;
     q.camera = p.camera;
     q.settings = p.settings;
     q.markers = p.markers;
@@ -625,19 +734,13 @@ pub fn clip(p: *const Project, id: ClipId) ?Clip {
 }
 
 pub fn apply(p: *Project, e: Edit) Error!void {
-    try p.check(e);
-    const before = try p.snapshot();
-    errdefer before.free(p.gpa);
-    try p.undo_stack.ensureUnusedCapacity(p.gpa, 1);
-    try p.change(e);
-    p.undo_stack.appendAssumeCapacity(before);
-    for (p.redo_stack.items) |s| s.free(p.gpa);
-    p.redo_stack.clearRetainingCapacity();
-    p.version += 1;
+    return p.applyAll(&.{e});
 }
 
-/// Several edits as one undo step: applied in order, each validated against the
-/// state the ones before left; if any is refused, nothing changes.
+/// Several edits as one undo step (one user action is one step): applied in
+/// order, each validated against the state the ones before left; if any is
+/// refused, nothing changes. Edits that leave the project as it was make no
+/// step (and keep redo).
 pub fn applyAll(p: *Project, edits: []const Edit) Error!void {
     if (edits.len == 0) return;
     const before = try p.snapshot();
@@ -655,11 +758,35 @@ pub fn applyAll(p: *Project, edits: []const Edit) Error!void {
             return err;
         };
     }
+    if (before.same(p)) return; // nothing changed: no step
     p.undo_stack.appendAssumeCapacity(before);
     keep = true;
     for (p.redo_stack.items) |s| s.free(p.gpa);
     p.redo_stack.clearRetainingCapacity();
+    p.states += 1;
+    p.state = p.states;
     p.version += 1;
+}
+
+/// A link no clip has yet (a group placed or split off together).
+pub fn newLink(p: *Project) u64 {
+    defer p.next_link += 1;
+    return p.next_link;
+}
+
+/// The first track of `kind` (from the top if `topmost`, else from the bottom)
+/// with room over [at, at + len); `only_top`: the topmost track of the kind or
+/// none (a title goes over everything or on a new track).
+pub fn freeTrack(p: *const Project, kind: Kind, at: i64, len: i64, o: struct { topmost: bool = false, only_top: bool = false }) ?usize {
+    const n = p.tracks.items.len;
+    for (0..n) |k| {
+        const i = if (o.topmost or o.only_top) n - 1 - k else k;
+        const t = &p.tracks.items[i];
+        if (t.kind != kind) continue;
+        if (!t.overlaps(at, len, null)) return i;
+        if (o.only_top) return null;
+    }
+    return null;
 }
 
 /// The tracks become `s`'s (taken over).
@@ -669,6 +796,7 @@ fn restoreFrom(p: *Project, s: Snapshot) void {
     p.tracks.ensureTotalCapacity(p.gpa, s.tracks.len) catch unreachable; // it held them before
     p.tracks.appendSliceAssumeCapacity(s.tracks);
     p.gpa.free(s.tracks);
+    p.state = s.state;
     p.next_id = s.next_id;
     p.camera = s.camera;
     p.settings = s.settings;
@@ -729,7 +857,7 @@ fn snapshot(p: *const Project) !Snapshot {
     }
     const rm = try p.gpa.alloc(bool, p.sources.items.len);
     for (rm, p.sources.items) |*r, x| r.* = x.removed;
-    return .{ .tracks = ts, .next_id = p.next_id, .camera = p.camera, .settings = p.settings, .markers = p.markers, .removed = rm };
+    return .{ .tracks = ts, .state = p.state, .next_id = p.next_id, .camera = p.camera, .settings = p.settings, .markers = p.markers, .removed = rm };
 }
 
 fn swap(p: *Project, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot), empty: Error) Error!void {
@@ -770,9 +898,16 @@ fn check(p: *const Project, e: Edit) Error!void {
         .place => |x| {
             if (x.track >= nt) return error.OutOfRange;
             try p.checkSpan(x.source, x.in, x.out);
+            if (p.sources.items[x.source].removed) return error.RemovedSource;
             if (!p.kindFits(x.source, p.tracks.items[x.track].kind)) return error.WrongKind;
             if (x.at < 0) return error.OutOfRange;
             if (p.tracks.items[x.track].overlaps(x.at, x.out - x.in, null)) return error.Overlap;
+            if (!x.xf.valid()) return error.OutOfRange;
+            try checkKeys(x.keys);
+        },
+        .insert_space => |x| {
+            if (x.at < 0) return error.OutOfRange;
+            if (x.len < min_clip) return error.TooShort;
         },
         .move => |x| {
             const c = p.clip(x.clip) orelse return error.UnknownClip;
@@ -819,17 +954,11 @@ fn check(p: *const Project, e: Edit) Error!void {
         },
         .set_camera => |x| {
             if (!x.xf.valid()) return error.OutOfRange;
-            for (x.keys.slice(), 0..) |k, i| {
-                if (!k.xf.valid()) return error.OutOfRange;
-                if (i > 0 and x.keys.items[i - 1].t >= k.t) return error.OutOfRange;
-            }
+            try checkKeys(x.keys);
         },
         .set_keys => |x| {
             if (p.clip(x.clip) == null) return error.UnknownClip;
-            for (x.keys.slice(), 0..) |k, i| {
-                if (!k.xf.valid()) return error.OutOfRange;
-                if (i > 0 and x.keys.items[i - 1].t >= k.t) return error.OutOfRange;
-            }
+            try checkKeys(x.keys);
         },
         .set_text => |x| {
             const c = p.clip(x.clip) orelse return error.UnknownClip;
@@ -843,6 +972,41 @@ fn check(p: *const Project, e: Edit) Error!void {
     }
 }
 
+/// Keys in strictly increasing time, each a valid transform.
+fn checkKeys(k: Keys) Error!void {
+    for (k.slice(), 0..) |key, i| {
+        if (!key.xf.valid()) return error.OutOfRange;
+        if (i > 0 and k.items[i - 1].t >= key.t) return error.OutOfRange;
+    }
+}
+
+/// A project as loaded (from a file, made by hand or by an older version) is
+/// one `apply` could have made: every clip on a track of its kind, inside its
+/// source, at least `min_clip` long, in order without overlaps, its transform
+/// and keys valid; ids and links below the counters, ids unique; the camera and
+/// markers valid.
+pub fn validate(p: *const Project) Error!void {
+    if (!p.settings.valid()) return error.OutOfRange;
+    var seen: std.AutoHashMapUnmanaged(ClipId, void) = .empty;
+    defer seen.deinit(p.gpa);
+    for (p.tracks.items) |*t| for (t.clips.items, 0..) |c, i| {
+        try p.checkSpan(c.source, c.in, c.out);
+        if (!p.kindFits(c.source, t.kind)) return error.WrongKind;
+        if (c.at < 0 or !c.xf.valid()) return error.OutOfRange;
+        try checkKeys(c.keys);
+        if (i > 0 and t.clips.items[i - 1].end() > c.at) return error.Overlap;
+        if (c.id == 0 or c.id >= p.next_id or c.link >= p.next_link) return error.OutOfRange;
+        const g = try seen.getOrPut(p.gpa, c.id);
+        if (g.found_existing) return error.UnknownClip; // two clips, one id
+    };
+    if (!p.camera.xf.valid()) return error.OutOfRange;
+    try checkKeys(p.camera.keys);
+    for (p.markers.slice(), 0..) |m, i| {
+        if (m.t < 0) return error.OutOfRange;
+        if (i > 0 and p.markers.items[i - 1].t > m.t) return error.OutOfRange;
+    }
+}
+
 /// Checked already; only allocation can fail.
 fn change(p: *Project, e: Edit) !void {
     const gpa = p.gpa;
@@ -853,8 +1017,37 @@ fn change(p: *Project, e: Edit) !void {
             t.clips.deinit(gpa);
         },
         .place => |x| {
-            try p.tracks.items[x.track].insertSorted(gpa, .{ .id = p.next_id, .source = x.source, .in = x.in, .out = x.out, .at = x.at, .xf = x.xf, .link = x.link });
+            try p.tracks.items[x.track].insertSorted(gpa, .{ .id = p.next_id, .source = x.source, .in = x.in, .out = x.out, .at = x.at, .xf = x.xf, .keys = x.keys, .link = x.link });
             p.next_id += 1;
+        },
+        .insert_space => |x| {
+            // Right parts of one linked group share one new link.
+            var links: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+            defer links.deinit(gpa);
+            for (p.tracks.items) |*t| {
+                var i: usize = 0;
+                while (i < t.clips.items.len) : (i += 1) {
+                    const c = t.clips.items[i];
+                    if (c.at >= x.at or c.end() <= x.at) continue;
+                    // Within a frame of an edge: the whole clip goes (or stays).
+                    if (x.at - c.at < min_clip) continue;
+                    if (c.end() - x.at < min_clip) continue;
+                    var right: u64 = 0;
+                    if (c.link != 0) {
+                        const g = try links.getOrPut(gpa, c.link);
+                        if (!g.found_existing) g.value_ptr.* = p.newLink();
+                        right = g.value_ptr.*;
+                    }
+                    try p.splitAt(t, i, x.at, right);
+                }
+                for (t.clips.items) |*c| {
+                    if (c.at >= x.at or (c.end() > x.at and x.at - c.at < min_clip)) c.at += x.len;
+                }
+            }
+            for (p.markers.items[0..p.markers.n]) |*m| if (m.t >= x.at) {
+                m.t += x.len;
+            };
+            p.camera.keys.shiftFrom(x.at, x.len);
         },
         .move => |x| {
             const w = p.find(x.clip).?;
@@ -874,14 +1067,7 @@ fn change(p: *Project, e: Edit) !void {
         },
         .split => |x| {
             const w = p.find(x.clip).?;
-            const cl = &p.tracks.items[w.track].clips;
-            const c = cl.items[w.index];
-            const cut = c.sourceAt(x.at);
-            // Both halves keep the keys (source times: each half is animated as
-            // the clip was over its own footage).
-            try cl.insert(gpa, w.index + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = x.at, .xf = c.xf, .keys = c.keys, .link = x.right_link });
-            p.next_id += 1;
-            cl.items[w.index].out = cut;
+            try p.splitAt(&p.tracks.items[w.track], w.index, x.at, x.right_link);
         },
         .remove => |x| {
             const w = p.find(x.clip).?;
@@ -919,6 +1105,18 @@ fn change(p: *Project, e: Edit) !void {
             p.tracks.items[w.track].clips.items[w.index].keys = x.keys;
         },
     }
+}
+
+/// Clip `i` of `t` cut in two at timeline time `at` (inside it): the right part
+/// a new clip (the next id, link `right_link`). Each part keeps the keys that
+/// animate it (source times: as the clip was over its own footage).
+fn splitAt(p: *Project, t: *Track, i: usize, at: i64, right_link: u64) !void {
+    const c = t.clips.items[i];
+    const cut = c.sourceAt(at);
+    try t.clips.insert(p.gpa, i + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = at, .xf = c.xf, .keys = c.keys.within(cut, c.out), .link = right_link });
+    p.next_id += 1;
+    t.clips.items[i].out = cut;
+    t.clips.items[i].keys = c.keys.within(c.in, cut);
 }
 
 const testing = std.testing;
@@ -1175,4 +1373,133 @@ test "split: both halves keep the animation" {
     try p.apply(.{ .split = .{ .clip = id, .at = 5 * s_ } });
     const right = p.tracks.items[0].clips.items[1];
     try std.testing.expectApproxEqAbs(before, right.transformAt(7 * s_).x, 1e-4);
+}
+
+test "links: handed out by the project, never reused" {
+    var p = try testProject();
+    defer p.deinit();
+    const a = p.newLink();
+    const b = p.newLink();
+    try testing.expect(a != b and a != 0 and b != 0);
+    var q = try p.clone(testing.allocator);
+    defer q.deinit();
+    const c = q.newLink();
+    try testing.expect(c != a and c != b);
+}
+
+test "insert_space: everything from the point on moves, crossing clips are cut, linked right parts relinked together" {
+    var p = try testProject();
+    defer p.deinit();
+    const l = p.newLink();
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = 4 * s_, .at = 0, .link = l } });
+    try p.apply(.{ .place = .{ .track = 2, .source = 0, .in = 0, .out = 4 * s_, .at = 0, .link = l } });
+    try p.apply(.{ .place = .{ .track = 1, .source = 0, .in = 0, .out = s_, .at = 5 * s_ } });
+    var ms = p.markers;
+    _ = ms.put(Marker.named(3 * s_, "late", 0), 0);
+    _ = ms.put(Marker.named(s_, "early", 0), 0);
+    var cam = p.camera;
+    _ = cam.keys.put(.{ .t = 3 * s_, .xf = .{ .scale = 2 } }, 0);
+    try p.applyAll(&.{ .{ .set_markers = ms }, .{ .set_camera = cam } });
+    try p.apply(.{ .insert_space = .{ .at = 2 * s_, .len = 3 * s_ } });
+    // Cut at 2 s; the right parts 3 s later, linked to each other, not to the left parts.
+    const v = p.tracks.items[0].clips.items;
+    const au = p.tracks.items[2].clips.items;
+    try testing.expectEqual(@as(usize, 2), v.len);
+    try testing.expectEqual(5 * s_, v[1].at);
+    try testing.expectEqual(5 * s_, au[1].at);
+    try testing.expect(v[1].link != 0 and v[1].link == au[1].link and v[1].link != l);
+    try testing.expectEqual(l, v[0].link);
+    try testing.expectEqual(8 * s_, p.tracks.items[1].clips.items[0].at);
+    try testing.expectEqual(s_, p.markers.items[0].t);
+    try testing.expectEqual(6 * s_, p.markers.items[1].t);
+    try testing.expectEqual(6 * s_, p.camera.keys.items[0].t);
+    // One step.
+    try p.undo();
+    try testing.expectEqual(@as(usize, 1), p.tracks.items[0].clips.items.len);
+    try testing.expectEqual(3 * s_, p.markers.items[1].t);
+}
+
+test "an edit that changes nothing is no undo step (and keeps redo)" {
+    var p = try testProject();
+    defer p.deinit();
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = 4 * s_, .at = 0 } });
+    const id = p.tracks.items[0].clips.items[0].id;
+    try p.apply(.{ .set_muted = .{ .track = 1, .muted = true } });
+    try p.undo();
+    const steps = p.undo_stack.items.len;
+    const v = p.version;
+    try p.apply(.{ .set_transform = .{ .clip = id, .xf = p.clip(id).?.xf } });
+    try testing.expectEqual(steps, p.undo_stack.items.len);
+    try testing.expectEqual(v, p.version);
+    try testing.expect(p.canRedo());
+}
+
+test "state: undo back to a state is that state again" {
+    var p = try testProject();
+    defer p.deinit();
+    const s0 = p.state;
+    try p.apply(.{ .set_muted = .{ .track = 1, .muted = true } });
+    const s1 = p.state;
+    try testing.expect(s1 != s0);
+    try p.undo();
+    try testing.expectEqual(s0, p.state);
+    try p.redo();
+    try testing.expectEqual(s1, p.state);
+    try p.undo();
+    try p.apply(.{ .set_muted = .{ .track = 0, .muted = true } });
+    try testing.expect(p.state != s0 and p.state != s1);
+}
+
+test "split: each part keeps only the keys that animate it" {
+    var p = Project.init(testing.allocator);
+    defer p.deinit();
+    try p.apply(.{ .add_track = .video });
+    const src = try p.addSource(.{ .path = "a.mkv", .duration = 20 * s_, .has_video = true, .has_audio = false });
+    try p.apply(.{ .place = .{ .track = 0, .source = src, .in = 0, .out = 20 * s_, .at = 0 } });
+    const id = p.tracks.items[0].clips.items[0].id;
+    var k: Keys = .{};
+    for (0..10) |i| _ = k.setField(comptime fieldIndex("x"), @as(i64, @intCast(i)) * 2 * s_, @floatFromInt(i % 3), 0);
+    try p.apply(.{ .set_keys = .{ .clip = id, .keys = k } });
+    const at7 = p.clip(id).?.transformAt(7 * s_).x;
+    const at15 = p.clip(id).?.transformAt(15 * s_).x;
+    try p.apply(.{ .split = .{ .clip = id, .at = 10 * s_ } });
+    const left = p.tracks.items[0].clips.items[0];
+    const right = p.tracks.items[0].clips.items[1];
+    try testing.expect(left.keys.n < 10 and right.keys.n < 10);
+    try testing.expectApproxEqAbs(at7, left.transformAt(7 * s_).x, 1e-5);
+    try testing.expectApproxEqAbs(at15, right.transformAt(15 * s_).x, 1e-5);
+}
+
+test "validate: what apply could not have made is refused" {
+    var p = try testProject();
+    defer p.deinit();
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = 4 * s_, .at = 0 } });
+    try p.validate();
+    var c = p.tracks.items[0].clips.items[0];
+    c.at = 2 * s_; // overlapping the first
+    c.id = p.next_id;
+    p.next_id += 1;
+    try p.tracks.items[0].clips.append(p.gpa, c);
+    try testing.expectError(error.Overlap, p.validate());
+    p.tracks.items[0].clips.items[1].at = 5 * s_;
+    try p.validate();
+    p.tracks.items[0].clips.items[1].id = p.tracks.items[0].clips.items[0].id;
+    try testing.expectError(error.UnknownClip, p.validate());
+}
+
+test "place: not from a file out of the bin" {
+    var p = try testProject();
+    defer p.deinit();
+    try p.apply(.{ .set_removed = .{ .source = 0, .removed = true } });
+    try testing.expectError(error.RemovedSource, p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = s_, .at = 0 } }));
+}
+
+test "freeTrack: the first with room, from either end, or only the top one" {
+    var p = try testProject();
+    defer p.deinit();
+    try p.apply(.{ .place = .{ .track = 1, .source = 0, .in = 0, .out = 4 * s_, .at = 0 } });
+    try testing.expectEqual(@as(?usize, 0), p.freeTrack(.video, 0, s_, .{}));
+    try testing.expectEqual(@as(?usize, 0), p.freeTrack(.video, 0, s_, .{ .topmost = true }));
+    try testing.expectEqual(@as(?usize, null), p.freeTrack(.video, 0, s_, .{ .only_top = true }));
+    try testing.expectEqual(@as(?usize, 1), p.freeTrack(.video, 5 * s_, s_, .{ .only_top = true }));
 }

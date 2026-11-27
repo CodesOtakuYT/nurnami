@@ -40,9 +40,11 @@ pub const Transforms = struct {
     camera: ?*const fn (ctx: *anyopaque, t: i64) media.Composite.Camera = null,
 };
 
-/// What the host draws for, before compositing: the media time composited, the
-/// view the output sees the canvas through, the output's size.
-pub const Prepare = struct { ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy, t: i64 = 0, view: media.Composite.View, size: [2]u32 };
+/// What the host draws for, before compositing: the media time composited, each
+/// lane's own (the time its layer's image and transform are asked for: null, a
+/// lane with nothing drawn yet), the view the output sees the canvas through,
+/// the output's size.
+pub const Prepare = struct { ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy, t: i64 = 0, times: []const ?i64 = &.{}, view: media.Composite.View, size: [2]u32 };
 
 rt: *rt_mod.Runtime,
 device: *rt_mod.Device,
@@ -252,7 +254,9 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         const view0: media.Composite.View = .{ .canvas = c.canvas, .centre = c.view_centre, .zoom = c.view_zoom, .outside = 0.35, .camera = cam0 };
         if (c.transforms.prepare) |prep| {
             const t0: i64 = if (c.lanes.items.len > 0) c.lanes.items[0].last_drawn orelse 0 else 0;
-            try prep(c.transforms.ctx, .{ .ctx = gctx, .heap = &d.device.heap, .rec = &d.device.rec, .cmd = d.cmd, .t = t0, .view = view0, .size = size });
+            var times: [media.Composite.max_layers]?i64 = undefined;
+            for (c.lanes.items, 0..) |v, i| times[i] = v.last_drawn;
+            try prep(c.transforms.ctx, .{ .ctx = gctx, .heap = &d.device.heap, .rec = &d.device.rec, .cmd = d.cmd, .t = t0, .times = times[0..c.lanes.items.len], .view = view0, .size = size });
             d.device.heap.bind(d.cmd);
         }
         var layers: [media.Composite.max_layers]media.Composite.Layer = undefined;
@@ -264,12 +268,12 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         };
         // (The held image's previous reader — the last draw's copy — comes first.)
         gpu.barrier(d.cmd, gpu.Scope.compute_sample, gpu.Scope.compute_write);
-        c.composite.record(gctx, d.cmd, &d.device.heap, layers[0..n], held.storage, size, view0);
+        try c.composite.record(gctx, &d.device.rec, d.cmd, &d.device.heap, layers[0..n], held.storage, size, view0);
         gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
         c.dirty = false;
     }
     // The held composite onto the layer (one untransformed layer).
-    c.composite.record(gctx, d.cmd, &d.device.heap, &.{.{ .image = held.sampled }}, d.image_index, size, media.Composite.View.identity(size));
+    try c.composite.record(gctx, &d.device.rec, d.cmd, &d.device.heap, &.{.{ .image = held.sampled }}, d.image_index, size, media.Composite.View.identity(size));
     // Described as the bottom lane's space (the mixers wrote linear light in it).
     if (c.lanes.items.len > 0) if (c.lanes.items[0].target) |t| c.layer.setSpace(t.space);
     return waits;

@@ -22,7 +22,7 @@ const container = @import("container");
 const c = @import("c");
 const Project = @import("timeline").Project;
 const Scene = @import("Scene.zig");
-const TextLayers = @import("TextLayers.zig");
+
 const VectorLayers = @import("VectorLayers.zig");
 const smart = @import("smart.zig");
 
@@ -184,7 +184,7 @@ const Renderer = struct {
     rec: *gpu.Recorder,
     lanes: []Lane,
     comp: media.Composite,
-    texts: TextLayers,
+    /// Shapes and titles, drawn as vectors for each frame.
     vectors: VectorLayers,
     scene: Scene,
     waits: [media.Composite.max_layers + 1]vk.SemaphoreSubmitInfo = undefined,
@@ -194,7 +194,7 @@ const Renderer = struct {
         const j = &e.job;
         const dev = e.device;
         const paths: []const []const u8 = @ptrCast(j.paths);
-        r.* = .{ .e = e, .rec = rec, .lanes = try gpa.alloc(Lane, j.video.len), .comp = undefined, .texts = undefined, .vectors = VectorLayers.init(gpa), .scene = .{ .project = &j.project, .lanes = j.lanes, .dissolves = j.dissolves } };
+        r.* = .{ .e = e, .rec = rec, .lanes = try gpa.alloc(Lane, j.video.len), .comp = undefined, .vectors = VectorLayers.init(gpa, j.font), .scene = .{ .project = &j.project, .lanes = j.lanes, .dissolves = j.dissolves } };
         errdefer gpa.free(r.lanes);
         var made: usize = 0;
         errdefer for (r.lanes[0..made]) |*l| l.src.destroy();
@@ -203,8 +203,6 @@ const Renderer = struct {
             made += 1;
         }
         r.comp = try media.Composite.init(&dev.ctx);
-        errdefer r.comp.deinit(&dev.ctx);
-        r.texts = try TextLayers.init(gpa, j.font, j.canvas);
     }
 
     /// The GPU is past every use (the caller waited).
@@ -215,7 +213,6 @@ const Renderer = struct {
             l.src.destroy();
         }
         r.e.gpa.free(r.lanes);
-        r.texts.deinit(&dev.ctx, &dev.heap);
         r.vectors.deinit(&dev.ctx, &dev.heap);
         r.comp.deinit(&dev.ctx);
     }
@@ -236,10 +233,18 @@ const Renderer = struct {
         const j = &e.job;
         const dev = e.device;
         for (r.lanes) |*l| try advance(l, t, after, &e.cancel);
+        // The canvas seen whole at the output's size.
+        var view = media.Composite.View.identity(j.canvas);
+        view.zoom = @min(@as(f32, @floatFromInt(size[0])) / @as(f32, @floatFromInt(j.canvas[0])), @as(f32, @floatFromInt(size[1])) / @as(f32, @floatFromInt(j.canvas[1])));
+        view.camera = r.scene.camera(t);
+        // Shapes and titles: drawn now for this frame, as vectors at the
+        // output's size (the scene says what each lane draws, as the monitor's).
         dev.heap.bind(cmd);
-        for (j.project.tracks.items) |*tr| if (tr.kind == .video) for (tr.clips.items) |cl| {
-            if (j.project.sources.items[cl.source].text != null) try r.texts.ensure(&dev.ctx, &dev.heap, r.rec, cmd, &j.project, cl.source);
+        r.vectors.begin();
+        for (r.lanes, 0..) |_, i| if (r.scene.drawnOn(i, t)) |d| {
+            try r.vectors.draw(&dev.ctx, &dev.heap, r.rec, cmd, i, d.drawing, r.scene.xfAt(d.clip, t), view, size);
         };
+        r.vectors.end(&dev.ctx, &dev.heap, r.rec);
         dev.heap.bind(cmd);
         var layers: [media.Composite.max_layers]media.Composite.Layer = undefined;
         var n: usize = 0;
@@ -247,25 +252,13 @@ const Renderer = struct {
         for (r.lanes, 0..) |*l, i| {
             const x = l.cur orelse continue;
             if (n == layers.len) break;
-            // A shape: drawn now for this frame, as vectors at the output's size.
-            if (r.scene.clipOn(i, t)) |on| if (j.project.sources.items[on.clip.source].shape) |shape| if (!j.lanes[i].aux) {
-                var vv = media.Composite.View.identity(j.canvas);
-                vv.zoom = @min(@as(f32, @floatFromInt(size[0])) / @as(f32, @floatFromInt(j.canvas[0])), @as(f32, @floatFromInt(size[1])) / @as(f32, @floatFromInt(j.canvas[1])));
-                vv.camera = r.scene.camera(t);
-                try r.vectors.draw(&dev.ctx, &dev.heap, r.rec, cmd, i, shape, r.scene.xfAt(on.clip, t), vv, size);
-                dev.heap.bind(cmd);
-            };
-            const own: ?gpu.Heap.Index = if (r.scene.clipOn(i, t)) |on| (if (j.project.sources.items[on.clip.source].shape != null and !j.lanes[i].aux) r.vectors.image(i) else if (j.project.sources.items[on.clip.source].text != null and !j.lanes[i].aux) r.texts.image(on.clip.source) else null) else null;
+            const own: ?gpu.Heap.Index = if (r.scene.drawnOn(i, t) != null) r.vectors.image(i) else null;
             layers[n] = .{ .image = own orelse l.src.pool[x.slot].sampled, .xf = r.scene.laneTransform(i, t) };
             n += 1;
             r.waits[nw] = .{ .semaphore = l.src.timeline().semaphore, .value = x.value, .stage_mask = .{ .compute_shader = true }, .device_index = 0 };
             nw += 1;
         }
-        // The canvas seen whole at the output's size.
-        var view = media.Composite.View.identity(j.canvas);
-        view.zoom = @min(@as(f32, @floatFromInt(size[0])) / @as(f32, @floatFromInt(j.canvas[0])), @as(f32, @floatFromInt(size[1])) / @as(f32, @floatFromInt(j.canvas[1])));
-        view.camera = r.scene.camera(t);
-        r.comp.record(&dev.ctx, cmd, &dev.heap, layers[0..n], target, size, view);
+        try r.comp.record(&dev.ctx, r.rec, cmd, &dev.heap, layers[0..n], target, size, view);
         return r.waits[0..nw];
     }
 

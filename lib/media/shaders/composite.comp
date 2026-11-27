@@ -16,7 +16,7 @@ layout(local_size_x = 16, local_size_y = 8) in;
 layout(descriptor_heap) uniform texture2D frames[];
 layout(descriptor_heap) uniform sampler samplers[];
 layout(descriptor_heap) uniform writeonly image2D images[];
-struct Layer { uint tex; float uv[6]; float scale; float opacity; float brightness; float contrast; float saturation; float temperature;
+struct Layer { uint tex; float uv[6]; vec2 blur_uv; float opacity; float brightness; float contrast; float saturation; float temperature;
     float blur; float fx; float fy; float fw; float fh; float feather; float round; float dim; float fblur; };
 layout(buffer_reference, scalar) readonly buffer Layers { Layer l[]; };
 layout(push_constant, scalar) uniform Push {
@@ -57,7 +57,6 @@ void main() {
     for (uint i = 0u; i < p.count; i++) {
         Layer l = ls.l[i];
         vec2 uv = affine(l.uv, o);
-        float lscale = l.scale;
         // Outside the focus region (scene space): 0 inside, 1 outside.
         float out_f = 0.0;
         if (l.fw > 0.0) {
@@ -68,7 +67,9 @@ void main() {
             out_f = smoothstep(1.0, 1.0 + fe, e);
         }
         float radius = l.blur + out_f * l.fblur; // canvas heights
-        vec2 r = vec2(radius * cs.y / cs.x, radius) / max(lscale, 0.001);
+        // In scene units: the layer's uv per canvas height, worked out for it (its
+        // scale and stretch, or for a baked layer the camera and the view).
+        vec2 r = radius * l.blur_uv;
         if (radius <= 0.0 && (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))) continue;
         vec4 s = tap(l.tex, p.smp, uv, r);
         s *= 1.0 - out_f * l.dim;

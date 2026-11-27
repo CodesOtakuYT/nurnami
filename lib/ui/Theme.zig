@@ -14,6 +14,17 @@ pub const Colors = struct {
     state: [4]f32,
     track: [4]f32,
     scrim: [4]f32,
+    /// A selected row's faint highlight.
+    selection: [4]f32,
+    /// Thin lines between groups (toolbars, menus).
+    divider: [4]f32,
+    /// A card's faint background inside a surface; an off chip.
+    raised: [4]f32,
+    /// The window's own chrome (title bar, tab strips), and its glyphs.
+    chrome: [4]f32,
+    on_chrome: [4]f32,
+    /// Recording, destructive.
+    danger: [4]f32,
 };
 
 colors: Colors,
@@ -34,6 +45,12 @@ pub fn dark(text_font: []const u8) Theme {
             .state = .{ 1, 1, 1, 0.12 },
             .track = .{ 1, 1, 1, 0.28 },
             .scrim = .{ 0, 0, 0, 0.6 },
+            .selection = .{ 1, 1, 1, 0.03 },
+            .divider = .{ 1, 1, 1, 0.05 },
+            .raised = .{ 1, 1, 1, 0.007 },
+            .chrome = .{ 0.035, 0.035, 0.045, 1 },
+            .on_chrome = .{ 0.85, 0.85, 0.88, 1 },
+            .danger = .{ 0.95, 0.2, 0.2, 1 },
         },
         .text_font = text_font,
     };

@@ -105,15 +105,29 @@ pub const Options = struct {
     edge_px: f32 = 7,
 };
 
+/// The clips a drag of `id` moves (or trims): it, its links, and the selection
+/// it's in — unless `alone`.
+fn movingWith(fa: std.mem.Allocator, s: *const ProjectSession, id: Project.ClipId, alone: bool) []const Project.ClipId {
+    var out: std.ArrayList(Project.ClipId) = .empty;
+    out.append(fa, id) catch @panic("oom");
+    if (alone) return out.items;
+    const base: []const Project.ClipId = if (s.isSelected(id)) s.sel.items else &.{id};
+    for (base) |b| {
+        const g = s.project.group(fa, b) catch @panic("oom");
+        for (g) |x| if (std.mem.indexOfScalar(Project.ClipId, out.items, x) == null) out.append(fa, x) catch @panic("oom");
+    }
+    return out.items;
+}
+
 /// Display rows: project track indices, top to bottom.
 fn rows(fa: std.mem.Allocator, p: *const Project) []usize {
     var out: std.ArrayList(usize) = .empty;
     var i = p.tracks.items.len;
     while (i > 0) {
         i -= 1;
-        if (p.tracks.items[i].kind == .video) out.append(fa, i) catch {};
+        if (p.tracks.items[i].kind == .video) out.append(fa, i) catch @panic("oom");
     }
-    for (p.tracks.items, 0..) |t, j| if (t.kind == .audio) out.append(fa, j) catch {};
+    for (p.tracks.items, 0..) |t, j| if (t.kind == .audio) out.append(fa, j) catch @panic("oom");
     return out.items;
 }
 
@@ -242,7 +256,8 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     const t_ptr = snapToMarker(p, view, tOf(view, px));
     // Snap a time to the playhead or a clip edge (other than `except`) within reach.
     const Snap = struct {
-        fn to(pr: *const Project, v: *const View, t: i64, hd: i64, except: Project.ClipId, reach: f32) i64 {
+        /// The clips moving along (`moving`) are no snap targets: they move too.
+        fn to(pr: *const Project, v: *const View, t: i64, hd: i64, moving: []const Project.ClipId, reach: f32) i64 {
             var best = t;
             var bd: f32 = reach;
             const cands = [_]i64{ hd, 0 };
@@ -254,7 +269,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                 }
             }
             for (pr.tracks.items) |*tr| for (tr.clips.items) |c| {
-                if (c.id == except) continue;
+                if (std.mem.indexOfScalar(Project.ClipId, moving, c.id) != null) continue;
                 for ([_]i64{ c.at, c.end() }) |e| {
                     const d = @abs(xOf(v, e) - xOf(v, t));
                     if (d < bd) {
@@ -401,7 +416,8 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             const len_s: f32 = @floatCast(@as(f64, @floatFromInt(c.len())) / 1e9);
             const ptr_s: f32 = @floatCast(@as(f64, @floatFromInt(t_ptr - c.at)) / 1e9);
             if (fd.out) xf.fade_out = std.math.clamp(len_s - ptr_s, 0, len_s - xf.fade_in) else xf.fade_in = std.math.clamp(ptr_s, 0, len_s - xf.fade_out);
-            if (it.pressed) s.preview(c.id, xf);
+            // Only the fades are previewed: the clip's animation plays on.
+            if (it.pressed) s.previewFades(c.id, xf.fade_in, xf.fade_out);
             if (it.released) {
                 commit = .{ .transform = .{ .clip = c.id, .xf = xf } };
             }
@@ -415,10 +431,11 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                 to_row = ri;
             };
             var at: i64 = @max(0, t_ptr - mv.grab);
-            // Snap either edge.
+            // Snap either edge (not to what moves with it: the selection, links).
             const reach: f32 = if (s.snap) o.snap_px else 0;
-            const s0 = Snap.to(p, view, at, head, c.id, reach);
-            const s1 = Snap.to(p, view, at + c.len(), head, c.id, reach);
+            const moving = movingWith(fa, s, c.id, u.mods.alt);
+            const s0 = Snap.to(p, view, at, head, moving, reach);
+            const s1 = Snap.to(p, view, at + c.len(), head, moving, reach);
             if (s0 != at) at = s0 else if (s1 != at + c.len()) at = s1 - c.len();
             // Shown only once it would land somewhere else (a click selects;
             // nothing lights up).
@@ -427,13 +444,17 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             if (it.released and moved) commit = .{ .move = .{ .clip = c.id, .track = order[to_row], .at = ghost.?.at, .alone = u.mods.alt } };
         },
         .trim_in => |id| if (p.clip(id)) |c| {
-            const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at - c.in, c.end() - Project.min_clip), head, id, if (s.snap) o.snap_px else 0);
+            // Snapped, then kept where it can go (no further left than the
+            // footage or the timeline's start).
+            const snapped = Snap.to(p, view, t_ptr, head, movingWith(fa, s, id, u.mods.alt), if (s.snap) o.snap_px else 0);
+            const edge = std.math.clamp(snapped, @max(0, c.at - c.in), c.end() - Project.min_clip);
             trimmed = .{ .clip = id, .at = edge, .end = c.end() };
             if (it.released and edge != c.at) commit = .{ .set_in = .{ .clip = id, .in = c.in + (edge - c.at), .alone = u.mods.alt } };
         },
         .trim_out => |id| if (p.clip(id)) |c| {
             const src_left = p.sources.items[c.source].duration - c.out;
-            const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at + Project.min_clip, c.end() + src_left), head, id, if (s.snap) o.snap_px else 0);
+            const snapped = Snap.to(p, view, t_ptr, head, movingWith(fa, s, id, u.mods.alt), if (s.snap) o.snap_px else 0);
+            const edge = std.math.clamp(snapped, c.at + Project.min_clip, c.end() + src_left);
             trimmed = .{ .clip = id, .at = c.at, .end = edge };
             if (it.released and edge != c.end()) commit = .{ .set_out = .{ .clip = id, .out = c.out + (edge - c.end()), .alone = u.mods.alt } };
         },
@@ -483,7 +504,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             if (xf.fade_out > 0) lines.append(fa, .{ .a = .{ x1 - fpx(xf.fade_out, nspp), y0 }, .b = .{ x1, y1 } }) catch {};
             // Keyframes: diamonds along the clip's bottom edge.
             for (c.keys.slice()) |key| {
-                const kt = c.at + (key.t - c.in);
+                const kt = c.timelineAt(key.t);
                 if (kt < c.at or kt >= c.end()) continue;
                 const kx = x0 + @as(f32, @floatCast(@as(f64, @floatFromInt(kt - c.at)) / nspp));
                 const ky = top + h - 8;
@@ -492,11 +513,12 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                 lines.append(fa, .{ .a = .{ kx + 4, ky }, .b = .{ kx, ky + 4 }, .key = true }) catch {};
                 lines.append(fa, .{ .a = .{ kx, ky + 4 }, .b = .{ kx - 4, ky }, .key = true }) catch {};
             }
-            if (xf.dissolve > 0) {
-                const hw = fpx(xf.dissolve / 2, nspp);
+            // The dissolve as built (it may be shorter than asked, or none).
+            for (s.dissolves.items) |dv| if (dv.a == c.id) {
+                const hw: f32 = @floatCast(@as(f64, @floatFromInt(dv.half)) / nspp);
                 lines.append(fa, .{ .a = .{ x1 - hw, y0 }, .b = .{ x1 + hw, y1 } }) catch {};
                 lines.append(fa, .{ .a = .{ x1 - hw, y1 }, .b = .{ x1 + hw, y0 } }) catch {};
-            }
+            };
             if (tr.kind == .audio and s.waves.items[c.source] != null) {
                 // The visible part's waveform, drawn on the GPU at its pixel size.
                 const vx0 = @max(x0 + 2, 0);
