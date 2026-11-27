@@ -28,6 +28,9 @@ speed: f32 = 1,
 chunk_speed: f32 = 1,
 tempo: ?*media.Tempo = null,
 tempo_flushed: bool = false,
+/// Follow a speed that changes continuously (`setLiveSpeed`, no restarts): the
+/// unclocked mode, where video leads and audio follows.
+live: bool = false,
 
 pub const OutputOptions = struct {
     /// PipeWire node name/serial to play on (null = the default sink, follows it).
@@ -170,7 +173,9 @@ pub fn restart(s: *Sound, at: i64) !void {
     if (s.tempo) |t| t.deinit();
     s.tempo = null;
     s.tempo_flushed = false;
-    if (s.speed != 1) s.tempo = try media.Tempo.init(s.rt.gpa, s.master().stream.format.rate, s.master().stream.format.channels, s.speed);
+    if (s.live) {
+        s.tempo = try media.Tempo.init(s.rt.gpa, s.master().stream.format.rate, s.master().stream.format.channels, s.speed, .live);
+    } else if (s.speed != 1) s.tempo = try media.Tempo.init(s.rt.gpa, s.master().stream.format.rate, s.master().stream.format.channels, s.speed, .fixed);
 }
 
 /// Change speed; takes effect from `at` (the caller stopped the outputs and starts
@@ -178,6 +183,19 @@ pub fn restart(s: *Sound, at: i64) !void {
 pub fn setSpeed(s: *Sound, speed: f32, at: i64) !void {
     s.speed = speed;
     try s.restart(at);
+}
+
+/// Enter/leave live speed (takes effect from `at`; caller stops/starts outputs).
+pub fn setLive(s: *Sound, on: bool, at: i64) !void {
+    s.live = on;
+    try s.restart(at);
+}
+
+/// Live mode: follow `speed` now (clamped to the live range); no gap.
+pub fn setLiveSpeed(s: *Sound, speed: f32) !void {
+    std.debug.assert(s.live);
+    s.speed = std.math.clamp(speed, media.Tempo.live_min, media.Tempo.live_max);
+    try s.tempo.?.setSpeed(s.speed);
 }
 
 /// The next chunk to distribute (media-time stamped, speed applied), or null at the
@@ -232,7 +250,7 @@ pub fn fill(s: *Sound) !void {
         };
         s.chunk = c.samples;
         s.chunk_pts = c.pts_ns;
-        s.chunk_speed = if (s.tempo != null) s.speed else 1;
+        s.chunk_speed = if (s.tempo) |t| t.speed else 1;
         for (s.outs.items) |o| o.taken = 0;
     }
 }

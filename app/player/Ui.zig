@@ -94,8 +94,8 @@ fn layout(a: *const App, w: f32, h: f32) Layout {
         b.set(id, .{ .x = rx, .y = row_y, .w = btn, .h = btn });
         rx -= 2;
     }
-    rx -= 64;
-    b.set(.speed, .{ .x = rx, .y = row_y, .w = 64, .h = btn });
+    rx -= 84;
+    b.set(.speed, .{ .x = rx, .y = row_y, .w = 84, .h = btn });
 
     const n = menuLen(a);
     const menu: ?Rect = if (a.menu) |m| blk: {
@@ -129,9 +129,14 @@ fn menuItems(a: *const App, out: *[max_items]Item) []Item {
     var n: usize = 0;
     const p = a.player;
     switch (a.menu orelse return out[0..0]) {
-        .speed => for (App.speeds) |s| {
-            out[n] = .{ .action = .{ .set_speed = s }, .current = p.speed == s };
-            out[n].setLabel("{d}×{s}", .{ s, if (s == 1) "  (normal)" else "" });
+        .speed => {
+            for (App.speeds) |s| {
+                out[n] = .{ .action = .{ .set_speed = s }, .current = !p.unclocked and p.speed == s };
+                out[n].setLabel("{d}×{s}", .{ s, if (s == 1) "  (normal)" else "" });
+                n += 1;
+            }
+            out[n] = .{ .action = .toggle_unclocked, .current = p.unclocked };
+            out[n].setLabel("Max — as fast as decoding", .{});
             n += 1;
         },
         .audio => {
@@ -320,10 +325,10 @@ pub fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget)
             const r = l.buttons.get(b);
             if (over == .button and over.button == b) g.rounded(r.x, r.y, r.w, r.h, 8, hover_bg);
             if (b == .speed) {
-                var sb: [16]u8 = undefined;
-                const st: []const u8 = std.fmt.bufPrint(&sb, "{d}×", .{p.speed}) catch "";
+                var sb: [24]u8 = undefined;
+                const st: []const u8 = (if (p.unclocked) std.fmt.bufPrint(&sb, "max {d:.1}×", .{p.rate}) else std.fmt.bufPrint(&sb, "{d}×", .{p.speed})) catch "";
                 const sw = d.width(&a.font, st);
-                _ = d.txt(&a.font, r.x + (r.w - sw) / 2, r.y + 11, if (p.speed == 1) white else accent, st);
+                _ = d.txt(&a.font, r.x + (r.w - sw) / 2, r.y + 11, if (p.speed == 1 and !p.unclocked) white else accent, st);
                 continue;
             }
             const cp: u21 = switch (b) {
@@ -528,6 +533,7 @@ fn dragTo(u: *Ui, a: *App, final: bool) void {
 ///   Space / K   play/pause           ← →  5 s (hold: scrub)      J L  10 s
 ///   ↑ ↓         volume               M    mute                  F    fullscreen
 ///   , .         frame step           [ ]  speed                 Backspace  normal speed
+///   U           unclocked: as fast as decoding (audio follows)
 ///   C           subtitles            A    audio track           S    screenshot
 ///   N / PgDn    next                 P / PgUp  previous          0–9  jump to 0–90%
 ///   Home End    start / end          D    debug overlay         Esc  leave fullscreen / menu
@@ -548,6 +554,7 @@ pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
         '[' => .{ .speed_step = -1 },
         ']' => .{ .speed_step = 1 },
         0xff08 => .{ .set_speed = 1 }, // BackSpace
+        'u' => if (repeat) null else .toggle_unclocked,
         'c' => if (repeat) null else .cycle_subs,
         'a' => if (repeat) null else .cycle_audio,
         's' => if (repeat) null else .screenshot,

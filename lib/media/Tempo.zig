@@ -4,6 +4,10 @@
 //! stays exact at any speed.
 //!
 //! atempo takes factors in [0.5, 100] per instance; slower speeds chain two.
+//!
+//! Two modes: `fixed` (one speed for the Tempo's life: the fewest stages, best
+//! quality) and `live` (`setSpeed` while running, no restart: four stages sharing
+//! the factor, so any speed in [1/16, 16] keeps each stage within [0.5, 2]).
 const Tempo = @This();
 const std = @import("std");
 const c = @import("c");
@@ -12,6 +16,12 @@ const AudioDecoder = @import("AudioDecoder.zig");
 
 pub const min_speed = 0.25;
 pub const max_speed = 4.0;
+/// Range of a live Tempo.
+pub const live_min = 1.0 / 16.0;
+pub const live_max = 16.0;
+const live_stages = 4;
+
+pub const Mode = enum { fixed, live };
 
 const ns_base: c.AVRational = .{ .num = 1, .den = 1_000_000_000 };
 
@@ -25,12 +35,21 @@ rate: u32,
 channels: u32,
 speed: f32,
 buf: std.ArrayList(f32) = .empty,
-/// atempo stamps output on the *output* timeline from the first input's pts;
-/// media time = origin + (out_pts − origin) × speed.
-origin: ?i64 = null,
+mode: Mode,
+stages: u32 = 0,
+/// atempo stamps output on the *output* timeline (from the first input's pts).
+/// Media time of output pts `t` = origin_media + (t − origin_out) × speed; a live
+/// speed change re-anchors at the end of what was already pulled.
+origin_media: ?i64 = null,
+origin_out: i64 = 0,
+/// Output pts just past the last pulled chunk.
+next_out: i64 = 0,
 
-pub fn init(gpa: std.mem.Allocator, rate: u32, channels: u32, speed: f32) !*Tempo {
-    std.debug.assert(speed >= min_speed and speed <= max_speed);
+pub fn init(gpa: std.mem.Allocator, rate: u32, channels: u32, speed: f32, mode: Mode) !*Tempo {
+    switch (mode) {
+        .fixed => std.debug.assert(speed >= min_speed and speed <= max_speed),
+        .live => std.debug.assert(speed >= live_min and speed <= live_max),
+    }
     const self = try gpa.create(Tempo);
     errdefer gpa.destroy(self);
     const graph = c.avfilter_graph_alloc() orelse return error.OutOfMemory;
@@ -55,7 +74,7 @@ pub fn init(gpa: std.mem.Allocator, rate: u32, channels: u32, speed: f32) !*Temp
     var left: f64 = speed;
     var i: u32 = 0;
     while (true) : (i += 1) {
-        const f = std.math.clamp(left, 0.5, 2.0);
+        const f = if (mode == .live) std.math.pow(f64, speed, 1.0 / @as(f64, live_stages)) else std.math.clamp(left, 0.5, 2.0);
         var fa: [32]u8 = undefined;
         var name: [16]u8 = undefined;
         var st: ?*c.AVFilterContext = null;
@@ -65,7 +84,8 @@ pub fn init(gpa: std.mem.Allocator, rate: u32, channels: u32, speed: f32) !*Temp
         if (r < 0) return averr("avfilter_link", r);
         prev = st.?;
         left /= f;
-        if (@abs(left - 1.0) < 1e-6) break;
+        if (mode == .live and i + 1 == live_stages) break;
+        if (mode == .fixed and @abs(left - 1.0) < 1e-6) break;
     }
     r = c.avfilter_link(prev, 0, sink, 0);
     if (r < 0) return averr("avfilter_link", r);
@@ -81,6 +101,8 @@ pub fn init(gpa: std.mem.Allocator, rate: u32, channels: u32, speed: f32) !*Temp
         .rate = rate,
         .channels = channels,
         .speed = speed,
+        .mode = mode,
+        .stages = i + 1,
     };
     return self;
 }
@@ -105,7 +127,11 @@ pub fn push(self: *Tempo, samples: []const f32, pts_ns: i64) !void {
     c.av_channel_layout_default(&f.*.ch_layout, @intCast(self.channels));
     f.*.nb_samples = frames;
     f.*.pts = pts_ns;
-    if (self.origin == null) self.origin = pts_ns;
+    if (self.origin_media == null) {
+        self.origin_media = pts_ns;
+        self.origin_out = pts_ns;
+        self.next_out = pts_ns;
+    }
     var r = c.av_frame_get_buffer(f, 0);
     if (r < 0) return averr("av_frame_get_buffer", r);
     defer c.av_frame_unref(f);
@@ -130,14 +156,38 @@ pub fn pull(self: *Tempo) !?AudioDecoder.Chunk {
     const n: usize = @intCast(self.out.*.nb_samples);
     try self.buf.resize(self.gpa, n * self.channels);
     @memcpy(self.buf.items, @as([*]const f32, @ptrCast(@alignCast(self.out.*.data[0])))[0 .. n * self.channels]);
-    const o = self.origin.?;
-    const media: i64 = o + @as(i64, @intFromFloat(@as(f64, @floatFromInt(self.out.*.pts - o)) * self.speed));
+    const media = self.mediaOf(self.out.*.pts);
+    self.next_out = self.out.*.pts + @as(i64, @intCast(n * std.time.ns_per_s / self.rate));
     return .{ .samples = self.buf.items, .frames = @intCast(n), .pts_ns = media };
+}
+
+fn mediaOf(self: *const Tempo, out_pts: i64) i64 {
+    return self.origin_media.? + @as(i64, @intFromFloat(@as(f64, @floatFromInt(out_pts - self.origin_out)) * self.speed));
+}
+
+/// Live mode: change speed without restarting. Audio already inside the filter
+/// comes out at a mix of the two speeds (a few ms); media time stays continuous.
+pub fn setSpeed(self: *Tempo, speed: f32) !void {
+    std.debug.assert(self.mode == .live);
+    const s = std.math.clamp(speed, live_min, live_max);
+    if (self.origin_media != null) {
+        self.origin_media = self.mediaOf(self.next_out);
+        self.origin_out = self.next_out;
+    }
+    self.speed = s;
+    var arg: [32]u8 = undefined;
+    const a = try std.fmt.bufPrintSentinel(&arg, "{d}", .{std.math.pow(f64, s, 1.0 / @as(f64, live_stages))}, 0);
+    for (0..self.stages) |i| {
+        var name: [16]u8 = undefined;
+        const n = try std.fmt.bufPrintSentinel(&name, "t{d}", .{i}, 0);
+        const r = c.avfilter_graph_send_command(self.graph, n.ptr, "tempo", a.ptr, null, 0, 0);
+        if (r < 0) return averr("atempo tempo command", r);
+    }
 }
 
 test "atempo 2x halves the frames and keeps media time" {
     const gpa = std.testing.allocator;
-    const t = try init(gpa, 48000, 2, 2.0);
+    const t = try init(gpa, 48000, 2, 2.0, .fixed);
     defer t.deinit();
     var tone: [48000 * 2]f32 = undefined;
     for (0..48000) |i| {
@@ -163,4 +213,27 @@ test "atempo 2x halves the frames and keeps media time" {
     try std.testing.expectEqual(@as(?i64, 0), first_pts);
     // 2 s of output for 4 s of input, within one filter window.
     try std.testing.expect(out_frames > 48000 * 2 - 2400 and out_frames <= 48000 * 2 + 2400);
+}
+
+test "live speed change: no restart, media time continuous" {
+    const gpa = std.testing.allocator;
+    const t = try init(gpa, 48000, 2, 1.0, .live);
+    defer t.deinit();
+    var tone: [4800 * 2]f32 = @splat(0.1);
+    var media_end: i64 = 0;
+    var out_frames: usize = 0;
+    // 2 s at 1x, then 4 s of input at 4x (≈1 s of output).
+    for (0..60) |k| {
+        if (k == 20) try t.setSpeed(4);
+        try t.push(&tone, @intCast(k * 100 * std.time.ns_per_ms));
+        while (try t.pull()) |ch| {
+            if (media_end != 0) try std.testing.expect(@abs(ch.pts_ns - media_end) < 5 * std.time.ns_per_ms); // continuous
+            media_end = ch.pts_ns + @as(i64, @intFromFloat(@as(f64, @floatFromInt(ch.frames)) * 1e9 / 48000.0 * t.speed));
+            out_frames += ch.frames;
+        }
+    }
+    try t.flush();
+    while (try t.pull()) |ch| out_frames += ch.frames;
+    // 2 s + 1 s of output, within a filter window.
+    try std.testing.expect(out_frames > 48000 * 3 - 9600 and out_frames < 48000 * 3 + 9600);
 }

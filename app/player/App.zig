@@ -49,7 +49,10 @@ pub const Action = union(enum) {
     exit_fullscreen,
     /// Steps through `speeds`.
     speed_step: i8,
+    /// Leaves unclocked mode.
     set_speed: f32,
+    /// As fast as decoding goes; audio follows (Player.setUnclocked).
+    toggle_unclocked,
     cycle_audio,
     set_audio: u32,
     cycle_subs,
@@ -372,11 +375,19 @@ fn actOrFail(a: *App, action: Action) !void {
             a.win.wl_window.setFullscreen(false);
         },
         .speed_step => |d| {
+            try p.setUnclocked(false);
             const cur = std.mem.indexOfScalar(f32, &speeds, p.speed) orelse 3;
             const next: usize = @intCast(std.math.clamp(@as(i64, @intCast(cur)) + d, 0, speeds.len - 1));
             try a.setSpeed(speeds[next]);
         },
-        .set_speed => |s| try a.setSpeed(s),
+        .set_speed => |s| {
+            try p.setUnclocked(false);
+            try a.setSpeed(s);
+        },
+        .toggle_unclocked => {
+            try p.setUnclocked(!p.unclocked);
+            a.say("{s}", .{if (p.unclocked) "Max speed (unclocked): as fast as decoding" else "Clocked playback"});
+        },
         .cycle_audio => {
             var buf: [32]media.tracks.Track = undefined;
             const list = p.tracks.of(.audio, &buf);

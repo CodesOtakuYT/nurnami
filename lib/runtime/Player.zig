@@ -30,6 +30,13 @@ path: []const u8,
 tracks: media.tracks.List,
 /// Playback speed (both clock sources); see setSpeed.
 speed: f32 = 1,
+/// Unclocked: no clock — every vsync shows the newest decoded frame, so playback
+/// runs as fast as decoding; the audio follows the video's measured rate (pitch
+/// kept) and is re-synced when it drifts. See setUnclocked.
+unclocked: bool = false,
+/// The video's measured rate (media s per wall s) in unclocked mode, smoothed.
+rate: f32 = 1,
+rate_probe: ?struct { at: i64, pos: i64 } = null,
 volume: f32 = 1,
 /// A seek requested while the previous one is still landing: issued the moment it
 /// lands (scrubbing shows every landing instead of none).
@@ -130,6 +137,11 @@ pub fn addView(p: *Player, parent: *rt_mod.Layer, o: Video.Options) !*Video {
 fn mediaAt(ctx: *anyopaque, t: i64) ?i64 {
     const p: *Player = @ptrCast(@alignCast(ctx));
     if (p.state != .playing) return null;
+    if (p.unclocked) {
+        // The newest decoded frame: the view draws it and culls everything older.
+        const q = &p.view.queue;
+        return if (q.len > 0) q.entries[q.len - 1].pts else p.view.last_drawn;
+    }
     if (p.sound) |s| return s.mediaAt(t);
     const b = p.system.?;
     return b.media + @as(i64, @intFromFloat(@as(f64, @floatFromInt(t - b.at)) * p.speed));
@@ -156,7 +168,7 @@ pub fn update(p: *Player) !void {
         },
         .playing => if ((p.sound == null or p.sound.?.done) and p.video.finished()) {
             p.to(.ended);
-        },
+        } else if (p.unclocked) try p.followVideo(),
         .paused, .ended => {},
     }
     if (p.state != .landing) if (p.sound) |s| try s.fill();
@@ -192,7 +204,9 @@ pub fn position(p: *Player) i64 {
         .landing => |l| l.target,
         .paused => |at| at,
         .ended => p.duration(),
-        .playing => mediaAt(p, sys.time.monotonicNs()) orelse p.video.landed orelse 0,
+        // Unclocked, the clock is the newest decoded frame; what's on screen is the
+        // last drawn one.
+        .playing => if (p.unclocked) p.view.last_drawn orelse p.video.landed orelse 0 else mediaAt(p, sys.time.monotonicNs()) orelse p.video.landed orelse 0,
     };
 }
 
@@ -277,6 +291,49 @@ pub fn setSpeed(p: *Player, speed: f32) !void {
         },
     }
     log.debug("speed {d}", .{r});
+}
+
+/// Unclocked mode on/off (see `unclocked`). Off returns to `speed` on the clock.
+pub fn setUnclocked(p: *Player, on: bool) !void {
+    if (on == p.unclocked) return;
+    const at = p.position();
+    p.unclocked = on;
+    p.rate = 1;
+    p.rate_probe = null;
+    if (p.sound) |s| {
+        const playing = p.state == .playing;
+        if (playing) s.stop();
+        if (!on) s.speed = p.speed;
+        try s.setLive(on, at);
+        if (playing) s.start();
+    }
+    if (!on and p.state == .playing and p.sound == null) p.system = .{ .at = sys.time.monotonicNs(), .media = at };
+    log.debug("unclocked {}", .{on});
+}
+
+/// Unclocked, per tick: measure the video's rate, have the audio follow it, and
+/// re-sync the audio if it drifted (it can't keep up past the stretcher's range).
+fn followVideo(p: *Player) !void {
+    const now = sys.time.monotonicNs();
+    const pos = p.view.last_drawn orelse return;
+    const probe = p.rate_probe orelse {
+        p.rate_probe = .{ .at = now, .pos = pos };
+        return;
+    };
+    const dt = now - probe.at;
+    if (dt < 200 * std.time.ns_per_ms) return;
+    const measured: f32 = @floatCast(@as(f64, @floatFromInt(pos - probe.pos)) / @as(f64, @floatFromInt(dt)));
+    p.rate = std.math.clamp(p.rate * 0.6 + measured * 0.4, media.Tempo.live_min, media.Tempo.live_max);
+    p.rate_probe = .{ .at = now, .pos = pos };
+    const s = p.sound orelse return;
+    try s.setLiveSpeed(p.rate);
+    const heard = s.mediaAt(now) orelse return;
+    if (@abs(heard - pos) > 400 * std.time.ns_per_ms) {
+        s.stop();
+        try s.restart(pos);
+        s.start();
+        log.debug("unclocked: audio re-synced ({d} ms off)", .{@divTrunc(heard - pos, std.time.ns_per_ms)});
+    }
 }
 
 /// The audio stream playing (container index), or null without audio.
