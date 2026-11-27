@@ -857,7 +857,8 @@ fn measureContent(u: *Ui, i: u32, c: Constraints) [2]f32 {
             var h: f32 = 0;
             var ch = n.first;
             while (ch != none) : (ch = u.nodes.items[ch].next) {
-                const s = u.measure(ch, c);
+                // Floating content (tooltips, bubbles) isn't bound by its anchor's size.
+                const s = u.measure(ch, if (u.nodes.items[ch].m.float_centered) .{ .max_w = std.math.inf(f32), .max_h = std.math.inf(f32) } else c);
                 if (u.nodes.items[ch].m.floating) continue;
                 w = @max(w, s[0]);
                 h = @max(h, s[1]);
@@ -880,7 +881,7 @@ fn measureLinear(u: *Ui, i: u32, c: Constraints, horizontal: bool) [2]f32 {
     while (ch != none) : (ch = u.nodes.items[ch].next) {
         const m = u.nodes.items[ch].m;
         if (m.floating) {
-            _ = u.measure(ch, c);
+            _ = u.measure(ch, if (m.float_centered) .{ .max_w = std.math.inf(f32), .max_h = std.math.inf(f32) } else c);
             continue;
         }
         if (m.weight > 0) {
@@ -909,6 +910,15 @@ fn measureLinear(u: *Ui, i: u32, c: Constraints, horizontal: bool) [2]f32 {
         }
     }
     return if (horizontal) .{ used, cross } else .{ cross, used };
+}
+
+/// A floating child: at the content origin, or centered on it (float_centered).
+fn placeFloating(u: *Ui, ch: u32, inner: Rect) void {
+    const c = u.nodes.items[ch];
+    if (!c.m.float_centered) return u.place(ch, inner.x, inner.y);
+    const ow = c.size[0] + c.m.outer.horizontal();
+    const oh = c.size[1] + c.m.outer.vertical();
+    u.place(ch, inner.x + (inner.w - ow) / 2, inner.y + (inner.h - oh) / 2);
 }
 
 /// Children that take space (not floating).
@@ -963,7 +973,7 @@ fn place(u: *Ui, i: u32, x: f32, y: f32) void {
             while (ch != none) : (ch = u.nodes.items[ch].next) {
                 const c = u.nodes.items[ch];
                 if (c.m.floating) {
-                    u.place(ch, inner.x, inner.y);
+                    u.placeFloating(ch, inner);
                     continue;
                 }
                 const ow = c.size[0] + c.m.outer.horizontal();
@@ -1005,7 +1015,7 @@ fn placeLinear(u: *Ui, i: u32, inner: Rect, horizontal: bool) void {
     while (ch != none) : (ch = u.nodes.items[ch].next) {
         const c = u.nodes.items[ch];
         if (c.m.floating) {
-            u.place(ch, inner.x, inner.y);
+            u.placeFloating(ch, inner);
             continue;
         }
         const ow = c.size[0] + c.m.outer.horizontal();
@@ -1096,8 +1106,12 @@ fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
         .text => u.drawText(n, p, inner),
         .canvas => if (n.canvas) |c| c.draw(c.ctx, p, inner),
         .picture => if (n.picture) |pc| if (pc.pic.sampled) |slot| {
+            // On whole pixels at the image's own size (renderPictures rounds the
+            // same way): 1:1 texels, no resampling blur.
+            const pw = @max(1, @round(inner.w * u.scale));
+            const ph = @max(1, @round(inner.h * u.scale));
             p.quads.add(.{
-                .rect = .{ inner.x * u.scale, inner.y * u.scale, inner.w * u.scale, inner.h * u.scale },
+                .rect = .{ @round(inner.x * u.scale + (inner.w * u.scale - pw) / 2), @round(inner.y * u.scale + (inner.h * u.scale - ph) / 2), pw, ph },
                 .color = if (pc.color) |c| gpu.color.srgbToLinear(p.fade(gpu.color.premultiply(c))) else .{ p.alpha, p.alpha, p.alpha, p.alpha },
                 .texture = slot.slot(),
                 .sampler = p.quads.heap.linear,

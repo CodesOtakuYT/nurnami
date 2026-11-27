@@ -187,7 +187,7 @@ pub fn tooltip(u: *Ui, it: Ui.Interaction, label: []const u8, delay_ms: i64) voi
     const on = (it.hovered and it.hover_ns > delay_ms * std.time.ns_per_ms) or it.focused;
     const t = u.animate(if (on) 1 else 0, 120);
     if (t < 0.01) return;
-    const tip = u.box(Modifier.init().height(26).padding(.xy(10, 0)).background(u.theme.colors.surface).rounded(6).shadow(4).floatingOver().offsetBy(0, -34 - 4 * (1 - t)).alphaOf(t), .{ .content_align = .{ .center, .center } });
+    const tip = u.box(Modifier.init().height(26).padding(.xy(10, 0)).background(u.theme.colors.surface).rounded(6).shadow(4).floatingCentered().offsetBy(0, -34 - 4 * (1 - t)).alphaOf(t), .{ .content_align = .{ .center, .center } });
     defer tip.end();
     _ = u.text(.{}, label, .{ .face = .label });
 }
@@ -353,3 +353,24 @@ test "text field takes typed keys while focused; the app doesn't see them" {
 const test_icon: Ui.Icon =
     \\<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M5 5 L19 19" stroke="#000" stroke-width="2"/></svg>
 ;
+
+test "a tooltip over a small button gets its full text width, centered" {
+    const testing = std.testing;
+    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular));
+    defer u.deinit();
+    var anchor: Ui.Rect = undefined;
+    var tip: Ui.Rect = undefined;
+    for (0..2) |_| {
+        u.begin(.{ 400, 200 }, 1, 0);
+        const b = u.box(Modifier.init().size(40, 40).offsetBy(100, 100), .{ .content_align = .{ .center, .center } });
+        const t = u.box(Modifier.init().height(26).padding(.xy(10, 0)).floatingCentered(), .{});
+        _ = u.text(.{}, "Play / pause (Space)", .{});
+        t.end();
+        b.end();
+        u.end();
+        anchor = u.rectOf(b);
+        tip = u.rectOf(t);
+    }
+    try testing.expect(tip.w > 100); // the whole label, not the 40-unit anchor
+    try testing.expectApproxEqAbs(anchor.x + anchor.w / 2, tip.x + tip.w / 2, 0.5);
+}

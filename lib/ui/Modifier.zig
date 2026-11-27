@@ -58,6 +58,9 @@ offset: [2]f32 = .{ 0, 0 },
 /// parent's content origin (then `offset`), never changing the parent's size —
 /// so it can't move what's under the pointer that made it appear.
 floating: bool = false,
+/// Floating, sized by its own content (not bound by the parent's size) and
+/// centered on the parent (then `offset`): tooltips over small anchors.
+float_centered: bool = false,
 /// Children are drawn (and hit) only inside this element's bounds (rounded by
 /// `radius`).
 clip: bool = false,
@@ -201,6 +204,12 @@ pub fn clipped(m: Modifier) Modifier {
 pub fn floatingOver(m: Modifier) Modifier {
     var r = m;
     r.floating = true;
+    return r;
+}
+pub fn floatingCentered(m: Modifier) Modifier {
+    var r = m;
+    r.floating = true;
+    r.float_centered = true;
     return r;
 }
 pub fn offsetBy(m: Modifier, x: f32, y: f32) Modifier {
