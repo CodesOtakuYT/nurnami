@@ -40,14 +40,19 @@ selected: ?usize = null,
 /// ambiguous when clips overlap in the source: the last one sought wins).
 current: ?usize = null,
 job: ?*media.cut.Job = null,
+/// Thumbnails of the file for the strip (by source time: edits keep them).
+thumbs: ?*media.Thumbnails = null,
 
 pub fn deinit(e: *Edit) void {
+    if (e.thumbs) |th| th.destroy();
     if (e.tl) |*t| t.deinit();
     if (e.job) |j| _ = j.join() catch {};
 }
 
 /// The file changed: its timeline goes (an export keeps running).
 pub fn reset(e: *Edit) void {
+    if (e.thumbs) |th| th.destroy();
+    e.thumbs = null;
     if (e.tl) |*t| t.deinit();
     e.tl = null;
     e.selected = null;
@@ -69,6 +74,10 @@ pub fn toggle(e: *Edit, a: *App) !void {
         t.undo_stack.clearRetainingCapacity();
         e.tl = t;
         e.current = 0;
+        e.thumbs = media.Thumbnails.start(a.rt.gpa, &a.dev.ctx, &a.dev.heap, a.player.path, .{}) catch |err| blk: {
+            a.say(icons.@"circle-alert", "No thumbnails: {t}", .{err});
+            break :blk null;
+        };
     }
     a.say(icons.scissors, "{s}", .{if (e.on) "Editing: B split · I/O trim · Delete remove · −/= move · Z/Y undo · X export" else "Editing off"});
 }

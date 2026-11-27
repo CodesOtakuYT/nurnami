@@ -1,0 +1,26 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_GOOGLE_include_directive : require
+#include "color.glsl"
+// A decoded frame (source-encoded R'G'B') → a thumbnail: box-filtered down (4×4
+// bilinear taps per texel: no aliasing at large ratios) and decoded to linear light
+// normalized to the source's range, clamped to SDR (thumbnails don't tone-map).
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(descriptor_heap) uniform texture2D frames[];
+layout(descriptor_heap) uniform sampler samplers[];
+layout(descriptor_heap) uniform writeonly image2D images[];
+layout(push_constant, scalar) uniform Push { uvec2 size; uint src; uint dst; uint smp; uint tf; float lmin; float lmax; } p;
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, p.size))) return;
+    vec2 texel = 1.0 / vec2(p.size);
+    vec3 c = vec3(0.0);
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            vec2 uv = (vec2(id) + (vec2(x, y) + 0.5) / 4.0) * texel;
+            c += to_linear(texture(sampler2D(frames[p.src], samplers[p.smp]), uv).rgb, p.tf, p.lmin, p.lmax);
+        }
+    imageStore(images[p.dst], ivec2(id), vec4(clamp(c / 16.0, 0.0, 1.0), 1.0));
+}

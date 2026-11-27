@@ -1124,6 +1124,14 @@ pub const Painter = struct {
         for (pts[0 .. pts.len - 1], pts[1..]) |a, b| p.line(a[0], a[1], b[0], b[1], width, color);
     }
 
+    /// A sampled heap image (linear-light, premultiplied) filling `r`; `uv` the
+    /// part of it shown (u0, v0, u1, v1), `radius` its corners.
+    pub fn image(p: Painter, r: Rect, texture: u32, uv: [4]f32, radius: f32) void {
+        const a = p.alpha;
+        const rad = @min(radius, @min(r.w, r.h) / 2);
+        p.quads.add(.{ .rect = .{ r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale }, .uv = uv, .color = .{ a, a, a, a }, .radius = rad * p.scale, .texture = texture, .sampler = p.quads.heap.linear, .mode = .image }) catch {};
+    }
+
     pub fn gradient(p: Painter, r: Rect, top: [4]f32, bottom: [4]f32) void {
         p.quads.gradient(r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale, p.fade(gpu.color.premultiply(top)), p.fade(gpu.color.premultiply(bottom))) catch {};
     }

@@ -456,15 +456,40 @@ fn editPanel(u: *Ui, a: *App) void {
         a.ui_state.seeking = false;
         a.act(.{ .edit = .{ .seek = .{ .t = @intFromFloat(it.fraction[0] * @as(f32, @floatFromInt(dur))) } } });
     }
-    const d = u.frameAllocator().create(StripDraw) catch return;
-    const fracs = u.frameAllocator().alloc([2]f32, t.clips.items.len) catch return;
+    const fa = u.frameAllocator();
+    const d = fa.create(StripDraw) catch return;
+    const fracs = fa.alloc([2]f32, t.clips.items.len) catch return;
+    var tiles: std.ArrayList(StripDraw.Tile) = .empty;
+    const strip_w = it.rect.w; // last frame's layout (0 on the first: no tiles yet)
+    const tile_h = 44.0 - 8.0;
     var start: i64 = 0;
     for (t.clips.items, fracs) |c, *f| {
         const fd: f32 = @floatFromInt(@max(dur, 1));
         f.* = .{ @as(f32, @floatFromInt(start)) / fd, @as(f32, @floatFromInt(start + c.len())) / fd };
         start += c.len();
+        // Thumbnails across the clip, each the one nearest the source time at
+        // its middle; the last one cut to fit.
+        const th = e.thumbs orelse continue;
+        const x0 = f[0] * strip_w + 1;
+        const x1 = f[1] * strip_w - 1;
+        if (x1 - x0 < 2) continue;
+        var x = x0;
+        while (x < x1) {
+            const probe = th.nearest(c.in) orelse break;
+            const tw = tile_h * @as(f32, @floatFromInt(probe.size[0])) / @as(f32, @floatFromInt(probe.size[1]));
+            const wdt = @min(tw, x1 - x);
+            const mid = (x + wdt / 2 - x0) / (x1 - x0);
+            const src = c.in + @as(i64, @intFromFloat(mid * @as(f32, @floatFromInt(c.len()))));
+            const pic = th.nearest(src) orelse break;
+            tiles.append(fa, .{ .x = x, .w = wdt, .texture = pic.sampled.slot(), .u1 = wdt / tw }) catch break;
+            x += tw;
+        }
     }
+    if (e.thumbs) |th| if (!th.done()) {
+        u.animating = true; // they arrive as they're made
+    };
     d.* = .{
+        .tiles = tiles.items,
         .clips = fracs,
         .selected = e.selected,
         .head = if (e.playhead(a)) |h| @as(f32, @floatFromInt(h)) / @as(f32, @floatFromInt(@max(dur, 1))) else null,
@@ -485,6 +510,11 @@ fn withAlpha(c: [4]f32, alpha: f32) [4]f32 {
 }
 
 const StripDraw = struct {
+    /// Thumbnail tiles: x and width (from the strip's left), heap slot, the
+    /// shown part's right edge in u.
+    const Tile = struct { x: f32, w: f32, texture: u32, u1: f32 };
+
+    tiles: []const Tile,
     /// Each clip's [start, end) as fractions of the timeline.
     clips: []const [2]f32,
     selected: ?usize,
@@ -499,7 +529,14 @@ const StripDraw = struct {
             const x1 = r.x + r.w * f[1] - 1;
             const cr: Ui.Rect = .{ .x = x0, .y = r.y + 4, .w = @max(1, x1 - x0), .h = r.h - 8 };
             if (d.selected == i) p.rect(.{ .x = cr.x - 2, .y = cr.y - 2, .w = cr.w + 4, .h = cr.h + 4 }, d.outline, 6);
-            p.rect(cr, d.colors[i % 2], 5);
+            p.rect(cr, d.colors[i % 2], 5); // under the thumbnails (and while they load)
+        }
+        for (d.tiles) |tl| p.image(.{ .x = r.x + tl.x, .y = r.y + 4, .w = tl.w, .h = r.h - 8 }, tl.texture, .{ 0, 0, tl.u1, 1 }, 0);
+        // A bar along each clip's bottom tells neighbours apart.
+        for (d.clips, 0..) |f, i| {
+            const x0 = r.x + r.w * f[0] + 1;
+            const x1 = r.x + r.w * f[1] - 1;
+            p.rect(.{ .x = x0, .y = r.y + r.h - 8, .w = @max(1, x1 - x0), .h = 4 }, d.colors[i % 2], 2);
         }
         if (d.head) |h| p.rect(.{ .x = r.x + r.w * h - 1, .y = r.y, .w = 2, .h = r.h }, .{ 1, 1, 1, 1 }, 1);
     }
