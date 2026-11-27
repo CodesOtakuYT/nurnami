@@ -88,6 +88,8 @@ const libs = [_]Lib{
     .{ .name = "scene", .deps = &.{ "flex", "gpu", "geom" } },
     // L4 — runtime: orchestrates everything
     .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft" } },
+    // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
+    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline" } },
 };
 
 pub fn build(b: *std.Build) void {
@@ -271,7 +273,7 @@ pub fn build(b: *std.Build) void {
     const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8 };
     const exes = [_]Exe{
         .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"} },
-        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline" } },
+        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor" } },
         .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"} },
         .{ .name = "nurnami-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text", "sys" } },
         .{ .name = "nurnami-ctl", .path = "tools/ctl/main.zig", .step = "ctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats", "sys" } },

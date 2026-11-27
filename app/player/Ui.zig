@@ -15,6 +15,7 @@ const vk = gpu.vk;
 const lui = @import("ui");
 const icons = @import("icons");
 const annotate = @import("runtime").annotate;
+const editor = @import("editor");
 const App = @import("App.zig");
 const Debug = @import("Debug.zig");
 const Ui = lui.Ui;
@@ -427,8 +428,8 @@ fn drawToolbar(u: *Ui, a: *App) void {
 /// Edit mode: a toolbar and the timeline strip — clips side by side (width by
 /// length), the selected one outlined, the playhead; click selects, drag scrubs.
 fn editPanel(u: *Ui, a: *App) void {
-    const e = &a.edit;
-    const t = &(e.tl orelse return);
+    const e = &(a.edit.session orelse return);
+    const t = &e.tl;
     const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 16, .right = 16, .bottom = 104 }), .{ .content_align = .{ .center, .end } });
     defer dock.end();
     const panel = u.column(M.init().fillMaxWidth().background(u.theme.colors.surface).rounded(12).padding(.xy(10, 8)).shadow(8).hoverable(), .{ .spacing = 6 });
@@ -438,7 +439,7 @@ fn editPanel(u: *Ui, a: *App) void {
         const bar = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
         defer bar.end();
         _ = u.icon(.{}, icons.scissors, 18, u.theme.colors.primary);
-        const head: i64 = if (a.edit_dragging) if (a.ui_state.drag) |f| @intFromFloat(f * @as(f32, @floatFromInt(t.duration()))) else e.playhead(a) else e.playhead(a);
+        const head: i64 = if (a.edit_dragging) if (a.ui_state.drag) |f| @intFromFloat(f * @as(f32, @floatFromInt(t.duration()))) else e.playhead() else e.playhead();
         u.textf(M.init().margin(.xy(8, 0)), .{}, "{f}  /  {f}", .{ Time{ .ns = head }, Time{ .ns = t.duration() } });
         u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} clip{s}", .{ t.clips.items.len, if (t.clips.items.len == 1) "" else "s" });
         u.spacer(M.init().weighted(1));
@@ -458,62 +459,17 @@ fn editPanel(u: *Ui, a: *App) void {
         } else if (w.iconButton(u, icons.@"file-video", withTip(o, "Export the cut (X)")).clicked) a.act(.{ .edit = .export_cut });
         if (w.iconButton(u, icons.x, withTip(o, "Leave editing (R)")).clicked) a.act(.toggle_edit);
     }
-    const strip = u.box(M.init().fillMaxWidth().height(44).hoverable().withCursor(.pointer), .{});
-    defer strip.end();
-    const dur = t.duration();
-    const it = strip.interaction;
-    if (it.pressed and dur > 0) {
-        const at: i64 = @intFromFloat(it.fraction[0] * @as(f32, @floatFromInt(dur)));
-        if (it.began) if (t.locate(at)) |l| a.act(.{ .edit = .{ .select = l.clip } });
-        a.ui_state.dragTo(it.fraction[0]);
+    const r = editor.strip.strip(u, e, M.init(), .{ .drag = if (a.edit_dragging) a.ui_state.drag else null });
+    if (r.began_on) |c| a.act(.{ .edit = .{ .select = c } });
+    if (r.dragging) |d| {
+        a.ui_state.dragTo(d.frac);
         a.edit_dragging = true;
-        a.act(.{ .edit = .{ .seek = .{ .t = at, .scrub = true } } });
+        a.act(.{ .edit = .{ .seek = .{ .t = d.t, .scrub = true } } });
     }
-    if (it.released and dur > 0) {
+    if (r.released_at) |at| {
         a.ui_state.dragEnd();
-        a.act(.{ .edit = .{ .seek = .{ .t = @intFromFloat(it.fraction[0] * @as(f32, @floatFromInt(dur))) } } });
+        a.act(.{ .edit = .{ .seek = .{ .t = at } } });
     }
-    const fa = u.frameAllocator();
-    const d = fa.create(StripDraw) catch return;
-    const fracs = fa.alloc([2]f32, t.clips.items.len) catch return;
-    var tiles: std.ArrayList(StripDraw.Tile) = .empty;
-    const strip_w = it.rect.w; // last frame's layout (0 on the first: no tiles yet)
-    const tile_h = 44.0 - 8.0;
-    var start: i64 = 0;
-    for (t.clips.items, fracs) |c, *f| {
-        const fd: f32 = @floatFromInt(@max(dur, 1));
-        f.* = .{ @as(f32, @floatFromInt(start)) / fd, @as(f32, @floatFromInt(start + c.len())) / fd };
-        start += c.len();
-        // Thumbnails across the clip, each the one nearest the source time at
-        // its middle; the last one cut to fit.
-        const th = e.thumbs orelse continue;
-        const x0 = f[0] * strip_w + 1;
-        const x1 = f[1] * strip_w - 1;
-        if (x1 - x0 < 2) continue;
-        var x = x0;
-        while (x < x1) {
-            const probe = th.nearest(c.in) orelse break;
-            const tw = tile_h * @as(f32, @floatFromInt(probe.size[0])) / @as(f32, @floatFromInt(probe.size[1]));
-            const wdt = @min(tw, x1 - x);
-            const mid = (x + wdt / 2 - x0) / (x1 - x0);
-            const src = c.in + @as(i64, @intFromFloat(mid * @as(f32, @floatFromInt(c.len()))));
-            const pic = th.nearest(src) orelse break;
-            tiles.append(fa, .{ .x = x, .w = wdt, .texture = pic.sampled.slot(), .u1 = wdt / tw }) catch break;
-            x += tw;
-        }
-    }
-    if (e.thumbs) |th| if (!th.done()) {
-        u.animating = true; // they arrive as they're made
-    };
-    d.* = .{
-        .tiles = tiles.items,
-        .clips = fracs,
-        .selected = e.selected,
-        .head = (if (a.edit_dragging) a.ui_state.drag else null) orelse (@as(f32, @floatFromInt(e.playhead(a))) / @as(f32, @floatFromInt(@max(dur, 1)))),
-        .colors = .{ u.theme.colors.primary, withAlpha(u.theme.colors.primary, 0.6) },
-        .outline = u.theme.colors.on_surface,
-    };
-    _ = u.canvas(M.init().fillMaxSize(), .{ .ctx = d, .draw = StripDraw.draw });
 }
 
 fn withTip(o: w.IconButtonOptions, tip: []const u8) w.IconButtonOptions {
@@ -526,38 +482,6 @@ fn withAlpha(c: [4]f32, alpha: f32) [4]f32 {
     return .{ c[0], c[1], c[2], alpha };
 }
 
-const StripDraw = struct {
-    /// Thumbnail tiles: x and width (from the strip's left), heap slot, the
-    /// shown part's right edge in u.
-    const Tile = struct { x: f32, w: f32, texture: u32, u1: f32 };
-
-    tiles: []const Tile,
-    /// Each clip's [start, end) as fractions of the timeline.
-    clips: []const [2]f32,
-    selected: ?usize,
-    head: f32,
-    colors: [2][4]f32,
-    outline: [4]f32,
-
-    fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
-        const d: *const StripDraw = @ptrCast(@alignCast(ctx));
-        for (d.clips, 0..) |f, i| {
-            const x0 = r.x + r.w * f[0] + 1;
-            const x1 = r.x + r.w * f[1] - 1;
-            const cr: Ui.Rect = .{ .x = x0, .y = r.y + 4, .w = @max(1, x1 - x0), .h = r.h - 8 };
-            if (d.selected == i) p.rect(.{ .x = cr.x - 2, .y = cr.y - 2, .w = cr.w + 4, .h = cr.h + 4 }, d.outline, 6);
-            p.rect(cr, d.colors[i % 2], 5); // under the thumbnails (and while they load)
-        }
-        for (d.tiles) |tl| p.image(.{ .x = r.x + tl.x, .y = r.y + 4, .w = tl.w, .h = r.h - 8 }, tl.texture, .{ 0, 0, tl.u1, 1 }, 0);
-        // A bar along each clip's bottom tells neighbours apart.
-        for (d.clips, 0..) |f, i| {
-            const x0 = r.x + r.w * f[0] + 1;
-            const x1 = r.x + r.w * f[1] - 1;
-            p.rect(.{ .x = x0, .y = r.y + r.h - 8, .w = @max(1, x1 - x0), .h = 4 }, d.colors[i % 2], 2);
-        }
-        p.rect(.{ .x = r.x + r.w * d.head - 1, .y = r.y, .w = 2, .h = r.h }, .{ 1, 1, 1, 1 }, 1);
-    }
-};
 
 /// A spinner in the middle while a seek is landing (after 150 ms: quick seeks don't
 /// flash it).

@@ -733,7 +733,7 @@ pub fn update(a: *App) !void {
         if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1);
     }
     a.updateDrawing();
-    a.edit.update(a);
+    a.edit.update();
     Ui.update(a);
     if (a.page != .hidden) a.dbg.sample(a.player);
     // A capture covers one displayed frame: from the request until a submission
