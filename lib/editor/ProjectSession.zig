@@ -77,6 +77,8 @@ pub const Op = union(enum) {
     settings: Project.Settings,
     /// The project rendered to a file (next to its first file: <name>-edit-N.mp4).
     export_project: Export.Settings,
+    /// Stop the export running (the file is left as far as it got).
+    cancel_export,
     /// A title (5 s) at the playhead, on top of every picture.
     add_text: []const u8,
     /// A text clip's words and look.
@@ -1010,6 +1012,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
         .export_project => |st| try s.startExport(st),
+        .cancel_export => if (s.exporting) |e| e.cancel.store(true, .release),
         .settings => |st| {
             p.apply(.{ .set_settings = st }) catch |e| return s.refused(e);
             try s.followSettings(head);

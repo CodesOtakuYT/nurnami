@@ -1019,6 +1019,7 @@ fn recoveryBanner(u: *Ui, a: *App) void {
 pub fn overlay(ctx: *anyopaque, u: *Ui) void {
     const a: *App = @ptrCast(@alignCast(ctx));
     recoveryBanner(u, a);
+    exportCard(u, a);
     switch (a.dialog) {
         .none => {},
         .export_project => exportDialog(u, a),
@@ -1140,5 +1141,113 @@ fn settingsDialog(u: *Ui, a: *App) void {
     if (w.textButton(u, "Apply", .{ .icon = icons.check }).clicked) {
         a.dialog = .none;
         a.act(.{ .edit = .{ .settings = dr.* } });
+    }
+}
+
+/// While exporting: what it's doing — the stage, the frame being written, the
+/// timeline as the plan has it (copied stretches green, re-encoded orange) with
+/// how far it got — and Cancel.
+fn exportCard(u: *Ui, a: *App) void {
+    const s = &a.session;
+    const e = s.exporting orelse return;
+    u.animating = true; // it moves
+    const area = u.box(M.init().fillMaxSize().padding(.{ .right = 16, .bottom = 16 }).floatingOver(), .{ .content_align = .{ .end, .end } });
+    defer area.end();
+    const card = u.column(M.init().width(380).background(u.theme.colors.surface).rounded(12).shadow(12).padding(.all(14)), .{ .spacing = 8 });
+    defer card.end();
+    const stage = e.stage.load(.acquire);
+    const frac = e.progress();
+    const total = @max(1, e.job.duration);
+    const t = e.done_ns.load(.acquire);
+    {
+        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 8, .cross = .center });
+        defer row.end();
+        _ = u.icon(.{}, icons.@"file-video", 16, u.theme.colors.primary);
+        u.textf(M.init().weighted(1), .{ .face = .label }, "Exporting {s}", .{std.fs.path.basename(e.job.out)});
+        u.textf(.{}, .{ .face = .label, .color = u.theme.colors.primary }, "{d:.0}%", .{frac * 100});
+    }
+    // The frame at the export's position (a thumbnail of what's there).
+    {
+        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 10, .cross = .center });
+        defer row.end();
+        const Pic = struct {
+            tex: ?u32,
+            fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+                const v: *const @This() = @ptrCast(@alignCast(ctx));
+                p.rect(r, .{ 0, 0, 0, 1 }, 6);
+                if (v.tex) |x| p.image(r, x, .{ 0, 0, 1, 1 }, 6);
+            }
+        };
+        const pic = u.frameAllocator().create(Pic) catch return;
+        pic.* = .{ .tex = null };
+        const pr = &s.project;
+        var ti = pr.tracks.items.len;
+        while (ti > 0) { // the topmost picture there
+            ti -= 1;
+            const tr = &pr.tracks.items[ti];
+            if (tr.kind != .video or tr.muted) continue;
+            const ci = tr.clipAt(@min(t, total - 1)) orelse continue;
+            const c = tr.clips.items[ci];
+            if (s.thumbs.items[c.source]) |th| if (th.nearest(c.sourceAt(@min(t, total - 1)))) |x| {
+                pic.tex = x.sampled.slot();
+            };
+            break;
+        }
+        _ = u.canvas(M.init().size(128, 72), .{ .ctx = pic, .draw = Pic.draw });
+        const col = u.column(M.init().weighted(1), .{ .spacing = 3 });
+        defer col.end();
+        _ = u.text(.{}, switch (stage) {
+            .planning => "Planning what to copy…",
+            .copying => if (e.audio_copied) "Copying (video and sound untouched)" else "Copying untouched footage",
+            .drawing => if (e.job.settings.mode == .full) "Rendering every frame" else "Re-encoding an edited stretch",
+            .audio => "Mixing and encoding the sound",
+            .muxing, .finishing => "Finishing the file",
+        }, .{ .face = .label });
+        // How the plan divides the timeline.
+        var copied: i64 = 0;
+        var drawn: i64 = 0;
+        for (e.plan) |p| switch (p) {
+            .file => copied += p.len(),
+            .drawn => drawn += p.len(),
+        };
+        if (e.plan.len > 0) u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{d}% copied · {d}% re-encoded", .{ @divTrunc(copied * 100, total), @divTrunc(drawn * 100, total) }) else if (e.job.settings.mode == .full) _ = u.text(.{}, "Full render: every frame encoded", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+        u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{f} of {f}", .{ Clock{ .ns = t }, Clock{ .ns = total } });
+    }
+    // The plan over the timeline, and the position.
+    const Bar = struct {
+        plan: []const editor.smart.Piece,
+        total: i64,
+        at: f32,
+        full: bool,
+        fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+            const v: *const @This() = @ptrCast(@alignCast(ctx));
+            p.rect(r, .{ 1, 1, 1, 0.06 }, 4);
+            var x: f32 = r.x;
+            if (v.full) p.rect(.{ .x = r.x, .y = r.y, .w = r.w, .h = r.h }, .{ 0.98, 0.56, 0.12, 0.55 }, 4);
+            for (v.plan) |pc| {
+                const w_ = r.w * @as(f32, @floatFromInt(pc.len())) / @as(f32, @floatFromInt(v.total));
+                p.rect(.{ .x = x, .y = r.y, .w = @max(1, w_), .h = r.h }, if (pc == .file) .{ 0.25, 0.75, 0.45, 0.8 } else .{ 0.98, 0.56, 0.12, 0.85 }, 0);
+                x += w_;
+            }
+            // Not written yet: dimmed.
+            const done = r.w * v.at;
+            p.rect(.{ .x = r.x + done, .y = r.y, .w = r.w - done, .h = r.h }, .{ 0, 0, 0, 0.55 }, 0);
+            p.rect(.{ .x = r.x + done - 1, .y = r.y - 2, .w = 2, .h = r.h + 4 }, .{ 1, 1, 1, 1 }, 0);
+        }
+    };
+    const bar = u.frameAllocator().create(Bar) catch return;
+    bar.* = .{ .plan = e.plan, .total = total, .at = frac, .full = e.plan.len == 0 };
+    _ = u.canvas(M.init().fillMaxWidth().height(12), .{ .ctx = bar, .draw = Bar.draw });
+    {
+        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 10, .cross = .center });
+        defer row.end();
+        const sw = u.box(M.init().size(10, 10).rounded(2).background(.{ 0.25, 0.75, 0.45, 1 }), .{});
+        sw.end();
+        _ = u.text(.{}, "copied", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+        const sw2 = u.box(M.init().size(10, 10).rounded(2).background(.{ 0.98, 0.56, 0.12, 1 }), .{});
+        sw2.end();
+        _ = u.text(.{}, "re-encoded", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+        u.spacer(M.init().weighted(1));
+        if (w.textButton(u, "Cancel", .{ .icon = icons.x }).clicked) a.act(.{ .edit = .cancel_export });
     }
 }

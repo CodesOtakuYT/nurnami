@@ -27,6 +27,9 @@ const smart = @import("smart.zig");
 
 pub const State = enum(u8) { running, done, failed, cancelled };
 
+/// What the export is doing now (for the host's progress view).
+pub const Stage = enum(u8) { planning, copying, drawing, audio, muxing, finishing };
+
 pub const Mode = enum { smart, full };
 
 /// What the file will be.
@@ -75,6 +78,12 @@ done_ns: std.atomic.Value(i64) = .init(0),
 cancel: std.atomic.Value(bool) = .init(false),
 err: ?anyerror = null,
 report: Report = .{},
+stage: std.atomic.Value(Stage) = .init(.planning),
+/// The smart plan (set once planned; read-only after): which stretches of the
+/// timeline are copied and which drawn.
+plan: []const smart.Piece = &.{},
+/// Audio copied with the video (an untouched cut) rather than mixed.
+audio_copied: bool = false,
 
 /// Starts the job (owned from here, freed with the export).
 pub fn start(gpa: std.mem.Allocator, device: *rtm.Device, job: Job) !*Export {
@@ -100,6 +109,7 @@ pub fn destroy(e: *Export) void {
     for (j.audio) |a| a.list.deinit(e.gpa);
     e.gpa.free(j.audio);
     e.gpa.free(j.out);
+    e.gpa.free(e.plan);
     e.gpa.destroy(e);
 }
 
@@ -323,6 +333,7 @@ fn renderFull(e: *Export) !void {
         c.av_packet_free(&p);
     }
 
+    e.stage.store(.drawing, .release);
     const frames: u32 = @intCast(@max(1, @divTrunc(j.duration * st.fps + std.time.ns_per_s - 1, std.time.ns_per_s)));
     var enc_after: u64 = 0; // the encoder's read of the frame image
     var k: u32 = 0;
@@ -350,6 +361,7 @@ fn renderFull(e: *Export) !void {
         try audio.drain(pkt);
         e.done_ns.store(t, .release);
     }
+    e.stage.store(.finishing, .release);
     try audio.pull(j.duration);
     try venc.flush();
     try audio.flush();
@@ -373,37 +385,51 @@ fn renderSmart(e: *Export) !void {
     for (streams, j.project.sources.items) |*s, src| s.* = if (src.text != null) null else streamOf(gpa, src.path);
     const scene: Scene = .{ .project = &j.project, .lanes = j.lanes, .dissolves = j.dissolves };
     const plan = try smart.plan(gpa, scene, j.duration, streams);
-    defer gpa.free(plan);
+    e.plan = plan; // freed with the export
     const copies = for (plan) |p| {
         if (p == .file) break true;
     } else false;
     // Nothing to copy: every frame is drawn — a full render in the copy format's
     // place (MKV, H.264).
     if (!copies) return e.renderFull();
+    // A plain cut (nothing drawn, the sound as the picture's files have it):
+    // every packet, audio too, copied straight into the output.
+    const drawn_any = for (plan) |p| {
+        if (p == .drawn) break true;
+    } else false;
+    e.audio_copied = !drawn_any and e.audioFollowsPicture();
 
     var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
+    // The renderer (decoding every lane) only once something is drawn.
     var r: Renderer = undefined;
-    try r.init(e, &rec);
-    defer {
+    var r_made = false;
+    defer if (r_made) {
         rec.wait(ctx, rec.timeline.value) catch {};
         r.deinit();
-    }
+    };
     // Drawn pieces: the renderer, seeking to each one's start.
     const Drawer = struct {
+        e: *Export,
         r: *Renderer,
+        made: *bool,
         at: ?i64 = null,
         fn record(ctx_: *anyopaque, rc: *gpu.Recorder, cmd: vk.CommandBufferProxy, target: gpu.Heap.Index, size: [2]u32, t: i64) anyerror![]const vk.SemaphoreSubmitInfo {
             const d: *@This() = @ptrCast(@alignCast(ctx_));
+            if (!d.made.*) {
+                try d.r.init(d.e, rc);
+                d.made.* = true;
+            }
+            d.e.stage.store(.drawing, .release);
             if (d.at == null or t < d.at.? or t - d.at.? > std.time.ns_per_s) d.r.seek(t, rc.timeline.value);
             d.at = t;
             const w = try d.r.draw(cmd, target, size, t, rc.timeline.value);
             d.r.drawn(rc.timeline.value + 1); // this submit
-            d.r.e.done_ns.store(t, .release);
+            d.e.done_ns.store(t, .release);
             return w;
         }
     };
-    var drawer: Drawer = .{ .r = &r };
+    var drawer: Drawer = .{ .e = e, .r = &r, .made = &r_made };
     const pieces = try gpa.alloc(media.cut.Piece, plan.len);
     defer gpa.free(pieces);
     for (pieces, plan) |*p, x| p.* = switch (x) {
@@ -416,6 +442,15 @@ fn renderSmart(e: *Export) !void {
             break :blk .{ .rendered = .{ .len = d.len, .t0 = d.t0, .draw = .{ .ctx = &drawer, .record = Drawer.record } } };
         },
     };
+    e.stage.store(.copying, .release);
+    if (e.audio_copied) {
+        const st0 = try media.cut.renderPieces(gpa, try dev.mediaDevice(), &dev.heap, pieces, j.out, .{ .audio = true, .progress = .{ .ctx = e, .f = progressFn(plan) }, .rec = &rec });
+        e.report.frames_encoded = st0.frames_encoded;
+        e.report.gops = st0.gops;
+        e.report.gops_copied = st0.gops - st0.reencoded_gops;
+        e.done_ns.store(j.duration, .release);
+        return;
+    }
     // Video (copied + drawn runs) into a temporary file, then with the mix.
     var tmp_buf: [4096]u8 = undefined;
     const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.video.mkv", .{j.out});
@@ -425,30 +460,57 @@ fn renderSmart(e: *Export) !void {
             _ = std.os.linux.unlink(p.ptr);
         } else |_| {}
     }
-    // Progress by pieces: each one's end on the timeline once it's written.
-    const ends = try gpa.alloc(i64, plan.len);
-    defer gpa.free(ends);
-    var acc: i64 = 0;
-    for (ends, plan) |*x, pc| {
-        acc += pc.len();
-        x.* = acc;
-    }
-    const Prog = struct {
-        var piece_ends: []const i64 = &.{};
-        fn f(ctx_: *anyopaque, done: u64, _: u64) void {
-            const ex: *Export = @ptrCast(@alignCast(ctx_));
-            if (done > 0 and done <= piece_ends.len) ex.done_ns.store(piece_ends[done - 1], .release);
-        }
-    };
-    Prog.piece_ends = ends;
+
     // One recorder for the runs and the drawing (the lanes' frames are given
     // back against its timeline).
-    const stats = try media.cut.renderPieces(gpa, try dev.mediaDevice(), &dev.heap, pieces, tmp, .{ .audio = false, .progress = .{ .ctx = e, .f = Prog.f }, .rec = &rec });
+    const stats = try media.cut.renderPieces(gpa, try dev.mediaDevice(), &dev.heap, pieces, tmp, .{ .audio = false, .progress = .{ .ctx = e, .f = progressFn(plan) }, .rec = &rec });
+    e.stage.store(.audio, .release);
     e.report.frames_encoded = stats.frames_encoded;
     e.report.gops = stats.gops;
     e.report.gops_copied = stats.gops - stats.reencoded_gops;
+    e.stage.store(.muxing, .release);
     try e.muxWithAudio(tmp);
     e.done_ns.store(j.duration, .release);
+}
+
+/// Progress by pieces: the timeline end of the last piece written.
+fn progressFn(plan: []const smart.Piece) *const fn (*anyopaque, u64, u64) void {
+    _ = plan;
+    return struct {
+        fn f(ctx_: *anyopaque, done: u64, _: u64) void {
+            const ex: *Export = @ptrCast(@alignCast(ctx_));
+            var t: i64 = 0;
+            for (ex.plan[0..@min(done, ex.plan.len)]) |p| t += p.len();
+            if (ex.stage.load(.acquire) == .drawing) ex.stage.store(.copying, .release);
+            ex.done_ns.store(t, .release);
+        }
+    }.f;
+}
+
+/// The sound is the picture's files' own: one audio track at full gain, each of
+/// its clips the linked twin of a video clip (same file, footage, place), no
+/// fades — so the files' audio packets can be copied with the video.
+fn audioFollowsPicture(e: *const Export) bool {
+    const p = &e.job.project;
+    var audio_tracks: usize = 0;
+    for (p.tracks.items) |*t| if (t.kind == .audio and t.clips.items.len > 0) {
+        audio_tracks += 1;
+        if (t.muted or t.gain != 1) return false;
+        for (t.clips.items) |a| {
+            if (a.xf.fade_in != 0 or a.xf.fade_out != 0 or a.xf.dissolve != 0) return false;
+            var twin = false;
+            for (p.tracks.items) |*v| if (v.kind == .video) for (v.clips.items) |vc| {
+                if (vc.source == a.source and vc.in == a.in and vc.out == a.out and vc.at == a.at) twin = true;
+            };
+            if (!twin) return false;
+        }
+    };
+    if (audio_tracks != 1) return false;
+    // Every video clip's file has audio, with its twin on the audio track.
+    for (p.tracks.items) |*v| if (v.kind == .video) for (v.clips.items) |vc| {
+        if (!p.sources.items[vc.source].has_audio) return false;
+    };
+    return true;
 }
 
 /// The video file `video` and the project's mixed audio, into the output.
