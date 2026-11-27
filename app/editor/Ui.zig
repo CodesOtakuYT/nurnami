@@ -66,7 +66,7 @@ pub fn update(a: *App) void {
         .crosshair => .crosshair,
     };
     const now = sys.time.monotonicNs();
-    if (a.ui.animating or !a.player.paused() or now < a.toast.until) a.rt.loop.wakeAt(now + 16 * std.time.ns_per_ms);
+    if (a.ui.animating or !a.player().paused() or now < a.toast.until) a.rt.loop.wakeAt(now + 16 * std.time.ns_per_ms);
 }
 
 // ── composition ───────────────────────────────────────────────────────────
@@ -90,61 +90,57 @@ pub const Time = struct {
 
 fn panel(u: *Ui, a: *App) void {
     const s = &a.session;
-    const t = &s.tl;
-    const p = a.player;
+    const pr = &s.project;
+    const p = a.player();
     const bar = u.column(M.init().fillMaxWidth().height(App.panel_h).background(u.theme.colors.surface).padding(.xy(14, 10)), .{ .spacing = 8 });
     defer bar.end();
     const o: w.IconButtonOptions = .{ .size = 34, .icon_size = 18 };
     {
         const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
         defer row.end();
-        _ = u.icon(.{}, icons.film, 18, u.theme.colors.on_surface_dim);
-        _ = u.text(M.init().margin(.{ .right = 12 }), std.fs.path.basename(p.path), .{});
         if (w.iconButton(u, icons.@"chevron-left", tip(o, "Frame back (,)")).clicked) a.act(.{ .frame_step = -1 });
         if (w.iconButton(u, if (p.paused() or p.finished()) icons.play else icons.pause, tip(o, "Play / pause (Space)")).clicked) a.act(.toggle_pause);
         if (w.iconButton(u, icons.@"chevron-right", tip(o, "Frame forward (.)")).clicked) a.act(.{ .frame_step = 1 });
         if (w.iconButton(u, if (a.loop) icons.repeat else icons.@"repeat-off", .{ .size = 34, .icon_size = 18, .tint = if (a.loop) u.theme.colors.primary else null, .tooltip = "Loop (Shift+L)" }).clicked) a.act(.toggle_loop);
-        const head = if (a.ui_state.drag) |f| @as(i64, @intFromFloat(f * @as(f32, @floatFromInt(t.duration())))) else s.playhead();
-        u.textf(M.init().margin(.xy(12, 0)), .{}, "{f}  /  {f}", .{ Time{ .ns = head }, Time{ .ns = t.duration() } });
+        const head = if (a.ui_state.drag) |f| @as(i64, @intFromFloat(f * @as(f32, @floatFromInt(p.duration())))) else s.playhead();
+        u.textf(M.init().margin(.xy(12, 0)), .{}, "{f}  /  {f}", .{ Time{ .ns = head }, Time{ .ns = pr.duration() } });
         u.spacer(M.init().weighted(1));
-        if (w.iconButton(u, icons.scissors, tip(o, "Split at this frame (B)")).clicked) a.act(.{ .edit = .split });
-        if (w.iconButton(u, icons.@"arrow-right-to-line", tip(o, "Clip starts here (I)")).clicked) a.act(.{ .edit = .trim_in });
-        if (w.iconButton(u, icons.@"arrow-left-to-line", tip(o, "Clip ends here (O)")).clicked) a.act(.{ .edit = .trim_out });
-        if (w.iconButton(u, icons.@"chevron-left", tip(o, "Move clip earlier (−)")).clicked) a.act(.{ .edit = .{ .move = -1 } });
-        if (w.iconButton(u, icons.@"chevron-right", tip(o, "Move clip later (=)")).clicked) a.act(.{ .edit = .{ .move = 1 } });
-        if (w.iconButton(u, icons.trash, tip(o, "Remove clip (Delete)")).clicked) a.act(.{ .edit = .remove });
+        if (w.iconButton(u, icons.scissors, tip(o, "Split at the playhead: the selected clip, else all under it (B)")).clicked) a.act(.{ .edit = .split });
+        if (w.iconButton(u, icons.@"arrow-right-to-line", tip(o, "Selected clip starts here (I)")).clicked) a.act(.{ .edit = .trim_in });
+        if (w.iconButton(u, icons.@"arrow-left-to-line", tip(o, "Selected clip ends here (O)")).clicked) a.act(.{ .edit = .trim_out });
+        if (w.iconButton(u, icons.trash, tip(o, "Remove the selected clip (Delete; Backspace: close the gap)")).clicked) a.act(.{ .edit = .{ .remove = .{} } });
         if (w.iconButton(u, icons.undo, tip(o, "Undo (Z)")).clicked) a.act(.{ .edit = .undo });
         if (w.iconButton(u, icons.redo, tip(o, "Redo (Y)")).clicked) a.act(.{ .edit = .redo });
-        if (s.job) |j| {
-            _ = u.icon(.{}, icons.hourglass, 18, u.theme.colors.primary);
-            w.meter(u, M.init().size(90, 6), j.progress(), u.theme.colors.primary, .{ 1, 1, 1, 0.15 });
-            u.animating = true;
-        } else if (w.textButton(u, "Export", .{ .icon = icons.@"file-video", .tooltip = "Export the cut (X)" }).clicked) a.act(.{ .edit = .export_cut });
+        if (w.textButton(u, "Video track", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
+        if (w.textButton(u, "Audio track", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
     }
-    const r = editor.strip.strip(u, s, M.init(), .{ .height = 96, .drag = a.ui_state.drag });
-    if (r.began_on) |c| a.act(.{ .edit = .{ .select = c } });
-    if (r.dragging) |d| {
-        a.ui_state.drag = d.frac;
-        a.act(.{ .edit = .{ .seek = .{ .t = d.t, .scrub = true } } });
+    const r = editor.tracks.tracks(u, s, &a.view, M.init(), .{});
+    if (r.select) |sel| a.act(.{ .edit = .{ .select = sel } });
+    if (r.scrub) |t| {
+        a.ui_state.drag = @as(f32, @floatFromInt(t)) / @as(f32, @floatFromInt(@max(1, p.duration())));
+        a.act(.{ .edit = .{ .seek = .{ .t = t, .scrub = true } } });
     }
-    if (r.released_at) |at| {
+    if (r.land) |t| {
         a.ui_state.drag = null;
-        a.act(.{ .edit = .{ .seek = .{ .t = at } } });
+        a.act(.{ .edit = .{ .seek = .{ .t = t } } });
     }
+    if (r.op) |op| a.act(.{ .edit = op });
     clipInfo(u, a);
 }
 
-/// The selected (else current) clip: where it sits and what of the source it is.
+/// The selected clip: its file, where it sits, what of the file it is.
 fn clipInfo(u: *Ui, a: *App) void {
     const s = &a.session;
-    const t = &s.tl;
+    const pr = &s.project;
     const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 18, .cross = .center });
     defer row.end();
-    u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} clip{s}", .{ t.clips.items.len, if (t.clips.items.len == 1) "" else "s" });
-    const i = s.selected orelse s.clipAtPlayhead() orelse return;
-    const c = t.clips.items[i];
-    u.textf(.{}, .{}, "{s} clip {d}", .{ if (s.selected != null) "Selected:" else "Current:", i + 1 });
-    u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "at {f}", .{Time{ .ns = t.clipStart(i) }});
+    var n: usize = 0;
+    for (pr.tracks.items) |t| n += t.clips.items.len;
+    u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} tracks · {d} clips", .{ pr.tracks.items.len, n });
+    const id = s.selected orelse return;
+    const c = pr.clip(id) orelse return;
+    u.textf(.{}, .{}, "{s}", .{std.fs.path.basename(pr.sources.items[c.source].path)});
+    u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "at {f}", .{Time{ .ns = c.at }});
     u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "source {f} – {f}", .{ Time{ .ns = c.in }, Time{ .ns = c.out } });
     u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "length {f}", .{Time{ .ns = c.len() }});
 }
@@ -183,12 +179,11 @@ pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
         'b' => if (repeat) null else .{ .edit = .split },
         'i' => if (repeat) null else .{ .edit = .trim_in },
         'o' => if (repeat) null else .{ .edit = .trim_out },
-        0xffff, 0xff08 => if (repeat) null else .{ .edit = .remove }, // Delete, BackSpace
-        '-' => .{ .edit = .{ .move = -1 } },
-        '=' => .{ .edit = .{ .move = 1 } },
+        0xffff => if (repeat) null else .{ .edit = .{ .remove = .{} } }, // Delete
+        0xff08 => if (repeat) null else .{ .edit = .{ .remove = .{ .ripple = true } } }, // BackSpace: close the gap
         'z' => .{ .edit = .undo },
         'y' => .{ .edit = .redo },
-        'x' => if (repeat) null else .{ .edit = .export_cut },
+        0xff1b => .{ .edit = .{ .select = null } }, // Esc
         'q' => .quit,
         else => null,
     };

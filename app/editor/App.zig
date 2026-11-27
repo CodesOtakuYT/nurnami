@@ -1,6 +1,7 @@
 //! nurnami-edit's state and every command it understands. Input (keys, the
 //! panel's controls) becomes an `Action`; `act` is the one place actions change
-//! state. Editing itself is an editor.Session (cut, player, thumbnails, export).
+//! state. Editing itself is an editor.ProjectSession (a multi-track project, the
+//! player playing it, thumbnails).
 //!
 //! Layout: the window root is a column — the preview cell (grows; the video is
 //! letterboxed in it) over a fixed-height space for the panel; one transparent
@@ -20,7 +21,7 @@ const editor = @import("editor");
 const Ui = @import("Ui.zig");
 
 /// The panel's height (logical px).
-pub const panel_h = 236;
+pub const panel_h = 330;
 
 pub const Action = union(enum) {
     toggle_pause,
@@ -30,7 +31,7 @@ pub const Action = union(enum) {
     /// Timeline fraction.
     seek_to: f32,
     toggle_loop,
-    edit: editor.Session.Op,
+    edit: editor.ProjectSession.Op,
     quit,
 };
 
@@ -39,9 +40,9 @@ io: std.Io,
 home: []const u8,
 dev: *rtm.Device,
 win: *rtm.Window,
-player: *rtm.Player,
 overlay: *rtm.Layer,
-session: editor.Session = undefined,
+session: editor.ProjectSession = undefined,
+view: editor.tracks.View = .{},
 
 atlas: text.Atlas,
 quads: gpu.Quads,
@@ -59,7 +60,7 @@ overlay_layout: flex.Node = undefined,
 pub const Options = struct {
     io: std.Io,
     env: *const std.process.Environ.Map,
-    file: [:0]const u8,
+    files: []const [:0]const u8,
 };
 
 /// In place: views and the session point back at `a`.
@@ -72,7 +73,6 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
         .home = o.env.get("HOME") orelse return error.NoHome,
         .dev = dev,
         .win = undefined,
-        .player = undefined,
         .overlay = undefined,
         .atlas = try text.Atlas.init(gpa),
         .quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
@@ -95,17 +95,15 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
     a.overlay.layout = a.overlay_layout;
     _ = try a.overlay.addView(.{ .node = fill, .handler = .{ .ctx = a, .prepare = Ui.prepare, .render = Ui.render, .input = Ui.input } });
 
-    a.player = try rtm.Player.create(rt, a.win.root, .{ .path = o.file, .width = 1280, .height = 720, .looping = false, .letterbox = a.preview_cell });
-    a.overlay.raise(); // the panel stays above the video
-    a.player.setPaused(true); // an editor opens paused
-    const title = try std.fmt.allocPrintSentinel(gpa, "{s} — nurnami-edit", .{std.fs.path.basename(o.file)}, 0);
+    const files = try gpa.alloc([]const u8, o.files.len);
+    defer gpa.free(files);
+    for (files, o.files) |*d, f| d.* = f;
+    a.session = try editor.ProjectSession.init(gpa, &dev.ctx, &dev.heap, .{ .files = files, .parent = a.win.root, .letterbox = a.preview_cell, .width = 1280, .height = 720 }, .{ .ctx = a, .say = say });
+    a.overlay.raise(); // the panel stays above the video lanes
+    a.player().setPaused(true); // an editor opens paused
+    const title = try std.fmt.allocPrintSentinel(gpa, "{s}{s} — nurnami-edit", .{ std.fs.path.basename(o.files[0]), if (o.files.len > 1) " …" else "" }, 0);
     defer gpa.free(title);
     a.win.wl_window.setTitle(title);
-
-    const dir = try std.fs.path.join(gpa, &.{ a.home, "Videos", "nurnami" });
-    defer gpa.free(dir);
-    std.Io.Dir.cwd().createDirPath(a.io, dir) catch {};
-    a.session = try editor.Session.init(gpa, &dev.ctx, &dev.heap, a.player, dir, .{ .ctx = a, .say = say });
 }
 
 pub fn deinit(a: *App) void {
@@ -119,6 +117,10 @@ pub fn deinit(a: *App) void {
     a.ui.releasePictures(&a.dev.ctx, &a.dev.heap);
     a.ui.deinit();
     a.vectors.deinit(&a.dev.ctx);
+}
+
+pub fn player(a: *const App) *rtm.Player {
+    return a.session.player;
 }
 
 pub fn say(ctx: *anyopaque, note: editor.Session.Note, msg: []const u8) void {
@@ -150,7 +152,7 @@ pub fn act(a: *App, action: Action) void {
 }
 
 fn actOrFail(a: *App, action: Action) !void {
-    const p = a.player;
+    const p = a.player();
     switch (action) {
         .toggle_pause => {
             if (p.finished()) {
@@ -178,6 +180,6 @@ fn actOrFail(a: *App, action: Action) !void {
 
 /// Per frame, before the runtime ticks.
 pub fn update(a: *App) !void {
-    a.session.update();
+
     Ui.update(a);
 }

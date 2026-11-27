@@ -59,3 +59,31 @@ test "tracks of a multi-track file, with labels" {
     try std.testing.expectEqualStrings("Second", audio[1].title);
     try std.testing.expectEqual(@as(usize, 1), l.of(.subtitle, &buf).len);
 }
+
+/// What an editor needs to know of a file before placing it.
+pub const Info = struct {
+    duration: i64,
+    has_video: bool,
+    has_audio: bool,
+    /// The video's coded size (0 without video).
+    size: [2]u32,
+};
+
+pub fn probe(gpa: std.mem.Allocator, path: []const u8) !Info {
+    const d = try Demux.open(gpa, path);
+    defer d.close();
+    const v = d.best(.video);
+    return .{
+        .duration = d.durationNs(),
+        .has_video = v != null,
+        .has_audio = d.best(.audio) != null,
+        .size = if (v) |i| .{ @intCast(d.stream(i).params.width), @intCast(d.stream(i).params.height) } else .{ 0, 0 },
+    };
+}
+
+test "probe: a file's length, streams and size" {
+    const i = try probe(std.testing.allocator, @import("test_media").av);
+    try std.testing.expect(i.has_video and i.has_audio);
+    try std.testing.expectEqual([2]u32{ 320, 180 }, i.size);
+    try std.testing.expectApproxEqAbs(@as(f64, 2), @as(f64, @floatFromInt(i.duration)) / 1e9, 0.1);
+}

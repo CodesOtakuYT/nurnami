@@ -1,0 +1,356 @@
+//! The multi-track timeline view (lib/ui): a ruler, then one lane per track — video
+//! tracks top-down (the topmost is drawn over the others), then audio tracks —
+//! with headers (name, mute). Video clips are tiled with their file's thumbnails.
+//!
+//! Pointer: on the ruler or empty space, scrub; on a clip, select it and drag it
+//! (to another time, or another track of its kind — snapping to the playhead and
+//! other clips' edges); on a clip's edge, trim it. While dragging, a ghost shows
+//! the result; the edit (a ProjectSession.Op) is reported once, on release.
+//! Wheel: zoom around the playhead. The view follows the playhead while playing.
+const std = @import("std");
+const lui = @import("ui");
+const Ui = lui.Ui;
+const M = lui.Modifier;
+const w = lui.widgets;
+const Project = @import("timeline").Project;
+const ProjectSession = @import("ProjectSession.zig");
+
+/// Kept by the host across frames.
+pub const View = struct {
+    /// Timeline time at the lanes' left edge.
+    start: i64 = 0,
+    /// Zoom; 0: fit the project.
+    ns_per_px: f64 = 0,
+    drag: Drag = .none,
+};
+
+pub const Drag = union(enum) {
+    none,
+    scrub,
+    move: struct { clip: Project.ClipId, grab: i64 },
+    trim_in: Project.ClipId,
+    trim_out: Project.ClipId,
+};
+
+pub const Result = struct {
+    /// Scrubbing: timeline time under the pointer.
+    scrub: ?i64 = null,
+    /// Released after scrubbing: land there.
+    land: ?i64 = null,
+    /// Pressed on a clip (or on nothing: null inside).
+    select: ??Project.ClipId = null,
+    /// An edit to apply (a drag released, a header button).
+    op: ?ProjectSession.Op = null,
+};
+
+pub const Options = struct {
+    video_h: f32 = 58,
+    audio_h: f32 = 38,
+    ruler_h: f32 = 22,
+    header_w: f32 = 64,
+    /// Snap distance (px).
+    snap_px: f32 = 8,
+    /// Edge grab width (px).
+    edge_px: f32 = 7,
+};
+
+/// Display rows: project track indices, top to bottom.
+fn rows(fa: std.mem.Allocator, p: *const Project) []usize {
+    var out: std.ArrayList(usize) = .empty;
+    var i = p.tracks.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (p.tracks.items[i].kind == .video) out.append(fa, i) catch {};
+    }
+    for (p.tracks.items, 0..) |t, j| if (t.kind == .audio) out.append(fa, j) catch {};
+    return out.items;
+}
+
+pub fn tracks(u: *Ui, s: *const ProjectSession, view: *View, m: M, o: Options) Result {
+    const p = &s.project;
+    const fa = u.frameAllocator();
+    const order = rows(fa, p);
+    var r: Result = .{};
+    const hs = fa.alloc(f32, order.len) catch return r;
+    var total_h: f32 = o.ruler_h;
+    for (order, hs) |ti, *h| {
+        h.* = if (p.tracks.items[ti].kind == .video) o.video_h else o.audio_h;
+        total_h += h.*;
+    }
+
+    const row = u.row(m.fillMaxWidth().height(total_h), .{});
+    defer row.end();
+    // Headers.
+    {
+        const col = u.column(M.init().width(o.header_w).fillMaxHeight(), .{});
+        defer col.end();
+        u.spacer(M.init().height(o.ruler_h));
+        var nv: usize = 0;
+        var na: usize = 0;
+        for (p.tracks.items) |t| switch (t.kind) {
+            .video => nv += 1,
+            .audio => na += 1,
+        };
+        for (order, hs) |ti, h| {
+            u.key(ti + 1);
+            const t = p.tracks.items[ti];
+            const cell = u.row(M.init().height(h).fillMaxWidth().padding(.xy(6, 0)), .{ .spacing = 4, .cross = .center });
+            defer cell.end();
+            // V1 is the bottom video track; A1 the first audio track.
+            var k: usize = 0;
+            for (p.tracks.items[0..ti]) |x| k += @intFromBool(x.kind == t.kind);
+            const name = std.fmt.allocPrint(fa, "{s}{d}", .{ if (t.kind == .video) "V" else "A", k + 1 }) catch "";
+            _ = u.text(.{}, name, .{ .face = .label });
+            const on = t.muted;
+            if (w.chip(u, if (t.kind == .video) "hide" else "mute", if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.08 }, if (on) u.theme.colors.on_primary else u.theme.colors.on_surface_dim, M.init().clickable()).clicked) r.op = .{ .toggle_mute = ti };
+        }
+    }
+
+    const box = u.box(M.init().weighted(1).fillMaxHeight().hoverable().withCursor(.pointer).clipped(), .{});
+    defer box.end();
+    const it = box.interaction;
+    const width = @max(1, it.rect.w);
+    const dur = @max(p.duration(), std.time.ns_per_s);
+    if (view.ns_per_px == 0) view.ns_per_px = @as(f64, @floatFromInt(dur)) * 1.05 / width;
+    const head = s.playhead();
+    // Wheel: zoom around the playhead.
+    if (it.scroll != 0) {
+        const k: f64 = if (it.scroll > 0) 1.25 else 0.8;
+        const hx = @as(f64, @floatFromInt(head - view.start)) / view.ns_per_px;
+        view.ns_per_px = std.math.clamp(view.ns_per_px * k, 1e5, @as(f64, @floatFromInt(dur)) * 2 / width);
+        view.start = head - @as(i64, @intFromFloat(hx * view.ns_per_px));
+    }
+    // Follow the playhead while playing (a page at a time).
+    const span: i64 = @intFromFloat(width * view.ns_per_px);
+    if (!s.player.paused() and view.drag == .none and (head < view.start or head > view.start + span)) view.start = head - @divTrunc(span, 10);
+    view.start = std.math.clamp(view.start, 0, @max(0, dur - @divTrunc(span, 2)));
+
+    const nspp = view.ns_per_px;
+    const tOf = struct {
+        fn f(v: *const View, x: f32) i64 {
+            return v.start + @as(i64, @intFromFloat(@as(f64, x) * v.ns_per_px));
+        }
+    }.f;
+    const xOf = struct {
+        fn f(v: *const View, t: i64) f32 {
+            return @floatCast(@as(f64, @floatFromInt(t - v.start)) / v.ns_per_px);
+        }
+    }.f;
+    // The row under y (display index) and its top.
+    const rowAt = struct {
+        fn f(heights: []const f32, ruler: f32, y: f32) ?usize {
+            var top = ruler;
+            for (heights, 0..) |h, i| {
+                if (y >= top and y < top + h) return i;
+                top += h;
+            }
+            return null;
+        }
+    }.f;
+
+    const px = it.pointer[0];
+    const py = it.pointer[1];
+    const t_ptr = tOf(view, px);
+    // Snap a time to the playhead or a clip edge (other than `except`) within reach.
+    const Snap = struct {
+        fn to(pr: *const Project, v: *const View, t: i64, hd: i64, except: Project.ClipId, reach: f32) i64 {
+            var best = t;
+            var bd: f32 = reach;
+            const cands = [_]i64{ hd, 0 };
+            for (cands) |c| {
+                const d = @abs(xOf(v, c) - xOf(v, t));
+                if (d < bd) {
+                    bd = d;
+                    best = c;
+                }
+            }
+            for (pr.tracks.items) |*tr| for (tr.clips.items) |c| {
+                if (c.id == except) continue;
+                for ([_]i64{ c.at, c.end() }) |e| {
+                    const d = @abs(xOf(v, e) - xOf(v, t));
+                    if (d < bd) {
+                        bd = d;
+                        best = e;
+                    }
+                }
+            };
+            return best;
+        }
+    };
+
+    // ── pointer ──
+    if (it.began) {
+        view.drag = .scrub;
+        r.select = @as(?Project.ClipId, null);
+        if (rowAt(hs, o.ruler_h, py)) |ri| {
+            const tr = &p.tracks.items[order[ri]];
+            if (tr.clipAt(t_ptr)) |ci| {
+                const c = tr.clips.items[ci];
+                r.select = c.id;
+                const x0 = xOf(view, c.at);
+                const x1 = xOf(view, c.end());
+                view.drag = if (px - x0 < o.edge_px) .{ .trim_in = c.id } else if (x1 - px < o.edge_px) .{ .trim_out = c.id } else .{ .move = .{ .clip = c.id, .grab = t_ptr - c.at } };
+            }
+        }
+    }
+    // The ghost: where the dragged clip would be.
+    var ghost: ?struct { row: usize, at: i64, len: i64 } = null;
+    var commit: ?ProjectSession.Op = null;
+    switch (view.drag) {
+        .none => {},
+        .scrub => if (it.pressed) {
+            r.scrub = std.math.clamp(t_ptr, 0, dur - 1);
+        } else if (it.released) {
+            r.land = std.math.clamp(t_ptr, 0, dur - 1);
+        },
+        .move => |mv| if (p.clip(mv.clip)) |c| {
+            const from_track = p.find(mv.clip).?.track;
+            var to_row: usize = for (order, 0..) |ti, i| {
+                if (ti == from_track) break i;
+            } else 0;
+            if (rowAt(hs, o.ruler_h, py)) |ri| if (p.tracks.items[order[ri]].kind == p.tracks.items[from_track].kind) {
+                to_row = ri;
+            };
+            var at: i64 = @max(0, t_ptr - mv.grab);
+            // Snap either edge.
+            const s0 = Snap.to(p, view, at, head, c.id, o.snap_px);
+            const s1 = Snap.to(p, view, at + c.len(), head, c.id, o.snap_px);
+            if (s0 != at) at = s0 else if (s1 != at + c.len()) at = s1 - c.len();
+            ghost = .{ .row = to_row, .at = @max(0, at), .len = c.len() };
+            if (it.released and (order[to_row] != from_track or ghost.?.at != c.at)) commit = .{ .move = .{ .clip = c.id, .track = order[to_row], .at = ghost.?.at } };
+        },
+        .trim_in => |id| if (p.clip(id)) |c| {
+            const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at - c.in, c.end() - Project.min_clip), head, id, o.snap_px);
+            const ri = for (order, 0..) |ti, i| {
+                if (ti == p.find(id).?.track) break i;
+            } else 0;
+            ghost = .{ .row = ri, .at = edge, .len = c.end() - edge };
+            if (it.released and edge != c.at) commit = .{ .set_in = .{ .clip = id, .in = c.in + (edge - c.at) } };
+        },
+        .trim_out => |id| if (p.clip(id)) |c| {
+            const src_left = p.sources.items[c.source].duration - c.out;
+            const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at + Project.min_clip, c.end() + src_left), head, id, o.snap_px);
+            const ri = for (order, 0..) |ti, i| {
+                if (ti == p.find(id).?.track) break i;
+            } else 0;
+            ghost = .{ .row = ri, .at = c.at, .len = edge - c.at };
+            if (it.released and edge != c.end()) commit = .{ .set_out = .{ .clip = id, .out = c.out + (edge - c.end()) } };
+        },
+    }
+    if (it.released) view.drag = .none;
+    if (commit) |op| r.op = op;
+
+    // ── drawing ──
+    const d = fa.create(Draw) catch return r;
+    var clips: std.ArrayList(Draw.Clip) = .empty;
+    var tiles: std.ArrayList(Draw.Tile) = .empty;
+    var top: f32 = o.ruler_h;
+    var lanes: std.ArrayList(Draw.Lane) = .empty;
+    var ghost_draw: @FieldType(Draw, "ghost") = null;
+    for (order, hs, 0..) |ti, h, ri| {
+        const tr = &p.tracks.items[ti];
+        lanes.append(fa, .{ .y = top, .h = h, .video = tr.kind == .video, .muted = tr.muted }) catch {};
+        for (tr.clips.items) |c| {
+            const x0 = xOf(view, c.at);
+            const x1 = xOf(view, c.end());
+            if (x1 < 0 or x0 > width) continue;
+            const dragged = switch (view.drag) {
+                .move => |mv| mv.clip == c.id,
+                .trim_in, .trim_out => |id| id == c.id,
+                else => false,
+            };
+            clips.append(fa, .{ .x0 = x0, .x1 = x1, .y = top, .h = h, .video = tr.kind == .video, .selected = s.selected == c.id, .dim = dragged }) catch {};
+            if (tr.kind == .video) if (s.thumbs.items[c.source]) |th| {
+                // Thumbnails across the visible part, nearest each tile's middle.
+                const th_h = h - 10;
+                var x = @max(x0 + 1, 0);
+                const end = @min(x1 - 1, width);
+                while (x < end) {
+                    const probe = th.nearest(c.in) orelse break;
+                    const tw = th_h * @as(f32, @floatFromInt(probe.size[0])) / @as(f32, @floatFromInt(probe.size[1]));
+                    const wd = @min(tw, end - x);
+                    const src = c.sourceAt(tOf(view, x + wd / 2));
+                    const pic = th.nearest(src) orelse break;
+                    tiles.append(fa, .{ .x = x, .y = top + 5, .w = wd, .h = th_h, .texture = pic.sampled.slot(), .u1 = wd / tw, .dim = dragged }) catch break;
+                    x += tw;
+                }
+            };
+        }
+        if (ghost) |g| if (g.row == ri) {
+            ghost_draw = .{ .x0 = xOf(view, g.at), .x1 = xOf(view, g.at + g.len), .y = top, .h = h };
+        };
+        top += h;
+    }
+    for (s.thumbs.items) |th| if (th) |x| if (!x.done()) {
+        u.animating = true;
+    };
+    const c = u.theme.colors.primary;
+    d.* = .{
+        .clips = clips.items,
+        .tiles = tiles.items,
+        .lanes = lanes.items,
+        .ghost = ghost_draw,
+        .ruler_h = o.ruler_h,
+        .head_x = xOf(view, if (r.scrub) |t| t else head),
+        .tick_ns = tickFor(nspp),
+        .start = view.start,
+        .nspp = nspp,
+        .video = c,
+        .audio = .{ 0.35, 0.75, 0.5, 1 },
+        .outline = u.theme.colors.on_surface,
+    };
+    _ = u.canvas(M.init().fillMaxSize(), .{ .ctx = d, .draw = Draw.draw });
+    return r;
+}
+
+/// A ruler tick spacing giving ~90 px between ticks (1 frame … minutes).
+fn tickFor(nspp: f64) i64 {
+    const steps = [_]i64{ 40, 100, 200, 500, 1000, 2000, 5000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000 };
+    for (steps) |ms| if (@as(f64, @floatFromInt(ms * std.time.ns_per_ms)) / nspp >= 90) return ms * std.time.ns_per_ms;
+    return 600_000 * std.time.ns_per_ms;
+}
+
+const Draw = struct {
+    const Clip = struct { x0: f32, x1: f32, y: f32, h: f32, video: bool, selected: bool, dim: bool };
+    const Tile = struct { x: f32, y: f32, w: f32, h: f32, texture: u32, u1: f32, dim: bool };
+    const Lane = struct { y: f32, h: f32, video: bool, muted: bool };
+
+    clips: []const Clip = &.{},
+    tiles: []const Tile = &.{},
+    lanes: []const Lane = &.{},
+    ghost: ?struct { x0: f32, x1: f32, y: f32, h: f32 } = null,
+    ruler_h: f32 = 0,
+    head_x: f32 = 0,
+    tick_ns: i64 = 0,
+    start: i64 = 0,
+    nspp: f64 = 1,
+    video: [4]f32 = .{ 0, 0, 0, 0 },
+    audio: [4]f32 = .{ 0, 0, 0, 0 },
+    outline: [4]f32 = .{ 0, 0, 0, 0 },
+
+    fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+        const d: *const Draw = @ptrCast(@alignCast(ctx));
+        // Ruler: ticks.
+        p.rect(.{ .x = r.x, .y = r.y, .w = r.w, .h = d.ruler_h }, .{ 1, 1, 1, 0.04 }, 0);
+        var t = d.start - @mod(d.start, d.tick_ns);
+        while (true) : (t += d.tick_ns) {
+            const x = r.x + @as(f32, @floatCast(@as(f64, @floatFromInt(t - d.start)) / d.nspp));
+            if (x > r.x + r.w) break;
+            if (x >= r.x) p.rect(.{ .x = x, .y = r.y + d.ruler_h - 8, .w = 1, .h = 8 }, .{ 1, 1, 1, 0.4 }, 0);
+        }
+        for (d.lanes, 0..) |l, i| p.rect(.{ .x = r.x, .y = r.y + l.y, .w = r.w, .h = l.h - 1 }, if (l.muted) .{ 1, 1, 1, 0.01 } else if (i % 2 == 0) .{ 1, 1, 1, 0.035 } else .{ 1, 1, 1, 0.05 }, 0);
+        for (d.clips) |c| {
+            const cr: Ui.Rect = .{ .x = r.x + c.x0 + 1, .y = r.y + c.y + 3, .w = @max(2, c.x1 - c.x0 - 2), .h = c.h - 7 };
+            if (c.selected) p.rect(.{ .x = cr.x - 2, .y = cr.y - 2, .w = cr.w + 4, .h = cr.h + 4 }, d.outline, 6);
+            const col = if (c.video) d.video else d.audio;
+            p.rect(cr, if (c.dim) .{ col[0], col[1], col[2], 0.35 } else col, 5);
+        }
+        for (d.tiles) |tl| p.image(.{ .x = r.x + tl.x, .y = r.y + tl.y, .w = tl.w, .h = tl.h }, tl.texture, .{ 0, 0, tl.u1, 1 }, 0);
+        if (d.ghost) |g| {
+            const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 2, .w = @max(2, g.x1 - g.x0), .h = g.h - 5 };
+            p.rect(.{ .x = gr.x - 2, .y = gr.y - 2, .w = gr.w + 4, .h = gr.h + 4 }, .{ 1, 1, 1, 0.9 }, 6);
+            p.rect(gr, .{ 1, 1, 1, 0.25 }, 5);
+        }
+        p.rect(.{ .x = r.x + d.head_x - 1, .y = r.y, .w = 2, .h = r.h }, .{ 1, 1, 1, 1 }, 1);
+    }
+};

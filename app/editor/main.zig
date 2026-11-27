@@ -1,10 +1,11 @@
 //! nurnami-edit — a cut editor on the nurnami runtime.
 //!
-//!   nurnami-edit <file>
+//!   nurnami-edit <file>...
 //!
-//! The file opens as one clip on a timeline. Split (B), trim (I / O), remove
-//! (Delete), reorder (− / =), undo (Z / Y); the preview plays the cut gaplessly;
-//! export (X) re-encodes only the GOPs a cut falls inside.
+//! A multi-track editor: the files open one after another on V1 (video) and A1
+//! (audio). Drag clips in time and across tracks, drag their edges to trim, split
+//! (B), trim to the playhead (I / O), remove (Delete; Backspace closes the gap),
+//! undo (Z / Y), add tracks; video tracks stack, audio tracks mix.
 const std = @import("std");
 const rtm = @import("runtime");
 const sys = rtm.sys;
@@ -14,17 +15,17 @@ pub const std_options = sys.log.options;
 
 pub fn main(init: std.process.Init) !u8 {
     const Args = struct {
-        pub const about = "nurnami-edit — cut editor (Space play, , . frame, B split, I/O trim, Delete remove, −/= move, Z/Y undo, X export, Shift+L loop, Q quit)";
-        pub const positional = .{"file"};
-        pub const help = .{ .file = "the video to edit" };
-        file: [:0]const u8,
+        pub const about = "nurnami-edit — multi-track editor (Space play, , . frame, B split, I/O trim, Delete / Backspace remove, Z/Y undo, Shift+L loop, Q quit)";
+        pub const positional = .{"files"};
+        pub const help = .{ .files = "media files, placed one after another (video on V1, audio on A1)" };
+        files: []const [:0]const u8,
     };
     const args = sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
     const rt = try rtm.Runtime.create(init.gpa);
     defer rt.destroy();
 
     var a: App = undefined;
-    try a.init(rt, .{ .io = init.io, .env = init.environ_map, .file = args.file });
+    try a.init(rt, .{ .io = init.io, .env = init.environ_map, .files = args.files });
     defer a.deinit();
     while (!a.win.shouldClose() and !a.quit and !rt.stopRequested()) {
         try a.update();
