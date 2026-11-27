@@ -72,6 +72,8 @@ pub const Input = union(enum) {
     button: struct { pressed: bool, ctrl: bool = false, shift: bool = false, alt: bool = false },
     /// The middle button (panning views): it presses nothing.
     middle: bool,
+    /// The secondary (right) button: opens context menus.
+    secondary: bool,
     /// The keyboard's modifiers with the wheel events that follow (Ctrl+wheel
     /// zooms where plain wheel scrolls).
     wheel_mods: struct { ctrl: bool = false, shift: bool = false, alt: bool = false },
@@ -166,6 +168,16 @@ const Target = struct { id: u64, rect: Rect, cursor: Modifier.Cursor, focusable:
 /// Wheel units per notch (Wayland reports axis motion in surface pixels).
 pub const wheel_notch: f32 = 15;
 
+/// One entry of a context menu (a separator: a line between groups).
+pub const ContextItem = struct {
+    label: []const u8 = "",
+    icon: ?Icon = null,
+    /// The shortcut, shown faint on the right.
+    hint: []const u8 = "",
+    enabled: bool = true,
+    separator: bool = false,
+};
+
 pub const ScrollState = struct {
     /// Content scrolled out of view at the start (logical units, ≥ 0).
     offset: f32 = 0,
@@ -221,6 +233,15 @@ focus_next_input: bool = false,
 wheel_mods: struct { ctrl: bool = false, shift: bool = false, alt: bool = false } = .{},
 /// The middle button is held (views pan with the pointer while it is).
 middle: bool = false,
+/// Where the right button was pressed since the last frame (taken by the first
+/// element whose context menu it opens).
+secondary_click: ?[2]f32 = null,
+/// The open context menu: whose (an element's id), where (window units), and
+/// the item picked (handed to its owner on its next call).
+context: ?struct { id: u64, at: [2]f32, picked: ?usize = null } = null,
+/// The open menu's items, as its owner gave them this frame.
+context_items: []const ContextItem = &.{},
+
 down: bool = false,
 /// Last frame's interactive elements, in draw order (later = on top).
 targets: std.ArrayList(Target) = .empty,
@@ -234,6 +255,8 @@ clicked: ?u64 = null,
 double_clicked: ?u64 = null,
 began: ?u64 = null,
 released: ?u64 = null,
+/// The primary button went down since the last frame (anywhere).
+pressed_now: bool = false,
 scroll: f32 = 0,
 scroll_x: f32 = 0,
 last_click: struct { id: u64 = 0, at: i64 = 0 } = .{},
@@ -329,6 +352,7 @@ fn movePointer(u: *Ui, p: [2]f32) void {
 
 fn press(u: *Ui) void {
     u.down = true;
+    u.pressed_now = true;
     u.active = u.hover;
     u.began = u.hover;
     // A click focuses a text input, and takes focus from anything else.
@@ -381,6 +405,9 @@ fn processInput(u: *Ui) void {
             u.press();
         } else u.release(),
         .middle => |down| u.middle = down,
+        .secondary => |down| if (down) {
+            u.secondary_click = u.pointer;
+        },
         .wheel_mods => |m| u.wheel_mods = .{ .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt },
         .scroll => |s| u.scroll += s,
         .scroll_x => |s| u.scroll_x += s,
@@ -465,6 +492,10 @@ pub fn keys(u: *const Ui) []const Key {
 /// Finish the frame: measure and place everything, keep rects for hit testing,
 /// forget state of elements that weren't composed.
 pub fn end(u: *Ui) void {
+    // A right press nothing took: no menu (and an open one stays).
+    u.secondary_click = null;
+    u.pressed_now = false;
+    u.context_items = &.{};
     std.debug.assert(u.stack.items.len == 1); // every scope ended
     _ = u.measure(0, .{ .max_w = u.size[0], .max_h = u.size[1] });
     u.place(0, 0, 0);
@@ -1147,6 +1178,13 @@ fn placeLinear(u: *Ui, i: u32, inner: Rect, horizontal: bool) void {
 
 /// The rect an element got last frame (by the Scope it was opened with this frame is
 /// not laid out yet — use this for drawing decisions that need sizes).
+/// The primary button went down this frame outside `s` (as laid out last frame).
+pub fn pressedOutside(u: *const Ui, s: Scope) bool {
+    if (!u.pressed_now) return false;
+    const p = u.pointer orelse return true;
+    return !s.interaction.rect.contains(p[0], p[1]);
+}
+
 pub fn rectOf(u: *const Ui, s: Scope) Rect {
     return u.nodes.items[s.node].rect;
 }
@@ -1457,7 +1495,7 @@ test "scroll column: content measured unbounded, clipped, wheel scrolls, clamped
     var u = testUi();
     defer u.deinit();
     var offset: f32 = 0;
-    const script = [_][]const Input{ &.{}, &.{ .{ .motion = .{ 50, 50 } }, .{ .scroll = 3 } }, &.{.{ .scroll = 100 }} };
+    const script = [_][]const Input{ &.{}, &.{ .{ .motion = .{ 50, 50 } }, .{ .scroll = 3 * wheel_notch } }, &.{.{ .scroll = 100 * wheel_notch }} };
     var last_child: Rect = .{};
     for (script) |ev| {
         for (ev) |e| u.feed(e);

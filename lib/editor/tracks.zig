@@ -98,7 +98,7 @@ pub const Options = struct {
     ruler_h: f32 = 30,
     header_w: f32 = 92,
     /// The header's icons (the app's icon set).
-    icons: struct { video: Ui.Icon, audio: Ui.Icon, shown: Ui.Icon, hidden: Ui.Icon, sound: Ui.Icon, muted: Ui.Icon },
+    icons: struct { video: Ui.Icon, audio: Ui.Icon, shown: Ui.Icon, hidden: Ui.Icon, sound: Ui.Icon, muted: Ui.Icon, delete: Ui.Icon, split: Ui.Icon, cut: Ui.Icon, copy: Ui.Icon, paste: Ui.Icon, duplicate: Ui.Icon, key: Ui.Icon, marker: Ui.Icon, title: Ui.Icon, shape: Ui.Icon },
     /// Snap distance (px).
     snap_px: f32 = 8,
     /// Edge grab width (px).
@@ -156,6 +156,23 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             const on = t.muted;
             const ic = if (t.kind == .video) (if (on) o.icons.hidden else o.icons.shown) else (if (on) o.icons.muted else o.icons.sound);
             if (w.iconButton(u, ic, .{ .size = 26, .icon_size = 15, .tint = if (on) u.theme.colors.primary else u.theme.colors.on_surface_dim, .tooltip = if (t.kind == .video) (if (on) "Hidden — show" else "Hide this track") else (if (on) "Muted — unmute" else "Mute this track") }).clicked) r.op = .{ .toggle_mute = ti };
+            // Its menu.
+            const video = t.kind == .video;
+            const empty = t.clips.items.len == 0;
+            if (w.contextMenu(u, cell.interaction, 0x7EAD_0000 + ti, &.{
+                .{ .label = if (video) (if (on) "Show track" else "Hide track") else (if (on) "Unmute track" else "Mute track"), .icon = ic },
+                .{ .separator = true },
+                .{ .label = "Add video track", .icon = o.icons.video },
+                .{ .label = "Add audio track", .icon = o.icons.audio },
+                .{ .separator = true },
+                .{ .label = "Delete track", .icon = o.icons.delete, .enabled = empty, .hint = if (empty) "" else "not empty" },
+            })) |pick| r.op = switch (pick) {
+                0 => .{ .toggle_mute = ti },
+                2 => .{ .add_track = .video },
+                3 => .{ .add_track = .audio },
+                5 => .{ .remove_track = ti },
+                else => r.op,
+            };
         }
     }
 
@@ -286,6 +303,53 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                 }
             }
         }
+    }
+    // The context menu: on a clip (it's selected), or on empty space.
+    const menu_on = u.remember(?Project.ClipId, null);
+    if (u.secondary_click) |sp| if (it.rect.contains(sp[0], sp[1])) {
+        menu_on.* = null;
+        const lx = sp[0] - it.rect.x;
+        const ly = sp[1] - it.rect.y;
+        if (rowAt(hs, o.ruler_h, ly)) |ri| if (p.tracks.items[order[ri]].clipAt(tOf(view, lx))) |ci| {
+            const c = p.tracks.items[order[ri]].clips.items[ci];
+            menu_on.* = c.id;
+            if (!s.isSelected(c.id)) r.select = c.id;
+        };
+    };
+    if (menu_on.*) |_| {
+        if (w.contextMenu(u, it, 0x71E1_0001, &.{
+            .{ .label = "Split at the playhead", .icon = o.icons.split, .hint = "B" },
+            .{ .label = "Cut", .icon = o.icons.cut, .hint = "Ctrl+X" },
+            .{ .label = "Copy", .icon = o.icons.copy, .hint = "Ctrl+C" },
+            .{ .label = "Duplicate", .icon = o.icons.duplicate, .hint = "Ctrl+D" },
+            .{ .label = "Keyframe here", .icon = o.icons.key, .hint = "Shift+K" },
+            .{ .separator = true },
+            .{ .label = "Delete", .icon = o.icons.delete, .hint = "Del" },
+            .{ .label = "Delete, leaving the gap", .icon = o.icons.delete, .hint = "Shift+Del" },
+        })) |k| r.op = switch (k) {
+            0 => .split,
+            1 => .cut,
+            2 => .copy,
+            3 => .duplicate,
+            4 => .{ .toggle_key = null },
+            6 => .{ .remove = .{ .ripple = true } },
+            7 => .{ .remove = .{ .ripple = false } },
+            else => r.op,
+        };
+    } else if (w.contextMenu(u, it, 0x71E1_0002, &.{
+        .{ .label = "Paste at the playhead", .icon = o.icons.paste, .hint = "Ctrl+V" },
+        .{ .label = "Marker at the playhead", .icon = o.icons.marker, .hint = "M" },
+        .{ .separator = true },
+        .{ .label = "Title at the playhead", .icon = o.icons.title, .hint = "T" },
+        .{ .label = "Rectangle at the playhead", .icon = o.icons.shape, .hint = "R" },
+    })) |k| {
+        r.op = switch (k) {
+            0 => .paste,
+            1 => .toggle_marker,
+            3 => .{ .add_text = "Title" },
+            4 => .{ .add_shape = .rect },
+            else => r.op,
+        };
     }
     // Hover: what a press would do here — the cursor says it, the timeline
     // shows it (a clip's outline, a trim edge, a fade node).

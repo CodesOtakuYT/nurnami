@@ -140,3 +140,82 @@ test "easing and interpolation" {
     try std.testing.expectEqual([2]f32{ 1, 5 }, lerpN(2, .{ 0, 0 }, .{ 2, 10 }, 0.5));
     try std.testing.expectEqual(@as(f32, 5), alignOffset(.center, 10));
 }
+
+/// A 2D affine map: (x, y) → (a·x + c·y + e, b·x + d·y + f). Compose with
+/// `mul` (m.mul(n): n first, then m), undo with `invert`.
+pub const Affine = struct {
+    a: f32 = 1,
+    b: f32 = 0,
+    c: f32 = 0,
+    d: f32 = 1,
+    e: f32 = 0,
+    f: f32 = 0,
+
+    pub const identity: Affine = .{};
+
+    pub fn translate(x: f32, y: f32) Affine {
+        return .{ .e = x, .f = y };
+    }
+
+    pub fn scale(sx: f32, sy: f32) Affine {
+        return .{ .a = sx, .d = sy };
+    }
+
+    /// Clockwise in y-down coordinates (screen: x right, y down).
+    pub fn rotate(rad: f32) Affine {
+        const co = @cos(rad);
+        const si = @sin(rad);
+        return .{ .a = co, .b = si, .c = -si, .d = co };
+    }
+
+    /// `n` first, then `m`.
+    pub fn mul(m: Affine, n: Affine) Affine {
+        return .{
+            .a = m.a * n.a + m.c * n.b,
+            .b = m.b * n.a + m.d * n.b,
+            .c = m.a * n.c + m.c * n.d,
+            .d = m.b * n.c + m.d * n.d,
+            .e = m.a * n.e + m.c * n.f + m.e,
+            .f = m.b * n.e + m.d * n.f + m.f,
+        };
+    }
+
+    pub fn invert(m: Affine) Affine {
+        const det = m.a * m.d - m.b * m.c;
+        const k = if (det != 0) 1 / det else 0;
+        return .{
+            .a = m.d * k,
+            .b = -m.b * k,
+            .c = -m.c * k,
+            .d = m.a * k,
+            .e = (m.c * m.f - m.d * m.e) * k,
+            .f = (m.b * m.e - m.a * m.f) * k,
+        };
+    }
+
+    pub fn apply(m: Affine, p: [2]f32) [2]f32 {
+        return .{ m.a * p[0] + m.c * p[1] + m.e, m.b * p[0] + m.d * p[1] + m.f };
+    }
+
+    /// How much it scales lengths (the square root of its area scale).
+    pub fn linearScale(m: Affine) f32 {
+        return @sqrt(@abs(m.a * m.d - m.b * m.c));
+    }
+
+    /// As six floats (a, b, c, d, e, f): a shader's mat2x3 by columns.
+    pub fn array(m: Affine) [6]f32 {
+        return .{ m.a, m.b, m.c, m.d, m.e, m.f };
+    }
+};
+
+test "affine: compose, invert, apply" {
+    const m = Affine.translate(10, 5).mul(Affine.rotate(std.math.pi / 2.0)).mul(Affine.scale(2, 2));
+    // (1, 0): scaled to (2, 0), rotated clockwise (y down) to (0, 2), moved.
+    const p = m.apply(.{ 1, 0 });
+    try std.testing.expectApproxEqAbs(@as(f32, 10), p[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 7), p[1], 1e-5);
+    const back = m.invert().apply(p);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), back[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), back[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), m.linearScale(), 1e-5);
+}

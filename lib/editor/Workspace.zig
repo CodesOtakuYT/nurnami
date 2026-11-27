@@ -121,7 +121,17 @@ close_seen: bool = false,
 bin_selected: ?u32 = null,
 /// The preview handles' drag: what it grabbed, where it started (the grab area
 /// stays there while dragging: its pointer is relative to it).
-handle: ?struct { mode: enum { move, scale, rotate }, start_xf: @import("timeline").Project.Transform, start_ptr: [2]f32, area: [4]f32, from_area: bool = false } = null,
+handle: ?struct {
+    mode: enum { move, scale, rotate, side, corner },
+    start_xf: @import("timeline").Project.Transform,
+    start_ptr: [2]f32,
+    area: [4]f32,
+    from_area: bool = false,
+    /// A shape's side or corner: which (−1, 0, 1 along its width and height),
+    /// and its look when the drag began.
+    edge: [2]f32 = .{ 0, 0 },
+    start_shape: ?@import("timeline").Project.ShapeStyle = null,
+} = null,
 
 /// Shown in the window title.
 pub const app_name = "nurnami-edit";

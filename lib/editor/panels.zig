@@ -114,6 +114,23 @@ fn bin(u: *Ui, a: *App) void {
             if (a.bin_selected == @as(?u32, @intCast(i))) a.bin_selected = null;
             a.act(.{ .edit = .{ .remove_source = @intCast(i) } });
         }
+        if (w.contextMenu(u, item.interaction, 0xB100_0000 + i, &.{
+            .{ .label = "Place at the playhead", .icon = icons.plus },
+            .{ .label = "Show in the source monitor", .icon = icons.eye },
+            .{ .separator = true },
+            .{ .label = "Remove from the project", .icon = icons.trash },
+        })) |k| switch (k) {
+            0 => a.act(.{ .edit = .{ .place = .{ .source = @intCast(i), .at = s.playhead() } } }),
+            1 => {
+                a.bin_selected = @intCast(i);
+                a.act(.{ .source_open = @intCast(i) });
+            },
+            3 => {
+                if (a.bin_selected == @as(?u32, @intCast(i))) a.bin_selected = null;
+                a.act(.{ .edit = .{ .remove_source = @intCast(i) } });
+            },
+            else => {},
+        };
         if (item.interaction.clicked) {
             a.bin_selected = @intCast(i);
             a.act(.{ .source_open = @intCast(i) }); // shown in the source monitor
@@ -238,6 +255,24 @@ fn pictureArea(u: *Ui, a: *App) void {
             panning.* = ptr;
         } else if (over and !was_down.*) panning.* = ptr; // pressed here, just now
     }
+    // Its menu.
+    if (w.contextMenu(u, area.interaction, 0x9806_0001, &.{
+        .{ .label = if (s.camera_view) "Leave camera mode" else "Camera mode", .icon = icons.video, .hint = "Shift+C" },
+        .{ .label = "Fit the frame", .icon = icons.maximize, .hint = "Shift+F" },
+        .{ .separator = true },
+        .{ .label = "Title", .icon = icons.type, .hint = "T" },
+        .{ .label = "Rectangle", .icon = icons.square, .hint = "R" },
+        .{ .label = "Ellipse", .icon = icons.circle },
+        .{ .label = "Arrow", .icon = icons.@"move-right" },
+    })) |k| switch (k) {
+        0 => a.act(.toggle_camera_view),
+        1 => a.player().fitView(),
+        3 => a.act(.{ .edit = .{ .add_text = "Title" } }),
+        4 => a.act(.{ .edit = .{ .add_shape = .rect } }),
+        5 => a.act(.{ .edit = .{ .add_shape = .ellipse } }),
+        6 => a.act(.{ .edit = .{ .add_shape = .arrow } }),
+        else => {},
+    };
     // Camera mode: the camera's frame is what's edited here (clips: through
     // the timeline and inspector).
     if (s.camera_view) return cameraHandles(u, a, area);
@@ -260,11 +295,16 @@ fn pictureArea(u: *Ui, a: *App) void {
     if (origin.w < 1) return;
     const xf = s.shownTransform(c);
     const k = pl[2] / @as(f32, @floatFromInt(s.canvas[0])); // screen px per canvas px
-    var pts: [4][2]f32 = s.clipCorners(c.source, xf);
-    for (&pts) |*q| {
-        const f = s.throughCamera(q.*); // as the camera shows it
-        q.* = .{ pl[0] + f[0] * k, pl[1] + f[1] * k };
-    }
+    // Clip canvas pixels → window: the compositor's own maps (clip, camera,
+    // monitor placement), so handles and hit tests sit exactly on the picture.
+    const shape0 = s.project.sources.items[c.source].shape;
+    const box0 = s.clipBox(c.source, .{});
+    const to_win = s.windowFromScene(pl).mul(s.clipMatrix(xf));
+    var pts: [4][2]f32 = undefined;
+    for ([_][2]f32{ .{ box0[0], box0[1] }, .{ box0[0] + box0[2], box0[1] }, .{ box0[0] + box0[2], box0[1] + box0[3] }, .{ box0[0], box0[1] + box0[3] } }, &pts) |q, *o| o.* = to_win.apply(q);
+    // A shape's sides (top, right, bottom, left middles): stretch one way.
+    var sides: [4][2]f32 = undefined;
+    for (0..4) |i| sides[i] = .{ (pts[i][0] + pts[(i + 1) % 4][0]) / 2, (pts[i][1] + pts[(i + 1) % 4][1]) / 2 };
     const centre: [2]f32 = .{ (pts[0][0] + pts[2][0]) / 2, (pts[0][1] + pts[2][1]) / 2 };
     // The rotate knob: 28 px out from the top edge's middle, along the clip's up.
     const top_mid: [2]f32 = .{ (pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2 };
@@ -290,10 +330,29 @@ fn pictureArea(u: *Ui, a: *App) void {
                 return @abs(p[0] - q[0]) < r and @abs(p[1] - q[1]) < r;
             }
         }.f;
-        const mode: @TypeOf(a.handle.?.mode) = if (near(ptr, knob, 14)) .rotate else for (pts) |q| {
-            if (near(ptr, q, 14)) break .scale;
-        } else .move;
-        a.handle = .{ .mode = mode, .start_xf = xf, .start_ptr = ptr, .area = grab };
+        // Corners as (−1|1, −1|1), sides as one axis, in the clip's own frame.
+        const corner_e = [4][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } };
+        const side_e = [4][2]f32{ .{ 0, -1 }, .{ 1, 0 }, .{ 0, 1 }, .{ -1, 0 } };
+        var edge: [2]f32 = .{ 0, 0 };
+        var mode: ?@TypeOf(a.handle.?.mode) = null;
+        if (near(ptr, knob, 14)) mode = .rotate;
+        if (mode == null) for (pts, 0..) |q, i| if (near(ptr, q, 14)) {
+            mode = if (shape0 != null) .corner else .scale;
+            edge = corner_e[i];
+            break;
+        };
+        if (mode == null and shape0 != null) for (sides, 0..) |q, i| if (near(ptr, q, 12)) {
+            mode = .side;
+            edge = side_e[i];
+            break;
+        };
+        // Moving: only from inside the picture as rotated (hit test in its own
+        // frame, not the bounding box).
+        if (mode == null) {
+            const l = to_win.invert().apply(ptr);
+            if (l[0] >= box0[0] and l[0] <= box0[0] + box0[2] and l[1] >= box0[1] and l[1] <= box0[1] + box0[3]) mode = .move;
+        }
+        if (mode) |m| a.handle = .{ .mode = m, .start_xf = xf, .start_ptr = ptr, .area = grab, .edge = edge, .start_shape = shape0 };
     }
     if (a.handle) |h| if (pressed) {
         var n = h.start_xf;
@@ -318,11 +377,44 @@ fn pictureArea(u: *Ui, a: *App) void {
                 if (@abs(deg - snapped) < 2) deg = snapped;
                 n.rotation = deg;
             },
+            .side, .corner => {
+                // The pointer's travel in the shape's own frame (unrotated,
+                // unscaled canvas pixels): the dragged edges follow it, the
+                // opposite ones stay put.
+                const st = h.start_shape.?;
+                const m0 = s.windowFromScene(pl).mul(s.clipMatrix(h.start_xf));
+                const inv = m0.invert();
+                const p0 = inv.apply(h.start_ptr);
+                const p1 = inv.apply(ptr);
+                const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
+                const w0 = st.w * cs[0];
+                const h0 = st.h * cs[1];
+                var nw = @max(2, w0 + h.edge[0] * (p1[0] - p0[0]));
+                var nh = @max(2, h0 + h.edge[1] * (p1[1] - p0[1]));
+                // Shift on a corner: keep the proportions.
+                if (h.mode == .corner and u.mods.shift) {
+                    const f = @max(nw / w0, nh / h0);
+                    nw = w0 * f;
+                    nh = h0 * f;
+                }
+                const shift: [2]f32 = .{ h.edge[0] * (nw - w0) / 2, h.edge[1] * (nh - h0) / 2 };
+                const lm = s.clipMatrix(h.start_xf);
+                const c0 = lm.apply(.{ cs[0] / 2, cs[1] / 2 });
+                const c1 = lm.apply(.{ cs[0] / 2 + shift[0], cs[1] / 2 + shift[1] });
+                n.x = h.start_xf.x + (c1[0] - c0[0]) / cs[0];
+                n.y = h.start_xf.y + (c1[1] - c0[1]) / cs[1];
+                var ns = st;
+                ns.w = nw / cs[0];
+                ns.h = nh / cs[1];
+                s.previewShape(id, ns, n);
+            },
         }
-        s.preview(id, n);
+        if (h.mode != .side and h.mode != .corner) s.preview(id, n);
     };
     if (released) {
-        if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
+        if (s.live_shape) |ls| {
+            if (s.live) |l| a.act(.{ .edit = .{ .resize_shape = .{ .clip = ls.clip, .style = ls.style, .xf = l.xf } } });
+        } else if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
         a.handle = null;
     }
     // Double-click a title: edit its words right there.
@@ -367,6 +459,7 @@ fn pictureArea(u: *Ui, a: *App) void {
         pts: [4][2]f32,
         knob: [2]f32,
         top_mid: [2]f32,
+        sides: ?[4][2]f32,
         fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
             _ = r;
             const o: *const @This() = @ptrCast(@alignCast(ctx));
@@ -379,10 +472,11 @@ fn pictureArea(u: *Ui, a: *App) void {
             p.line(o.top_mid[0], o.top_mid[1], o.knob[0], o.knob[1], 2, col);
             for (o.pts) |q| p.rect(.{ .x = q[0] - 6, .y = q[1] - 6, .w = 12, .h = 12 }, col, 3);
             p.rect(.{ .x = o.knob[0] - 7, .y = o.knob[1] - 7, .w = 14, .h = 14 }, col, 7);
+            if (o.sides) |sd| for (sd) |q| p.rect(.{ .x = q[0] - 5, .y = q[1] - 5, .w = 10, .h = 10 }, col, 2);
         }
     };
     const ol = u.frameAllocator().create(Outline) catch return;
-    ol.* = .{ .pts = pts, .knob = knob, .top_mid = top_mid };
+    ol.* = .{ .pts = pts, .knob = knob, .top_mid = top_mid, .sides = if (shape0 != null) sides else null };
     _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = ol, .draw = Outline.draw });
 }
 
@@ -1036,7 +1130,7 @@ fn panel(u: *Ui, a: *App) void {
         } else if (w.textButton(u, "Export", .{ .icon = icons.@"file-video", .tooltip = "Export the project to a video file (Ctrl+E)" }).clicked) a.act(.{ .show = .export_project });
         if (w.textButton(u, "Camera", .{ .icon = icons.webcam, .tooltip = "Record from the camera (into the media bin)" }).clicked) a.act(.camera_open);
     }
-    const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } };
+    const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x", .delete = icons.trash, .split = icons.scissors, .cut = icons.@"clipboard-copy", .copy = icons.copy, .paste = icons.@"clipboard-paste", .duplicate = icons.@"copy-plus", .key = icons.diamond, .marker = icons.flag, .title = icons.type, .shape = icons.square } };
     // More tracks than fit: they scroll (the panel keeps its size — the ruler
     // and the toolbar never overlap).
     const lanes = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{});

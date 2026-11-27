@@ -62,6 +62,8 @@ pub const Op = union(enum) {
     transform: struct { clip: Project.ClipId, xf: Project.Transform },
     gain: struct { track: usize, gain: f32 },
     toggle_mute: usize,
+    /// An empty track, deleted.
+    remove_track: usize,
     undo,
     redo,
     /// The virtual camera (with keys: the key at the playhead).
@@ -100,6 +102,9 @@ pub const Op = union(enum) {
     add_shape: Project.ShapeKind,
     /// A shape clip's look.
     set_shape: struct { clip: Project.ClipId, style: Project.ShapeStyle },
+    /// A shape resized on the picture: its size and where it now sits (one
+    /// edit).
+    resize_shape: struct { clip: Project.ClipId, style: Project.ShapeStyle, xf: Project.Transform },
     /// A text clip's words and look.
     set_text: struct { clip: Project.ClipId, words: []const u8, style: Project.TextStyle },
     /// Select a clip (null: none).
@@ -164,6 +169,8 @@ export_path: ?[]u8 = null,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
+/// A shape being resized on the picture: its look as dragged (drawn so).
+live_shape: ?struct { clip: Project.ClipId, source: Project.SourceId, style: Project.ShapeStyle } = null,
 /// The camera being dragged (likewise).
 live_camera: ?Project.Transform = null,
 /// Camera mode: the monitor shows the whole scene (no camera), the camera's
@@ -422,6 +429,14 @@ pub fn attach(s: *ProjectSession) void {
 }
 
 /// Show `xf` for `clip` now (a drag in progress), or stop (null).
+/// A shape shown resized (live, while dragged): its look and where it sits.
+pub fn previewShape(s: *ProjectSession, clip: Project.ClipId, style: Project.ShapeStyle, xf: Project.Transform) void {
+    const c = s.project.clip(clip) orelse return;
+    s.live_shape = .{ .clip = clip, .source = c.source, .style = style };
+    s.live = .{ .clip = clip, .xf = xf };
+    s.player.invalidate();
+}
+
 pub fn preview(s: *ProjectSession, clip: ?Project.ClipId, xf: Project.Transform) void {
     s.live = if (clip) |c| .{ .clip = c, .xf = xf } else null;
     s.player.invalidate();
@@ -533,35 +548,23 @@ fn shownCamera(s: *const ProjectSession) Project.Transform {
 /// the camera looks — at the playhead.
 pub fn cameraFrame(s: *const ProjectSession) [4][2]f32 {
     const cam = s.cameraXf(s.playhead());
+    const inv = media.Composite.cameraMatrix(.{ .x = cam.x, .y = cam.y, .zoom = cam.scale, .roll = cam.rotation }, s.canvas).invert();
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
-    const corners = [4][2]f32{ .{ 0, 0 }, .{ cs[0], 0 }, .{ cs[0], cs[1] }, .{ 0, cs[1] } };
     var out: [4][2]f32 = undefined;
-    for (corners, &out) |q, *o| o.* = sceneOf(cam, cs, q);
+    for ([4][2]f32{ .{ 0, 0 }, .{ cs[0], 0 }, .{ cs[0], cs[1] }, .{ 0, cs[1] } }, &out) |q, *o| o.* = inv.apply(q);
     return out;
 }
 
-fn sceneOf(cam: Project.Transform, cs: [2]f32, q: [2]f32) [2]f32 {
-    const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
-    const r = cam.rotation * std.math.pi / 180;
-    const d: [2]f32 = .{ (q[0] - c[0]) / cam.scale, (q[1] - c[1]) / cam.scale };
-    return .{ c[0] + cam.x * cs[0] + @cos(r) * d[0] - @sin(r) * d[1], c[1] + cam.y * cs[1] + @sin(r) * d[0] + @cos(r) * d[1] };
-}
-
+/// The frame point showing scene point `q` (through the camera as shown).
 pub fn throughCamera(s: *const ProjectSession, q: [2]f32) [2]f32 {
     const cam = s.shownCamera();
-    const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
-    const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
-    const r = cam.rotation * std.math.pi / 180;
-    // Inverse of the shader's frame → scene map.
-    const d: [2]f32 = .{ q[0] - c[0] - cam.x * cs[0], q[1] - c[1] - cam.y * cs[1] };
-    const u: [2]f32 = .{ @cos(r) * d[0] + @sin(r) * d[1], -@sin(r) * d[0] + @cos(r) * d[1] };
-    return .{ c[0] + u[0] * cam.scale, c[1] + u[1] * cam.scale };
+    return media.Composite.cameraMatrix(.{ .x = cam.x, .y = cam.y, .zoom = cam.scale, .roll = cam.rotation }, s.canvas).apply(q);
 }
 
 /// The inverse: the scene point shown at frame point `q`.
 pub fn fromCamera(s: *const ProjectSession, q: [2]f32) [2]f32 {
-    const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
-    return sceneOf(s.shownCamera(), cs, q);
+    const cam = s.shownCamera();
+    return media.Composite.cameraMatrix(.{ .x = cam.x, .y = cam.y, .zoom = cam.scale, .roll = cam.rotation }, s.canvas).invert().apply(q);
 }
 
 /// Camera mode on / off (the monitor shows the scene, or the camera's view).
@@ -606,7 +609,8 @@ fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
     for (s.lanes.items, 0..) |ln, i| {
         if (ln.aux) continue;
         const on = sc.clipOn(i, t) orelse continue;
-        const shape = s.project.sources.items[on.clip.source].shape orelse continue;
+        const shape0 = s.project.sources.items[on.clip.source].shape orelse continue;
+        const shape = if (s.live_shape) |l| (if (l.clip == on.clip.id) l.style else shape0) else shape0;
         try s.vectors.draw(p.ctx, p.heap, p.rec, p.cmd, i, shape, sc.xfAt(on.clip, t), p.view, p.size);
     }
 }
@@ -1262,6 +1266,19 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try s.sync(head);
             s.sayf(.moved, "Added a {s}", .{@tagName(kind)});
         },
+        .resize_shape => |x| {
+            s.live_shape = null;
+            s.live = null;
+            if (!x.style.valid()) return s.sayf(.refused, "Not a shape that can be drawn", .{});
+            const c = p.clip(x.clip) orelse return;
+            const src = try s.shapeSource(x.style);
+            var k = c.keys;
+            var base = c.xf;
+            const hc = std.math.clamp(head, c.at, c.end() - 1);
+            splitChange(&base, &k, c.transformAt(hc), x.xf, c.in + (hc - c.at));
+            p.applyAll(&.{ .{ .set_text = .{ .clip = x.clip, .source = src } }, .{ .set_keys = .{ .clip = x.clip, .keys = k } }, .{ .set_transform = .{ .clip = x.clip, .xf = base } } }) catch |e| return s.refused(e);
+            s.player.invalidate();
+        },
         .set_shape => |x| {
             if (!x.style.valid()) return s.sayf(.refused, "Not a shape that can be drawn", .{});
             const src = try s.shapeSource(x.style);
@@ -1435,6 +1452,12 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try p.apply(.{ .add_track = k });
             try s.sync(head);
             s.sayf(.nothing, "{s} track added", .{if (k == .video) "Video" else "Audio"});
+        },
+        .remove_track => |i| {
+            if (i >= p.tracks.items.len) return;
+            if (p.tracks.items[i].clips.items.len > 0) return s.sayf(.refused, "Only an empty track can be deleted", .{});
+            p.apply(.{ .remove_track = i }) catch |e| return s.refused(e);
+            try s.sync(head);
         },
         .toggle_mute => |i| {
             if (i >= p.tracks.items.len) return;
@@ -1658,18 +1681,24 @@ pub fn importFiles(s: *ProjectSession, files: []const []const u8) !usize {
 /// rotated about the canvas centre, offset.
 pub fn clipCorners(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4][2]f32 {
     const b = s.clipBox(source, .{});
-    const cx = @as(f32, @floatFromInt(s.canvas[0])) / 2;
-    const cy = @as(f32, @floatFromInt(s.canvas[1])) / 2;
-    const r = xf.rotation * std.math.pi / 180;
-    const cr = @cos(r);
-    const sr = @sin(r);
+    const m = s.clipMatrix(xf);
     var out: [4][2]f32 = undefined;
-    for ([_][2]f32{ .{ b[0], b[1] }, .{ b[0] + b[2], b[1] }, .{ b[0] + b[2], b[1] + b[3] }, .{ b[0], b[1] + b[3] } }, &out) |q, *o| {
-        const dx = (q[0] - cx) * xf.scale;
-        const dy = (q[1] - cy) * xf.scale;
-        o.* = .{ cx + xf.x * @as(f32, @floatFromInt(s.canvas[0])) + cr * dx - sr * dy, cy + xf.y * @as(f32, @floatFromInt(s.canvas[1])) + sr * dx + cr * dy };
-    }
+    for ([_][2]f32{ .{ b[0], b[1] }, .{ b[0] + b[2], b[1] }, .{ b[0] + b[2], b[1] + b[3] }, .{ b[0], b[1] + b[3] } }, &out) |q, *o| o.* = m.apply(q);
     return out;
+}
+
+/// A clip's canvas pixels → the scene, under transform `xf` (the compositor's
+/// map: media.Composite.layerMatrix).
+pub fn clipMatrix(s: *const ProjectSession, xf: Project.Transform) media.Composite.Affine {
+    return media.Composite.layerMatrix(.{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation }, s.canvas);
+}
+
+/// The scene → the program monitor's window units, for the picture placed at
+/// `pl` (x, y, w, h): through the camera as the monitor shows it.
+pub fn windowFromScene(s: *const ProjectSession, pl: [4]f32) media.Composite.Affine {
+    const k = pl[2] / @as(f32, @floatFromInt(s.canvas[0]));
+    const cam = s.shownCamera();
+    return media.Composite.Affine.translate(pl[0], pl[1]).mul(media.Composite.Affine.scale(k, k)).mul(media.Composite.cameraMatrix(.{ .x = cam.x, .y = cam.y, .zoom = cam.scale, .roll = cam.rotation }, s.canvas));
 }
 
 /// Where a video clip's picture sits in the canvas (pixels: x, y, w, h) under
@@ -1677,8 +1706,9 @@ pub fn clipCorners(s: *const ProjectSession, source: Project.SourceId, xf: Proje
 pub fn clipBox(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4]f32 {
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
     // A title: its words' box (drawn at canvas scale, centred).
-    // A shape: its own size (and stroke), centred.
-    if (s.project.sources.items[source].shape) |sh| {
+    // A shape: its own size (and stroke), centred (as being resized, live).
+    if (s.project.sources.items[source].shape) |sh0| {
+        const sh = if (s.live_shape) |l| (if (l.source == source) l.style else sh0) else sh0;
         const sw = sh.stroke_w * cs[1];
         const w = (sh.w * cs[0] + sw) * xf.scale;
         const h = (if (sh.kind == .line or sh.kind == .arrow) @max(sh.h * cs[1] * 0.2, sw * 4) else sh.h * cs[1] + sw) * xf.scale;

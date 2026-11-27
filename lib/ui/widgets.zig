@@ -210,6 +210,69 @@ pub fn ink(u: *Ui, m: Modifier) InkResult {
     return r;
 }
 
+/// The element whose interaction is `it` has a context menu (`id`: stable and
+/// unique to it): a right press inside it opens `items` at the pointer.
+/// Returns the item picked (once). The menu itself is drawn by `contextLayer`
+/// (the shell's, over everything).
+pub fn contextMenu(u: *Ui, it: Ui.Interaction, id: u64, items: []const Ui.ContextItem) ?usize {
+    if (u.secondary_click) |p| if (it.rect.contains(p[0], p[1])) {
+        u.context = .{ .id = id, .at = p };
+        u.secondary_click = null;
+    };
+    const c = &(u.context orelse return null);
+    if (c.id != id) return null;
+    if (c.picked) |k| {
+        u.context = null;
+        return k;
+    }
+    u.context_items = u.frameAllocator().dupe(Ui.ContextItem, items) catch &.{};
+    return null;
+}
+
+/// The open context menu, drawn at the pointer where it opened (kept inside
+/// the window). Call last, at the root. A click picks an item; a click
+/// elsewhere, Escape, or its owner not asking for it this frame, closes it.
+pub fn contextLayer(u: *Ui) void {
+    const c = &(u.context orelse return);
+    if (u.context_items.len == 0 and c.picked == null) {
+        u.context = null; // its owner is gone
+        return;
+    }
+    for (u.keys()) |k| if (k.keysym == 0xff1b) {
+        u.context = null;
+        return;
+    };
+    const items = u.context_items;
+    const w: f32 = 230;
+    var h: f32 = 12;
+    for (items) |it| h += if (it.separator) 9 else 30;
+    const x = std.math.clamp(c.at[0], 4, @max(4, u.size[0] - w - 4));
+    const y = std.math.clamp(c.at[1], 4, @max(4, u.size[1] - h - 4));
+    const box = u.column(Modifier.init().floatingOver().offsetBy(x, y).width(w).padding(.xy(6, 6)).background(u.theme.colors.surface).rounded(8).shadow(10).hoverable(), .{});
+    defer box.end();
+    for (items, 0..) |it, i| {
+        u.key(50000 + i);
+        if (it.separator) {
+            u.spacer(Modifier.init().fillMaxWidth().height(1).margin(.xy(4, 4)).background(.{ 1, 1, 1, 0.08 }));
+            continue;
+        }
+        var m = Modifier.init().fillMaxWidth().height(30).padding(.xy(8, 0)).rounded(6);
+        if (it.enabled) m = m.clickable();
+        const r = u.row(m, .{ .spacing = 8, .cross = .center });
+        defer r.end();
+        if (it.enabled) r.background(withAlpha(u.theme.colors.state, u.animate(if (r.interaction.hovered) 1 else 0, 80)));
+        const fg = if (it.enabled) u.theme.colors.on_surface else u.theme.colors.on_surface_dim;
+        const ib = u.box(Modifier.init().size(18, 18), .{ .content_align = .{ .center, .center } });
+        if (it.icon) |ic| _ = u.icon(.{}, ic, 15, fg);
+        ib.end();
+        _ = u.text(Modifier.init().weighted(1), it.label, .{ .color = fg });
+        if (it.hint.len > 0) _ = u.text(.{}, it.hint, .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+        if (r.interaction.clicked and it.enabled) c.picked = i;
+    }
+    // A press elsewhere closes it.
+    if (u.pressedOutside(box)) u.context = null;
+}
+
 pub const MenuItem = struct { label: []const u8, selected: bool = false };
 
 /// A titled list of choices (checked = selected); returns the index clicked.

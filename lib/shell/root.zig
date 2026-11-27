@@ -198,7 +198,7 @@ pub fn Shell(comptime Panel: type) type {
                 .pointer_motion => |m| s.ui.feed(.{ .motion = .{ m.tx, m.ty } }),
                 .pointer_leave => s.ui.feed(.leave),
                 // BTN_LEFT presses; BTN_MIDDLE pans views (it presses nothing).
-                .pointer_button => |b| if (b.button == 274) s.ui.feed(.{ .middle = b.pressed }) else if (b.button == 272) s.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
+                .pointer_button => |b| if (b.button == 273) s.ui.feed(.{ .secondary = b.pressed }) else if (b.button == 274) s.ui.feed(.{ .middle = b.pressed }) else if (b.button == 272) s.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
                 // Shift turns the wheel sideways.
                 .pointer_axis => |ax| {
                     s.ui.feed(.{ .wheel_mods = .{ .ctrl = ax.mods.ctrl, .shift = ax.mods.shift, .alt = ax.mods.alt } });
@@ -216,6 +216,8 @@ pub fn Shell(comptime Panel: type) type {
             s.dock.ui(u, M.init(), .{ .ctx = s, .label = s.host.label, .content = panelContent });
             if (s.host.overlay) |o| o(s.host.ctx, u);
             s.drawToast(u);
+            // An open context menu, over everything.
+            lui.widgets.contextLayer(u);
         }
 
         fn panelContent(ctx: *anyopaque, u: *Ui, p: Panel) void {

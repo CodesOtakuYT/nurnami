@@ -111,25 +111,19 @@ const Map = struct {
         return .{ @floatFromInt(m.view.canvas[0]), @floatFromInt(m.view.canvas[1]) };
     }
 
+    /// The compositor's maps (media.Composite): the clip's, the camera's, the
+    /// view's.
+    fn matrix(m: Map) media.Composite.Affine {
+        return media.Composite.sceneToOutput(m.view, m.size).mul(media.Composite.layerMatrix(.{ .x = m.xf.x, .y = m.xf.y, .scale = m.xf.scale, .rotation = m.xf.rotation }, m.view.canvas));
+    }
+
     fn apply(m: Map, q: [2]f32) [2]f32 {
-        const cs = m.canvas();
-        const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
-        // The clip: q is in canvas pixels about the centre.
-        const r = m.xf.rotation * std.math.pi / 180;
-        const d: [2]f32 = .{ (q[0] - c[0]) * m.xf.scale, (q[1] - c[1]) * m.xf.scale };
-        const scene: [2]f32 = .{ c[0] + @cos(r) * d[0] - @sin(r) * d[1] + m.xf.x * cs[0], c[1] + @sin(r) * d[0] + @cos(r) * d[1] + m.xf.y * cs[1] };
-        // The camera: scene = c + cam·cs + R(roll)·(frame − c)/zoom.
-        const cam = m.view.camera;
-        const rr = cam.roll * std.math.pi / 180;
-        const e: [2]f32 = .{ scene[0] - c[0] - cam.x * cs[0], scene[1] - c[1] - cam.y * cs[1] };
-        const frame: [2]f32 = .{ c[0] + (@cos(rr) * e[0] + @sin(rr) * e[1]) * cam.zoom, c[1] + (-@sin(rr) * e[0] + @cos(rr) * e[1]) * cam.zoom };
-        // The view: output pixel = (frame − centre)·zoom + size/2.
-        return .{ (frame[0] - m.view.centre[0]) * m.view.zoom + @as(f32, @floatFromInt(m.size[0])) / 2, (frame[1] - m.view.centre[1]) * m.view.zoom + @as(f32, @floatFromInt(m.size[1])) / 2 };
+        return m.matrix().apply(q);
     }
 
     /// Output pixels per canvas pixel of the clip (stroke widths scale by it).
     fn scale(m: Map) f32 {
-        return m.xf.scale * m.view.camera.zoom * m.view.zoom;
+        return m.matrix().linearScale();
     }
 };
 

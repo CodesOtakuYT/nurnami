@@ -72,7 +72,63 @@ pub const View = struct {
 
 pub const Camera = struct { x: f32 = 0, y: f32 = 0, zoom: f32 = 1, roll: f32 = 0 };
 
-const L = extern struct { tex: u32, x: f32, y: f32, scale: f32, cos_r: f32, sin_r: f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32, blur: f32, fx: f32, fy: f32, fw: f32, fh: f32, feather: f32, round: f32, dim: f32, fblur: f32, baked: u32 };
+// ── the maps, once (everything that places a picture composes these) ──
+
+pub const Affine = @import("geom").Affine;
+
+fn canvasSize(canvas: [2]u32) [2]f32 {
+    return .{ @floatFromInt(canvas[0]), @floatFromInt(canvas[1]) };
+}
+
+/// Canvas pixels of a layer → the scene: scaled and rolled (clockwise) about the
+/// canvas centre, then offset (canvas fractions).
+pub fn layerMatrix(xf: Transform, canvas: [2]u32) Affine {
+    const cs = canvasSize(canvas);
+    const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
+    return Affine.translate(c[0] + xf.x * cs[0], c[1] + xf.y * cs[1])
+        .mul(Affine.rotate(xf.rotation * std.math.pi / 180))
+        .mul(Affine.scale(xf.scale, xf.scale))
+        .mul(Affine.translate(-c[0], -c[1]));
+}
+
+/// The scene → the frame: the virtual camera looks at its offset (canvas
+/// fractions from the centre), zoomed, rolled.
+pub fn cameraMatrix(cam: Camera, canvas: [2]u32) Affine {
+    const cs = canvasSize(canvas);
+    const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
+    const z = @max(0.01, cam.zoom);
+    return Affine.translate(c[0], c[1])
+        .mul(Affine.scale(z, z))
+        .mul(Affine.rotate(-cam.roll * std.math.pi / 180))
+        .mul(Affine.translate(-c[0] - cam.x * cs[0], -c[1] - cam.y * cs[1]));
+}
+
+/// The frame → output pixels: the view's centre at the output's middle, zoomed.
+pub fn viewMatrix(view: View, size: [2]u32) Affine {
+    return Affine.translate(@as(f32, @floatFromInt(size[0])) / 2, @as(f32, @floatFromInt(size[1])) / 2)
+        .mul(Affine.scale(view.zoom, view.zoom))
+        .mul(Affine.translate(-view.centre[0], -view.centre[1]));
+}
+
+/// The scene → output pixels (the camera, then the view).
+pub fn sceneToOutput(view: View, size: [2]u32) Affine {
+    return viewMatrix(view, size).mul(cameraMatrix(view.camera, view.canvas));
+}
+
+test "maps: identity view, a layer scaled about the centre, the camera undone" {
+    const v = View.identity(.{ 100, 50 });
+    const p = sceneToOutput(v, .{ 100, 50 }).apply(.{ 10, 20 });
+    try std.testing.expectApproxEqAbs(@as(f32, 10), p[0], 1e-4);
+    const l = layerMatrix(.{ .scale = 2 }, .{ 100, 50 }).apply(.{ 60, 25 });
+    try std.testing.expectApproxEqAbs(@as(f32, 70), l[0], 1e-4);
+    var cv = v;
+    cv.camera = .{ .x = 0.1, .zoom = 2, .roll = 30 };
+    const m = cameraMatrix(cv.camera, cv.canvas);
+    const q = m.invert().apply(m.apply(.{ 33, 17 }));
+    try std.testing.expectApproxEqAbs(@as(f32, 33), q[0], 1e-3);
+}
+
+const L = extern struct { tex: u32, uv: [6]f32, scale: f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32, blur: f32, fx: f32, fy: f32, fw: f32, fh: f32, feather: f32, round: f32, dim: f32, fblur: f32 };
 
 shader: gpu.Shader.Ref,
 /// Layer records, `ring` slots of max_layers (mapped; the GPU reads a slot by
@@ -99,21 +155,26 @@ pub fn record(c: *Composite, ctx: *const gpu.Context, cmd: vk.CommandBufferProxy
     const slot = c.next % ring;
     c.next += 1;
     const recs: [*]L = @ptrCast(@alignCast(buf.mapped.ptr));
+    const cs = canvasSize(view.canvas);
+    const scene_out = sceneToOutput(view, size);
     for (layers, 0..) |l, i| {
-        const r = l.xf.rotation * std.math.pi / 180;
-        recs[slot * max_layers + i] = .{ .tex = l.image.slot(), .x = l.xf.x, .y = l.xf.y, .scale = @max(0.001, l.xf.scale), .cos_r = @cos(r), .sin_r = @sin(r), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature, .blur = l.xf.blur, .fx = l.xf.focus_x, .fy = l.xf.focus_y, .fw = l.xf.focus_w, .fh = l.xf.focus_h, .feather = @max(0.001, l.xf.focus_feather), .round = l.xf.focus_round, .dim = l.xf.focus_dim, .fblur = l.xf.focus_blur, .baked = @intFromBool(l.xf.baked) };
+        // Output pixel → the layer's uv: through the view, the camera and its own
+        // transform, back — or, drawn for this output already, the pixel itself.
+        const uv: Affine = if (l.xf.baked)
+            Affine.scale(1 / @as(f32, @floatFromInt(size[0])), 1 / @as(f32, @floatFromInt(size[1])))
+        else
+            Affine.scale(1 / cs[0], 1 / cs[1]).mul(scene_out.mul(layerMatrix(l.xf, view.canvas)).invert());
+        recs[slot * max_layers + i] = .{ .tex = l.image.slot(), .uv = uv.array(), .scale = if (l.xf.baked) 1 else @max(0.001, l.xf.scale), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature, .blur = l.xf.blur, .fx = l.xf.focus_x, .fy = l.xf.focus_y, .fw = l.xf.focus_w, .fh = l.xf.focus_h, .feather = @max(0.001, l.xf.focus_feather), .round = l.xf.focus_round, .dim = l.xf.focus_dim, .fblur = l.xf.focus_blur };
     }
     gpu.Shader.bindCompute(cmd, c.shader);
-    const cr = view.camera.roll * std.math.pi / 180;
-    gpu.Heap.push(cmd, &extern struct { layers: u64, size: [2]u32, canvas: [2]u32, centre: [2]f32, zoom: f32, outside: f32, cam: [4]f32, cam_rot: [2]f32, dst: u32, smp: u32, count: u32 }{
-        .cam = .{ view.camera.x, view.camera.y, @max(0.01, view.camera.zoom), 0 },
+    gpu.Heap.push(cmd, &extern struct { layers: u64, size: [2]u32, canvas: [2]u32, scene: [6]f32, frame: [6]f32, outside: f32, dst: u32, smp: u32, count: u32 }{
         .layers = buf.address + slot * max_layers * @sizeOf(L),
         .size = size,
         .canvas = view.canvas,
-        .centre = view.centre,
-        .zoom = view.zoom,
+        // Output pixel → the scene (focus regions) and → the frame (inside it?).
+        .scene = scene_out.invert().array(),
+        .frame = viewMatrix(view, size).invert().array(),
         .outside = view.outside,
-        .cam_rot = .{ @cos(cr), @sin(cr) },
         .dst = dst.slot(),
         .smp = heap.linear,
         .count = @intCast(layers.len),
