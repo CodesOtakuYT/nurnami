@@ -366,8 +366,13 @@ pub const Renderer = struct {
             r.scratch = try ctx.resources.createDeviceBuffer(ctx, "vector: scratch", size);
             r.scratch_size = size;
         } else {
-            // Same buffer as an earlier record: its reads come before these writes.
-            gpu.barrier(cmd, gpu.Scope.compute_read, gpu.Scope.compute_write);
+            // Same buffer as an earlier record: everything it did to the scratch
+            // (bin clear, compute reads/writes) comes before this record's.
+            const scratch_use: gpu.Scope = .{
+                .stage = .{ .compute_shader = true, .clear = true },
+                .access = .{ .shader_storage_read = true, .shader_storage_write = true, .transfer_write = true },
+            };
+            gpu.barrier(cmd, scratch_use, scratch_use);
         }
         r.scratch_used = .{ .timeline = &rec.timeline, .value = value };
         return ctx.resources.get(.buffer, r.scratch.?).address;
@@ -876,4 +881,38 @@ test "Lucide-style icon: currentColor strokes are kept (tinted when drawn)" {
         try std.testing.expectEqual(@as(u32, 1), sh.join);
     };
     try std.testing.expectEqual(@as(usize, 1), stroked);
+}
+
+test "two scenes recorded into one command buffer share the scratch (synchronized)" {
+    const gpa = std.testing.allocator;
+    const bytes = @embedFile("test_shapes_svg");
+    const d = try Doc.load(bytes, .svg);
+    defer d.deinit();
+    var s = try d.scene(gpa);
+    defer s.deinit();
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var rd = try Renderer.init(ctx);
+    defer rd.deinit(ctx);
+    const n = 64;
+    const img_id = try ctx.resources.createImage(ctx, "test: two scenes", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = n, .height = n }, .usage = .{ .storage = true } });
+    defer ctx.resources.destroy(ctx, .image, img_id);
+    const img = ctx.resources.get(.image, img_id);
+    const slot = try heap.image(ctx, .storage, img.handle, img.format);
+    defer heap.release(slot);
+    const cmd = try rec.begin(ctx);
+    img.initBarrier(cmd, gpu.Scope.compute_write);
+    heap.bind(cmd);
+    // Validation (sync) panics on a hazard between the two.
+    for (0..2) |_| {
+        try rd.record(ctx, &rec, cmd, &s, slot, .{ n, n }, Renderer.fit(d.size(), .{ n, n }), null);
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_write);
+    }
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
 }
