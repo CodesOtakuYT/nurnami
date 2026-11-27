@@ -14,6 +14,7 @@ const M = lui.Modifier;
 const runs = @import("runs");
 const shell_mod = @import("shell");
 const fonts = @import("fonts");
+const icons = @import("icons");
 
 pub const Panel = enum { runs, output, usage };
 pub const Shell = shell_mod.Shell(Panel);
@@ -166,6 +167,24 @@ pub const Dashboard = struct {
         };
     }
 
+    fn stateIcon(s: runs.State) Ui.Icon {
+        return switch (s) {
+            .running => icons.@"loader-circle",
+            .passed => icons.@"circle-check",
+            .failed => icons.@"circle-x",
+            .stalled => icons.hourglass,
+            .timed_out => icons.@"timer-off",
+        };
+    }
+
+    /// An icon and its value, small.
+    fn stat(u: *Ui, icon: Ui.Icon, color: [4]f32, comptime f: []const u8, args: anytype) void {
+        const r = u.row(.{}, .{ .spacing = 4, .cross = .center });
+        defer r.end();
+        _ = u.icon(.{}, icon, 14, color);
+        u.textf(.{}, .{ .color = color, .size = 13 }, f, args);
+    }
+
     fn runsPanel(d: *Dashboard, u: *Ui) void {
         const col = u.scrollColumn(M.init().fillMaxSize().padding(.xy(8, 6)), .{ .spacing = 4 });
         defer col.end();
@@ -179,21 +198,22 @@ pub const Dashboard = struct {
             if (row.interaction.clicked) d.select(i);
             {
                 const top = u.row(M.init().fillMaxWidth(), .{ .spacing = 8, .cross = .center });
-                _ = lui.widgets.chip(u, @tagName(r.state), stateColor(r.state), .{ 0.05, 0.05, 0.05, 1 }, M.init());
+                _ = u.icon(.{}, stateIcon(r.state), 18, stateColor(r.state));
                 _ = u.text(M.init().weighted(1), std.fs.path.stem(r.path), .{});
-                u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d:.1} s", .{r.elapsed});
+                stat(u, icons.clock, u.theme.colors.on_surface_dim, "{d:.1} s", .{r.elapsed});
                 top.end();
             }
             {
                 const info = u.row(M.init().fillMaxWidth(), .{ .spacing = 10 });
                 const dim = u.theme.colors.on_surface_dim;
-                if (r.test_total > 0) u.textf(.{}, .{ .color = dim, .size = 13 }, "test {d}/{d}", .{ r.test_at, r.test_total });
-                if (r.failures > 0) u.textf(.{}, .{ .color = stateColor(.failed), .size = 13 }, "{d} failure line(s)", .{r.failures});
-                if (r.stalls > 0) u.textf(.{}, .{ .color = stateColor(.stalled), .size = 13 }, "{d} stall(s)", .{r.stalls});
+                if (r.test_total > 0) stat(u, icons.@"flask-conical", dim, "{d}/{d}", .{ r.test_at, r.test_total });
+                if (r.failures > 0) stat(u, icons.@"triangle-alert", stateColor(.failed), "{d}", .{r.failures});
+                if (r.stalls > 0) stat(u, icons.hourglass, stateColor(.stalled), "{d}", .{r.stalls});
                 if (r.running()) {
                     const q = r.quiet();
-                    u.textf(.{}, .{ .color = if (q > 5) stateColor(.stalled) else dim, .size = 13 }, "quiet {d:.0} s", .{q});
-                    u.textf(.{}, .{ .color = dim, .size = 13 }, "{d:.0}% cpu · {d:.0} MB", .{ r.usage.cpu, @as(f64, @floatFromInt(r.usage.rss)) / 1e6 });
+                    stat(u, icons.moon, if (q > 5) stateColor(.stalled) else dim, "{d:.0} s", .{q});
+                    stat(u, icons.cpu, dim, "{d:.0}%", .{r.usage.cpu});
+                    stat(u, icons.@"memory-stick", dim, "{d:.0} MB", .{@as(f64, @floatFromInt(r.usage.rss)) / 1e6});
                 }
                 info.end();
             }
@@ -219,9 +239,9 @@ pub const Dashboard = struct {
         defer col.end();
         {
             const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 8, .cross = .center });
-            _ = lui.widgets.chip(u, @tagName(r.state), stateColor(r.state), .{ 0.05, 0.05, 0.05, 1 }, M.init());
+            _ = u.icon(.{}, stateIcon(r.state), 18, stateColor(r.state));
             _ = u.text(M.init().weighted(1), if (r.stages.items.len > 0) "pipeline" else r.command, .{ .size = 13 });
-            if (lui.widgets.chip(u, if (d.follow) "following (f)" else "follow (f)", if (d.follow) u.theme.colors.primary else .{ 1, 1, 1, 0.1 }, if (d.follow) u.theme.colors.on_primary else u.theme.colors.on_surface, M.init().clickable()).clicked) d.follow = !d.follow;
+            if (lui.widgets.iconButton(u, icons.@"arrow-down-to-line", .{ .size = 30, .icon_size = 18, .tint = if (d.follow) u.theme.colors.primary else u.theme.colors.on_surface_dim, .tooltip = if (d.follow) "Following new lines (F)" else "Follow new lines (F)" }).clicked) d.follow = !d.follow;
             head.end();
         }
         // A pipeline: each stage on its own (a, 0-9).
@@ -229,10 +249,10 @@ pub const Dashboard = struct {
             const tabs = u.row(M.init().fillMaxWidth(), .{ .spacing = 6 });
             const on: [4]f32 = u.theme.colors.primary;
             const off: [4]f32 = .{ 1, 1, 1, 0.1 };
-            if (lui.widgets.chip(u, "all", if (d.stage == null) on else off, u.theme.colors.on_surface, M.init().clickable()).clicked) d.stage = null;
+            if (tab(u, icons.layers, "", d.stage == null, on, off)) d.stage = null;
             for (r.stages.items, 0..) |cmd, k| {
-                const t = std.fmt.allocPrint(u.frameAllocator(), "{d}: {s}", .{ k, cmd[0..@min(cmd.len, 40)] }) catch "";
-                if (lui.widgets.chip(u, t, if (d.stage == @as(?u8, @intCast(k))) on else off, u.theme.colors.on_surface, M.init().clickable()).clicked) d.stage = @intCast(k);
+                const t = std.fmt.allocPrint(u.frameAllocator(), "{d}  {s}", .{ k, cmd[0..@min(cmd.len, 40)] }) catch "";
+                if (tab(u, icons.terminal, t, d.stage == @as(?u8, @intCast(k)), on, off)) d.stage = @intCast(k);
             }
             tabs.end();
         }
@@ -260,20 +280,43 @@ pub const Dashboard = struct {
         lz.end();
     }
 
+    /// A stage tab: an icon (and text); true when clicked.
+    fn tab(u: *Ui, icon: Ui.Icon, label_: []const u8, active: bool, on: [4]f32, off: [4]f32) bool {
+        const fg = if (active) u.theme.colors.on_primary else u.theme.colors.on_surface;
+        const b = u.row(M.init().height(24).padding(.xy(8, 0)).background(if (active) on else off).rounded(5).clickable(), .{ .spacing = 6, .cross = .center });
+        defer b.end();
+        _ = u.icon(.{}, icon, 14, fg);
+        if (label_.len > 0) _ = u.text(.{}, label_, .{ .color = fg, .size = 13 });
+        return b.interaction.clicked;
+    }
+
     fn usagePanel(d: *Dashboard, u: *Ui) void {
         const r = d.current() orelse return;
         const col = u.column(M.init().fillMaxSize().padding(.xy(12, 8)), .{ .spacing = 6 });
         defer col.end();
         const dim = u.theme.colors.on_surface_dim;
-        if (r.running()) {
-            u.textf(.{}, .{}, "{d:.0}% CPU · {d:.1} MB · {d} thread(s) · {d} process(es)", .{ r.usage.cpu, @as(f64, @floatFromInt(r.usage.rss)) / 1e6, r.usage.threads, r.usage.procs });
-            u.textf(.{}, .{ .color = if (r.quiet() > 5) stateColor(.stalled) else dim, .size = 13 }, "quiet for {d:.1} s · at: {s}", .{ r.quiet(), r.stage()[0..@min(r.stage().len, 120)] });
-        } else {
-            u.textf(.{}, .{ .color = dim }, "{t} after {d:.1} s, code {?d}", .{ r.state, r.elapsed, r.code });
+        const fg = u.theme.colors.on_surface;
+        {
+            const top = u.row(M.init().fillMaxWidth(), .{ .spacing = 14, .cross = .center });
+            _ = u.icon(.{}, stateIcon(r.state), 18, stateColor(r.state));
+            stat(u, icons.clock, fg, "{d:.1} s", .{r.elapsed});
+            if (r.running()) {
+                stat(u, icons.cpu, fg, "{d:.0}%", .{r.usage.cpu});
+                stat(u, icons.@"memory-stick", fg, "{d:.1} MB", .{@as(f64, @floatFromInt(r.usage.rss)) / 1e6});
+                stat(u, icons.activity, fg, "{d}", .{r.usage.threads});
+                stat(u, icons.terminal, fg, "{d}", .{r.usage.procs});
+            } else if (r.code) |c| stat(u, icons.terminal, if (c == 0) stateColor(.passed) else stateColor(.failed), "{d}", .{c});
+            top.end();
         }
-        _ = u.text(.{}, "CPU %", .{ .size = 12, .color = dim });
+        if (r.running()) {
+            const at = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
+            stat(u, icons.moon, if (r.quiet() > 5) stateColor(.stalled) else dim, "{d:.1} s", .{r.quiet()});
+            _ = u.text(M.init().weighted(1), r.stage(), .{ .size = 12, .color = dim });
+            at.end();
+        }
+        stat(u, icons.cpu, dim, "", .{});
         _ = u.canvas(M.init().fillMaxWidth().height(70), .{ .ctx = @ptrCast(r), .draw = drawCpu });
-        _ = u.text(.{}, "Memory", .{ .size = 12, .color = dim });
+        stat(u, icons.@"memory-stick", dim, "", .{});
         _ = u.canvas(M.init().fillMaxWidth().height(70), .{ .ctx = @ptrCast(r), .draw = drawRss });
     }
 
