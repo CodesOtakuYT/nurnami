@@ -142,6 +142,12 @@ fn preview(u: *Ui, a: *App) void {
     // placed relative to it).
     const area = u.box(M.init().weighted(1).fillMaxHeight().hoverable(), .{});
     defer area.end();
+    // A press on the picture (not on the selected clip's handles): select the
+    // topmost visible video clip there, as composited at the playhead.
+    if (area.interaction.began) if (a.player().placement()) |place| {
+        const at: [2]f32 = .{ area.interaction.rect.x + area.interaction.pointer[0], area.interaction.rect.y + area.interaction.pointer[1] };
+        a.act(.{ .edit = .{ .select = clipUnder(s, place, at) } });
+    };
     const id = s.selected orelse return;
     const c = s.project.clip(id) orelse return;
     if (s.project.tracks.items[s.project.find(id).?.track].kind != .video) return;
@@ -224,6 +230,46 @@ fn preview(u: *Ui, a: *App) void {
     const ol = u.frameAllocator().create(Outline) catch return;
     ol.* = .{ .pts = pts, .knob = knob, .top_mid = top_mid };
     _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = ol, .draw = Outline.draw });
+}
+
+/// The topmost video clip whose composited picture contains window point `at`
+/// (on a shown track, at the playhead).
+fn clipUnder(s: *const editor.ProjectSession, place: [4]f32, at: [2]f32) ?u64 {
+    const pr = &s.project;
+    const head = s.playhead();
+    const k = place[2] / @as(f32, @floatFromInt(s.canvas[0]));
+    var i = pr.tracks.items.len;
+    while (i > 0) {
+        i -= 1;
+        const tr = &pr.tracks.items[i];
+        if (tr.kind != .video or tr.muted) continue;
+        const ci = tr.clipAt(head) orelse continue;
+        const c = tr.clips.items[ci];
+        var q = s.clipCorners(c.source, s.shownTransform(c));
+        for (&q) |*p| p.* = .{ place[0] + p[0] * k, place[1] + p[1] * k };
+        if (inQuad(q, at)) return c.id;
+    }
+    return null;
+}
+
+/// Inside a convex quad (corners in order): on the same side of every edge.
+fn inQuad(q: [4][2]f32, p: [2]f32) bool {
+    var sign: f32 = 0;
+    for (0..4) |i| {
+        const a = q[i];
+        const b = q[(i + 1) % 4];
+        const cr = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+        if (cr == 0) continue;
+        if (sign == 0) sign = cr else if ((sign > 0) != (cr > 0)) return false;
+    }
+    return true;
+}
+
+test "inQuad: inside a rotated square, not outside it" {
+    const q: [4][2]f32 = .{ .{ 0, -1 }, .{ 1, 0 }, .{ 0, 1 }, .{ -1, 0 } };
+    try std.testing.expect(inQuad(q, .{ 0, 0 }));
+    try std.testing.expect(inQuad(q, .{ 0.4, 0.4 }));
+    try std.testing.expect(!inQuad(q, .{ 0.8, 0.8 }));
 }
 
 fn dist(p: [2]f32, q: [2]f32) f32 {
