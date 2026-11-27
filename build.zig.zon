@@ -36,6 +36,10 @@
             .url = "https://github.com/thorvg/thorvg/archive/refs/tags/v1.1.4.tar.gz",
             .hash = "N-V-__8AAPqB1QASd6I2iKmld-xK5b0zcAOogs9Yfox7ZCtv",
         },
+        .sheenbidi = .{
+            .url = "https://github.com/Tehreer/SheenBidi/archive/refs/tags/v3.0.0.tar.gz",
+            .hash = "N-V-__8AAIgBOAH6cmnBI9dBvLckCCTjAdqq4CChOBleYvO_",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "shaders" },
 }

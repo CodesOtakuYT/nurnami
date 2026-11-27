@@ -1,4 +1,4 @@
-//! Paragraph layout: Unicode line breaking (libunibreak), bidi (fribidi), shaping
+//! Paragraph layout: Unicode line breaking (libunibreak), bidi (SheenBidi), shaping
 //! (HarfBuzz) and greedy line filling to a max width.
 //!
 //! The paragraph is cut into segments at every break opportunity and every bidi
@@ -51,18 +51,9 @@ pub fn init(gpa: std.mem.Allocator, font: *const Font, text: []const u8, max_wid
     }
     const n = cps.items.len;
 
-    // Bidi embedding levels, paragraph direction from the first strong character.
-    const types = try gpa.alloc(c.FriBidiCharType, n);
-    defer gpa.free(types);
-    const brackets = try gpa.alloc(c.FriBidiBracketType, n);
-    defer gpa.free(brackets);
-    const levels = try gpa.alloc(c.FriBidiLevel, n);
+    const levels = try gpa.alloc(i8, n);
     defer gpa.free(levels);
-    c.fribidi_get_bidi_types(cps.items.ptr, @intCast(n), types.ptr);
-    c.fribidi_get_bracket_types(cps.items.ptr, @intCast(n), types.ptr, brackets.ptr);
-    var base: c.FriBidiParType = c.FRIBIDI_PAR_ON;
-    if (n > 0 and c.fribidi_get_par_embedding_levels_ex(types.ptr, brackets.ptr, @intCast(n), &base, levels.ptr) == 0)
-        std.debug.panic("text: fribidi failed", .{});
+    bidiLevels(cps.items, levels);
 
     // Break opportunities (per byte; the entry at a character's last byte applies after it).
     const brks = try gpa.alloc(u8, text.len);
@@ -179,6 +170,53 @@ fn placeLine(gpa: std.mem.Allocator, segs: []Segment, baseline: f32) !Line {
         x += segs[o].run.advance;
     }
     return .{ .runs = runs, .width = x, .baseline = baseline };
+}
+
+/// Bidi embedding levels (UAX #9, SheenBidi) per code point, paragraph by
+/// paragraph; each paragraph's direction comes from its first strong character
+/// (LTR if none). Bracket pairs (N0) are resolved by the algorithm.
+pub fn bidiLevels(cps: []const u32, levels: []i8) void {
+    std.debug.assert(levels.len == cps.len);
+    const n = cps.len;
+    if (n == 0) return;
+    const seq: c.SBCodepointSequence = .{ .stringEncoding = c.SBStringEncodingUTF32, .stringBuffer = cps.ptr, .stringLength = n };
+    const algo = c.SBAlgorithmCreate(&seq) orelse std.debug.panic("text: SBAlgorithmCreate failed", .{});
+    defer c.SBAlgorithmRelease(algo);
+    var off: usize = 0;
+    while (off < n) {
+        const para = c.SBAlgorithmCreateParagraph(algo, off, n - off, c.SBLevelDefaultLTR) orelse
+            std.debug.panic("text: SBAlgorithmCreateParagraph failed", .{});
+        defer c.SBParagraphRelease(para);
+        const len = c.SBParagraphGetLength(para);
+        const lv = c.SBParagraphGetLevelsPtr(para);
+        for (0..len) |k| levels[off + k] = @intCast(lv[k]);
+        off += len;
+    }
+}
+
+test "bidi levels: bracket pairs resolve per UAX #9 N0" {
+    // RTL paragraph "א (b) ב": the pair encloses only L (opposite of the R
+    // embedding) and the context before is R, so N0 c.2 makes the brackets R.
+    const rtl = [_]u32{ 0x5d0, ' ', '(', 'b', ')', ' ', 0x5d1 };
+    var lv: [rtl.len]i8 = undefined;
+    bidiLevels(&rtl, &lv);
+    try std.testing.expectEqualSlices(i8, &.{ 1, 1, 1, 2, 1, 1, 1 }, &lv);
+    // LTR paragraph "a (א) b": pair encloses R, context before is L -> brackets L.
+    const ltr = [_]u32{ 'a', ' ', '(', 0x5d0, ')', ' ', 'b' };
+    var lv2: [ltr.len]i8 = undefined;
+    bidiLevels(&ltr, &lv2);
+    try std.testing.expectEqualSlices(i8, &.{ 0, 0, 0, 1, 0, 0, 0 }, &lv2);
+    // RTL paragraph "ا(a) b": pair encloses L, context before is R -> brackets R;
+    // the trailing " b" stays L at level 2.
+    const ar = [_]u32{ 0x627, '(', 'a', ')', ' ', 'b' };
+    var lv3: [ar.len]i8 = undefined;
+    bidiLevels(&ar, &lv3);
+    try std.testing.expectEqualSlices(i8, &.{ 1, 1, 2, 1, 1, 2 }, &lv3);
+    // A mismatched "(a]" is not a pair: "(" between R and L takes the embedding (R).
+    const mis = [_]u32{ 0x627, '(', 'a', ']' };
+    var lv4: [mis.len]i8 = undefined;
+    bidiLevels(&mis, &lv4);
+    try std.testing.expectEqualSlices(i8, &.{ 1, 1, 2, 1 }, &lv4);
 }
 
 test "wraps at spaces and honors newlines" {

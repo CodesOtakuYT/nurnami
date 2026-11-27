@@ -71,7 +71,7 @@ const libs = [_]Lib{
     .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats" }, .c_from = "pipewire" },
     .{ .name = "audio", .deps = &.{ "sys", "formats", "pipewire" }, .c_from = "pipewire" },
     // L2 — GPU-backed subsystems
-    .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" } },
+    .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak" }, .vendored = &.{"sheenbidi"} },
     // Declarative UI (Compose-style): layout, state, interaction, widgets.
     // Vector graphics: SVG/Lottie documents (ThorVG's model) rendered by our GPU
     // path rasterizer.
@@ -414,6 +414,8 @@ const Vendored = struct {
 };
 
 const vendored = [_]Vendored{
+    // SheenBidi: Unicode Bidirectional Algorithm (UAX #9) for lib/text.
+    .{ .name = "sheenbidi", .src_dirs = &.{"Source"}, .exclude = &.{"Source/SheenBidi.c"}, .exts = &.{".c"}, .flags = &.{"-std=c11"}, .includes = &.{ "Headers", "Source" } },
     .{ .name = "yoga", .src_dirs = &.{"yoga"}, .exts = &.{".cpp"}, .flags = &.{ "-std=c++20", "-fno-exceptions", "-fno-rtti" }, .cpp = true },
     // ThorVG: SVG + Lottie scene model (lib/vector walks it; our GPU renders it).
     // The CPU engine is built as the tests' independent reference rasterizer.

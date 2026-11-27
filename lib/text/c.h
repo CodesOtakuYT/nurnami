@@ -4,4 +4,4 @@
 #include <hb-ft.h>
 #include <unicode/ubidi.h>
 #include <linebreak.h>
-#include <fribidi.h>
+#include <SheenBidi/SheenBidi.h>
