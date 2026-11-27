@@ -445,16 +445,19 @@ const Out = struct {
 // ── managing runs ──
 
 /// Every run: name, state, elapsed, quiet time, its process group.
+/// (stdout: it's for scripts too — name state elapsed …)
 fn listRuns(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
     const d = try runs.dir(arena, env);
     const paths = try runs.list(arena, io, d);
+    var w = std.Io.File.stdout().writer(io, &.{});
+    const out = &w.interface;
     for (paths) |p| {
         var r = try load(arena, p);
-        std.debug.print("{s:<24} {t:<10} {d:>8.1} s", .{ std.fs.path.stem(p), r.state, r.elapsed });
-        if (r.running()) std.debug.print("  quiet {d:.0} s  pgid {?d}", .{ r.quiet(), r.pid });
-        if (r.test_total > 0) std.debug.print("  test {d}/{d}", .{ r.test_at, r.test_total });
-        if (r.failures > 0) std.debug.print("  {d} failure line(s)", .{r.failures});
-        std.debug.print("\n", .{});
+        try out.print("{s:<24} {t:<10} {d:>8.1} s", .{ std.fs.path.stem(p), r.state, r.elapsed });
+        if (r.running()) try out.print("  quiet {d:.0} s  pgid {?d}", .{ r.quiet(), r.pid });
+        if (r.test_total > 0) try out.print("  test {d}/{d}", .{ r.test_at, r.test_total });
+        if (r.failures > 0) try out.print("  {d} failure line(s)", .{r.failures});
+        try out.writeAll("\n");
     }
     return 0;
 }
@@ -481,7 +484,9 @@ fn killRun(arena: std.mem.Allocator, log: []const u8) !u8 {
     var waited: u32 = 0;
     while (groupAlive(pgid) > 0 and waited < 20) : (waited += 1) sleepMs(100);
     if (groupAlive(pgid) > 0) _ = linux.kill(-pgid, linux.SIG.KILL);
-    sleepMs(200);
+    // Killed processes can take a moment to go (a GPU driver's teardown).
+    waited = 0;
+    while (groupAlive(pgid) > 0 and waited < 50) : (waited += 1) sleepMs(100);
     const left = groupAlive(pgid);
     std.debug.print("{s}: group {d} {s}\n", .{ std.fs.path.stem(log), pgid, if (left == 0) "stopped" else "still has processes" });
     return if (left == 0) 0 else 1;
@@ -553,6 +558,10 @@ fn reap(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             if (linux.errno(en) != .SUCCESS) continue;
             const exe = eb[0..en];
             if (!std.mem.startsWith(u8, exe, cache) and !std.mem.startsWith(u8, exe, out)) continue;
+            // A run's supervisor (its own session, apart from the group it
+            // watches) belongs to that run.
+            const base = std.fs.path.basename(std.mem.trimEnd(u8, exe, " (deleted)"));
+            if (std.mem.eql(u8, base, "nurnami-run")) continue;
             const pg: i32 = @intCast(linux.getpgid(pid));
             const is_owned = for (owned.items) |g| {
                 if (g == pg) break true;
