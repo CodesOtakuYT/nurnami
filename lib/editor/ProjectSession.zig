@@ -1054,6 +1054,46 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         .paste => try s.pasteAt(head, "Pasted"),
         .duplicate => {
             if (s.sel.items.len == 0) return s.sayf(.refused, "Select a clip first", .{});
+            // Shapes and titles: a copy at the same time on a track above (a
+            // layer over it, as in a design tool), not after it.
+            const graphics = for (s.sel.items) |id| {
+                const c = p.clip(id) orelse break false;
+                const src = p.sources.items[c.source];
+                if (src.shape == null and src.text == null) break false;
+            } else true;
+            if (graphics) {
+                var made: std.ArrayList(Project.ClipId) = .empty;
+                defer made.deinit(gpa);
+                const ids = try gpa.dupe(Project.ClipId, s.sel.items);
+                defer gpa.free(ids);
+                for (ids) |id| {
+                    const c = p.clip(id).?;
+                    const from = p.find(id).?.track;
+                    // The first video track above with room over [at, end).
+                    var track: ?usize = null;
+                    for (p.tracks.items[from + 1 ..], from + 1..) |t, i| if (t.kind == .video) {
+                        const free = for (t.clips.items) |o| {
+                            if (c.at < o.end() and o.at < c.end()) break false;
+                        } else true;
+                        if (free) {
+                            track = i;
+                            break;
+                        }
+                    };
+                    const ti = track orelse blk: {
+                        try p.apply(.{ .add_track = .video });
+                        break :blk p.tracks.items.len - 1;
+                    };
+                    p.apply(.{ .place = .{ .track = ti, .source = c.source, .in = c.in, .out = c.out, .at = c.at, .xf = c.xf } }) catch |e| return s.refused(e);
+                    const t = &p.tracks.items[ti];
+                    const nid = t.clips.items[t.clipAt(c.at).?].id;
+                    p.apply(.{ .set_keys = .{ .clip = nid, .keys = c.keys } }) catch |e| return s.refused(e);
+                    try made.append(gpa, nid);
+                }
+                s.setSelection(made.items);
+                try s.sync(head);
+                return s.sayf(.moved, "Duplicated onto a track above", .{});
+            }
             try s.apply(.copy);
             var end: i64 = 0;
             for (s.clipboard.items) |c| end = @max(end, c.at + (c.out - c.in));
