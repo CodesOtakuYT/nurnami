@@ -230,7 +230,8 @@ pub fn classify(text: []const u8) Kind {
     if (std.mem.startsWith(u8, text, "== ")) return .supervisor;
     // What the test runner, the compiler or the runtime call a failure — not any
     // line with "error" in it (tests print expected errors).
-    const fails = [_][]const u8{ "FAIL (", "panic:", "Segmentation fault", "leaked", "failed command:" };
+    // (zig build's "failed command:" heads any step's stderr, passing ones too.)
+    const fails = [_][]const u8{ "FAIL (", "panic:", "Segmentation fault", "leaked" };
     for (fails) |f| if (std.mem.indexOf(u8, text, f) != null) return .failure;
     if (compileError(text)) return .failure;
     if (std.mem.startsWith(u8, text, "error(") or std.mem.indexOf(u8, text, "] error(") != null) return .failure;

@@ -118,7 +118,10 @@ fn guardStop(arena: std.mem.Allocator, init: std.process.Init, v: std.json.Value
     if (v == .object) if (v.object.get("stop_hook_active")) |a| if (a == .bool and a.bool) return 0;
     const run = "zig-out/bin/nurnami-run";
     var child = std.process.spawn(init.io, .{
-        .argv = &.{ run, "--stall", "120", "--timeout", "900", "stop-check", "--", "zig", "build", "test" },
+        // zig build test prints nothing while its tests run (minutes after a
+        // rebuild): no stall limit short of the timeout; hangs inside are caught
+        // by virtual time's own limit and the tests' budgets.
+        .argv = &.{ run, "--stall", "900", "--timeout", "900", "stop-check", "--", "zig", "build", "test" },
         .stdout = .ignore,
         .stderr = .ignore,
     }) catch return 0; // no runner built: nothing to check with
