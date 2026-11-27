@@ -47,7 +47,7 @@ pub const Result = struct {
 pub const Options = struct {
     video_h: f32 = 58,
     audio_h: f32 = 38,
-    ruler_h: f32 = 22,
+    ruler_h: f32 = 30,
     header_w: f32 = 104,
     /// Snap distance (px).
     snap_px: f32 = 8,
@@ -320,10 +320,38 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         .video = c,
         .audio = .{ 0.35, 0.75, 0.5, 1 },
         .outline = u.theme.colors.on_surface,
+        .head = .{ 1, 0.36, 0.32, 1 },
     };
     _ = u.canvas(M.init().fillMaxSize(), .{ .ctx = d, .draw = Draw.draw });
+    // Time labels along the ruler, at each tick.
+    {
+        var t = view.start - @mod(view.start, d.tick_ns);
+        var k: usize = 0;
+        while (k < 64) : ({
+            t += d.tick_ns;
+            k += 1;
+        }) {
+            const x = xOf(view, t);
+            if (x > width) break;
+            if (x < -40 or t < 0) continue;
+            u.key(9000 + k);
+            const lb = u.box(M.init().floatingOver().offsetBy(x + 4, 3), .{});
+            u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{f}", .{Clock{ .ns = t, .fine = d.tick_ns < std.time.ns_per_s }});
+            lb.end();
+        }
+    }
     return r;
 }
+
+/// A ruler label: m:ss, or m:ss.mmm when ticks are under a second apart.
+const Clock = struct {
+    ns: i64,
+    fine: bool,
+    pub fn format(c: Clock, wr: *std.Io.Writer) std.Io.Writer.Error!void {
+        const ms: u64 = @intCast(@max(0, @divTrunc(c.ns, std.time.ns_per_ms)));
+        if (c.fine) try wr.print("{d}:{d:0>2}.{d:0>3}", .{ ms / 60000, (ms / 1000) % 60, ms % 1000 }) else try wr.print("{d}:{d:0>2}", .{ ms / 60000, (ms / 1000) % 60 });
+    }
+};
 
 /// A ruler tick spacing giving ~90 px between ticks (1 frame … minutes).
 fn tickFor(nspp: f64) i64 {
@@ -350,6 +378,7 @@ const Draw = struct {
     video: [4]f32 = .{ 0, 0, 0, 0 },
     audio: [4]f32 = .{ 0, 0, 0, 0 },
     outline: [4]f32 = .{ 0, 0, 0, 0 },
+    head: [4]f32 = .{ 0, 0, 0, 0 },
 
     fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
         const d: *const Draw = @ptrCast(@alignCast(ctx));
@@ -359,7 +388,14 @@ const Draw = struct {
         while (true) : (t += d.tick_ns) {
             const x = r.x + @as(f32, @floatCast(@as(f64, @floatFromInt(t - d.start)) / d.nspp));
             if (x > r.x + r.w) break;
-            if (x >= r.x) p.rect(.{ .x = x, .y = r.y + d.ruler_h - 8, .w = 1, .h = 8 }, .{ 1, 1, 1, 0.4 }, 0);
+            if (x >= r.x) {
+                p.rect(.{ .x = x, .y = r.y + 2, .w = 1, .h = d.ruler_h - 2 }, .{ 1, 1, 1, 0.35 }, 0);
+                // Minor ticks: quarters.
+                for (1..4) |q| {
+                    const mx = x + @as(f32, @floatCast(@as(f64, @floatFromInt(d.tick_ns)) * @as(f64, @floatFromInt(q)) / 4 / d.nspp));
+                    if (mx < r.x + r.w) p.rect(.{ .x = mx, .y = r.y + d.ruler_h - 6, .w = 1, .h = 6 }, .{ 1, 1, 1, 0.2 }, 0);
+                }
+            }
         }
         for (d.lanes, 0..) |l, i| p.rect(.{ .x = r.x, .y = r.y + l.y, .w = r.w, .h = l.h - 1 }, if (l.muted) .{ 1, 1, 1, 0.01 } else if (i % 2 == 0) .{ 1, 1, 1, 0.035 } else .{ 1, 1, 1, 0.05 }, 0);
         for (d.clips) |c| {
@@ -374,6 +410,10 @@ const Draw = struct {
             p.rect(.{ .x = gr.x - 2, .y = gr.y - 2, .w = gr.w + 4, .h = gr.h + 4 }, .{ 1, 1, 1, 0.9 }, 6);
             p.rect(gr, .{ 1, 1, 1, 0.25 }, 5);
         }
-        p.rect(.{ .x = r.x + d.head_x - 1, .y = r.y, .w = 2, .h = r.h }, .{ 1, 1, 1, 1 }, 1);
+        // The playhead: a line through every track and a handle on the ruler.
+        const hx = r.x + d.head_x;
+        p.rect(.{ .x = hx - 1, .y = r.y, .w = 2, .h = r.h }, d.head, 1);
+        // (kept inside the view at the very start)
+        p.rect(.{ .x = @max(r.x, hx - 7), .y = r.y + 2, .w = 14, .h = d.ruler_h - 10 }, d.head, 3);
     }
 };
