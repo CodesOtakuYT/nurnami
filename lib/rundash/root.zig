@@ -37,6 +37,9 @@ pub const Dashboard = struct {
     /// A pipeline's stage shown (null: every line).
     stage: ?u8 = null,
     scanned_at: i64 = 0,
+    polled_at: i64 = 0,
+    /// New lines, a run ending, fresh samples: worth a frame.
+    changed: bool = true,
     /// Runs present at start don't take the focus; ones that start later do.
     scanned_once: bool = false,
     sampled_at: i64 = 0,
@@ -65,17 +68,27 @@ pub const Dashboard = struct {
     }
 
     /// Per frame, before the runtime ticks: new runs, new lines, fresh samples.
+    /// Runs are polled a few times a second, and only the ones still going (an
+    /// ended run's log is final); the window redraws only when something
+    /// changed — not at the display's rate.
     pub fn update(d: *Dashboard) void {
         const now = sys.time.monotonicNs();
-        if (now - d.scanned_at > std.time.ns_per_s) d.scan();
-        for (d.list.items) |r| _ = r.update() catch false;
-        if (now - d.sampled_at > 500 * std.time.ns_per_ms) {
-            d.sampled_at = now;
-            for (d.list.items) |r| r.sample();
+        if (now - d.polled_at >= 250 * std.time.ns_per_ms) {
+            d.polled_at = now;
+            if (now - d.scanned_at > std.time.ns_per_s) d.scan();
+            for (d.list.items) |r| if (r.running()) {
+                if (r.update() catch false) d.changed = true;
+                if (!r.running()) d.changed = true; // it just ended
+            };
+            if (now - d.sampled_at > std.time.ns_per_s) {
+                d.sampled_at = now;
+                for (d.list.items) |r| if (r.running()) {
+                    r.sample();
+                    d.changed = true;
+                };
+            }
         }
         d.shell.update();
-        // Come back for the next refresh even when nothing moves.
-        d.rt.loop.wakeAt(now + 250 * std.time.ns_per_ms);
     }
 
     /// The runs directory: runs not seen yet join (newest first).
@@ -100,6 +113,7 @@ pub const Dashboard = struct {
             };
             _ = r.update() catch {};
             d.list.append(d.gpa, r) catch {};
+            d.changed = true;
             // A run that just started takes the focus (the newest one wins);
             // picking another holds until the next one starts.
             if (r.running() and d.scanned_once) newest = r;
@@ -145,10 +159,12 @@ pub const Dashboard = struct {
         d.stage = null;
     }
 
+    /// A frame when something changed (then quiet until the next change).
     fn busy(ctx: *anyopaque) bool {
         const d: *Dashboard = @ptrCast(@alignCast(ctx));
-        for (d.list.items) |r| if (r.running()) return true;
-        return false;
+        const c = d.changed;
+        d.changed = false;
+        return c;
     }
 
     fn label(p: Panel) []const u8 {
