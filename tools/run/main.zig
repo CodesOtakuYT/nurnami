@@ -169,6 +169,10 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try argv.append(arena, null);
 
+    // The build cache kept under its limit (runs/root.zig: trimCache).
+    if (runs.trimCache(arena, init.io, ".zig-cache", runs.cacheLimit(init.environ_map)) catch null) |t|
+        std.debug.print("build cache: {d} old entries removed, {d} → {d} MB\n", .{ t.removed, t.before >> 20, t.after >> 20 });
+
     // The log, fresh; beside it how it was started (for --retry): our
     // arguments, NUL-separated.
     const lfd = try open(logz, linux.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true });

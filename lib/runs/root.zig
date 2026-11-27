@@ -405,3 +405,84 @@ test "failures are what the runner and compiler call failures" {
     try std.testing.expectEqual(Kind.detail, classify("5/18 a...expected 0, found 2000000000"));
     try std.testing.expectEqual(Kind.failure, classify("thread 1 panic: index out of bounds"));
 }
+
+// ── the build cache ──
+
+/// Zig's build cache keeps every build it ever made (each a full debug binary):
+/// left alone it fills the disk. Before work starts, the oldest entries of
+/// `<cache>/o` are deleted until it's under `limit` (to ¾ of it, so this isn't
+/// every run); entries touched in the last hour are kept (a build may be using
+/// them). The limit: `NURNAMI_CACHE_LIMIT_GB` (default 20; 0 turns this off).
+pub const CacheTrim = struct { before: u64, after: u64, removed: usize };
+
+pub fn cacheLimit(env: *const std.process.Environ.Map) u64 {
+    const gb = if (env.get("NURNAMI_CACHE_LIMIT_GB")) |v| std.fmt.parseInt(u64, v, 10) catch 20 else 20;
+    return gb << 30;
+}
+
+/// Trim `cache` (a `.zig-cache` directory) to `limit` bytes; null when it was
+/// already under (or absent, or the limit is 0).
+pub fn trimCache(gpa: std.mem.Allocator, io: std.Io, cache: []const u8, limit: u64) !?CacheTrim {
+    if (limit == 0) return null;
+    const o_path = try std.fs.path.join(gpa, &.{ cache, "o" });
+    defer gpa.free(o_path);
+    var o = std.Io.Dir.cwd().openDir(io, o_path, .{ .iterate = true }) catch return null;
+    defer o.close(io);
+    const Entry = struct { name: []u8, mtime: i96, size: u64 };
+    var entries: std.ArrayList(Entry) = .empty;
+    defer {
+        for (entries.items) |e| gpa.free(e.name);
+        entries.deinit(gpa);
+    }
+    var total: u64 = 0;
+    var it = o.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .directory) continue;
+        var sub = o.openDir(io, e.name, .{ .iterate = true }) catch continue;
+        defer sub.close(io);
+        var size: u64 = 0;
+        var newest: i96 = 0;
+        var walker = try sub.walk(gpa);
+        defer walker.deinit(io);
+        while (try walker.next(io)) |f| {
+            if (f.kind != .file) continue;
+            const st = sub.statFile(io, f.path, .{}) catch continue;
+            size += st.size;
+            newest = @max(newest, st.mtime.nanoseconds);
+        }
+        total += size;
+        try entries.append(gpa, .{ .name = try gpa.dupe(u8, e.name), .mtime = newest, .size = size });
+    }
+    if (total <= limit) return null;
+    std.mem.sort(Entry, entries.items, {}, struct {
+        fn f(_: void, a: Entry, b: Entry) bool {
+            return a.mtime < b.mtime;
+        }
+    }.f);
+    const target = limit / 4 * 3;
+    const recent = @as(i96, now_wall()) - std.time.ns_per_hour;
+    var left = total;
+    var removed: usize = 0;
+    for (entries.items) |e| {
+        if (left <= target) break;
+        if (e.mtime > recent) break; // the rest are newer still
+        o.deleteTree(io, e.name) catch continue;
+        left -= e.size;
+        removed += 1;
+    }
+    return .{ .before = total, .after = left, .removed = removed };
+}
+
+fn now_wall() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+test "cache limit from the environment" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(@as(u64, 20 << 30), cacheLimit(&env));
+    try env.put("NURNAMI_CACHE_LIMIT_GB", "0");
+    try std.testing.expectEqual(@as(u64, 0), cacheLimit(&env));
+}

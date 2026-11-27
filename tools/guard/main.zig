@@ -14,6 +14,7 @@
 //! would like (docs/research/agentic-testing-hangs.md); the tests are guarded
 //! by a tool, not a request.
 const std = @import("std");
+const runs = @import("runs");
 
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
@@ -32,7 +33,12 @@ pub fn main(init: std.process.Init) !u8 {
     arena_ = arena;
     io_ = init.io;
     if (std.mem.eql(u8, args[1], "edit")) return guardEdit(parsed);
-    if (std.mem.eql(u8, args[1], "stop")) return guardStop(arena, init, parsed);
+    if (std.mem.eql(u8, args[1], "stop")) {
+        // The build cache kept under its limit before the check builds.
+        if (runs.trimCache(arena, init.io, ".zig-cache", runs.cacheLimit(init.environ_map)) catch null) |t|
+            std.debug.print("build cache: {d} old entries removed, {d} → {d} MB\n", .{ t.removed, t.before >> 20, t.after >> 20 });
+        return guardStop(arena, init, parsed);
+    }
     return 2;
 }
 
