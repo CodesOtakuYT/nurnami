@@ -3,6 +3,11 @@
 //! to its span, and any gap in the timestamps filled with silence (a stream shorter
 //! than its span, a late start): the timeline — the audio clock — never skips.
 //! Looping, the first span follows the last in the next pass.
+//!
+//! Spans may come from several files (decoders opened as their spans come) and
+//! may be gaps (silence; so is a file without audio). The output starts exactly at
+//! the restart time — silence first if nothing plays there — so lanes of a mix
+//! line up.
 const AudioPlayback = @This();
 const std = @import("std");
 const AudioDecoder = @import("AudioDecoder.zig");
@@ -11,7 +16,15 @@ const EditList = @import("EditList.zig");
 const Chunk = AudioDecoder.Chunk;
 
 gpa: std.mem.Allocator,
+/// Source 0's decoder (borrowed); the others are opened as needed (owned).
 adec: *AudioDecoder,
+/// The files spans name (owned; empty: only source 0, `adec`'s).
+paths: [][]u8 = &.{},
+decs: []?*AudioDecoder = &.{},
+/// Files without audio (their spans are silence).
+silent: []bool = &.{},
+/// The decoder of the span being played.
+cur: *AudioDecoder,
 list: EditList,
 looping: bool,
 /// The span being decoded, and the timeline time its pass begins at.
@@ -23,18 +36,67 @@ from: i64 = 0,
 /// `held` while silence fills up to it.
 next_pts: ?i64 = null,
 held: ?Chunk = null,
+/// The current span decodes (else it's silence: a gap, a file without audio).
+playing: bool = false,
 silence: []f32 = &.{},
 
 const silence_frames = 2048;
 
 /// `adec` is borrowed; `list` copied.
 pub fn init(gpa: std.mem.Allocator, adec: *AudioDecoder, list: EditList, looping: bool) !AudioPlayback {
-    return .{ .gpa = gpa, .adec = adec, .list = try list.clone(gpa), .looping = looping };
+    return .{ .gpa = gpa, .adec = adec, .cur = adec, .list = try list.clone(gpa), .looping = looping };
+}
+
+/// Several files: `paths[i]` is source i (source 0's decoder is `adec`, borrowed,
+/// opened on paths[0] at the same output format).
+pub fn initFiles(gpa: std.mem.Allocator, adec: *AudioDecoder, paths: []const []const u8, list: EditList, looping: bool) !AudioPlayback {
+    var p = try init(gpa, adec, list, looping);
+    errdefer p.deinit();
+    p.paths = try gpa.alloc([]u8, paths.len);
+    for (p.paths) |*x| x.* = &.{};
+    for (p.paths, paths) |*d, x| d.* = try gpa.dupe(u8, x);
+    p.decs = try gpa.alloc(?*AudioDecoder, paths.len);
+    @memset(p.decs, null);
+    p.silent = try gpa.alloc(bool, paths.len);
+    @memset(p.silent, false);
+    return p;
 }
 
 pub fn deinit(p: *AudioPlayback) void {
     p.list.deinit(p.gpa);
     p.gpa.free(p.silence);
+    for (p.decs, 0..) |d, i| if (d) |x| if (i != 0) x.close();
+    p.gpa.free(p.decs);
+    p.gpa.free(p.silent);
+    for (p.paths) |x| p.gpa.free(x);
+    p.gpa.free(p.paths);
+}
+
+/// Source `source`'s decoder (opened on first use), or null if it has no audio.
+fn decoder(p: *AudioPlayback, source: u32) !?*AudioDecoder {
+    if (source == 0) return p.adec;
+    if (p.silent[source]) return null;
+    if (p.decs[source]) |d| return d;
+    const d = AudioDecoder.open(p.gpa, p.paths[source], p.adec.out, null) catch |e| switch (e) {
+        error.NoAudioStream => {
+            p.silent[source] = true;
+            return null;
+        },
+        else => return e,
+    };
+    p.decs[source] = d;
+    return d;
+}
+
+/// On span `span`: its decoder at source time `src`; false if it plays silence
+/// (a gap, a file without audio).
+fn enter(p: *AudioPlayback, span: usize, src: i64) !bool {
+    const sp = p.list.spans[span];
+    if (sp.isGap()) return false;
+    const d = try p.decoder(sp.source) orelse return false;
+    p.cur = d;
+    try d.seek(@max(0, src));
+    return true;
 }
 
 /// Play `list` from now on (restart at a time in it after).
@@ -49,10 +111,11 @@ pub fn restart(p: *AudioPlayback, at: i64) !void {
     const l = p.list.locate(at);
     p.span = l.span;
     p.pass = l.pass;
-    p.next_pts = null;
+    // Output starts exactly here (silence first if nothing plays yet).
+    p.next_pts = at;
     p.held = null;
     p.from = at;
-    try p.adec.seek(@max(0, l.source));
+    p.playing = try p.enter(l.span, l.source);
 }
 
 fn framesNs(p: *const AudioPlayback, frames: usize) i64 {
@@ -68,6 +131,15 @@ fn nsFrames(p: *const AudioPlayback, ns: i64) usize {
 pub fn next(p: *AudioPlayback) !?Chunk {
     const ch = p.adec.out.channels;
     while (true) {
+        // A silent span (a gap, a file without audio): silence to its end, then on.
+        if (p.held == null and !p.playing) {
+            const sp = p.list.spans[p.span];
+            const end = p.list.timelineOf(p.pass, p.span, sp.out);
+            const at = p.next_pts.?;
+            if (at + std.time.ns_per_ms < end) return try p.silent_chunk(at, end - at);
+            if (!try p.advance()) return null;
+            continue;
+        }
         // A gap before the held chunk: silence up to it first.
         if (p.held) |h| {
             const at = p.next_pts.?;
@@ -77,16 +149,10 @@ pub fn next(p: *AudioPlayback) !?Chunk {
                 p.next_pts = h.pts_ns + p.framesNs(h.frames);
                 return h;
             }
-            if (p.silence.len == 0) {
-                p.silence = try p.gpa.alloc(f32, silence_frames * ch);
-                @memset(p.silence, 0);
-            }
-            const frames = @min(silence_frames, @max(1, p.nsFrames(gap)));
-            p.next_pts = at + p.framesNs(frames);
-            return .{ .samples = p.silence[0 .. frames * ch], .frames = @intCast(frames), .pts_ns = at };
+            return try p.silent_chunk(at, gap);
         }
         const sp = p.list.spans[p.span];
-        const c = try p.adec.next() orelse {
+        const c = try p.cur.next() orelse {
             if (!try p.advance()) return null;
             continue;
         };
@@ -114,6 +180,18 @@ pub fn next(p: *AudioPlayback) !?Chunk {
     }
 }
 
+/// Up to `len` of silence at timeline time `at` (a chunk at most).
+fn silent_chunk(p: *AudioPlayback, at: i64, len: i64) !Chunk {
+    const ch = p.adec.out.channels;
+    if (p.silence.len == 0) {
+        p.silence = try p.gpa.alloc(f32, silence_frames * ch);
+        @memset(p.silence, 0);
+    }
+    const frames = @min(silence_frames, @max(1, p.nsFrames(len)));
+    p.next_pts = at + p.framesNs(frames);
+    return .{ .samples = p.silence[0 .. frames * ch], .frames = @intCast(frames), .pts_ns = at };
+}
+
 /// On to the next span (the next pass's first when looping): seek there, trim
 /// what decodes before it. False at the end.
 fn advance(p: *AudioPlayback) !bool {
@@ -121,8 +199,8 @@ fn advance(p: *AudioPlayback) !bool {
     p.span = n.span;
     p.pass = n.pass;
     const in = p.list.spans[n.span].in;
-    try p.adec.seek(in);
     p.from = p.list.timelineOf(n.pass, n.span, in);
+    p.playing = try p.enter(n.span, in);
     return true;
 }
 
