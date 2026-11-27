@@ -158,13 +158,19 @@ fn preview(u: *Ui, a: *App) void {
     const area = u.box(M.init().fillMaxSize().hoverable(), .{});
     defer area.end();
     // A press on the picture (not on the selected clip's handles): select the
-    // topmost visible video clip there, as composited at the playhead.
+    // topmost visible video clip there, as composited at the playhead — and
+    // start moving it in the same press (no click first).
+    const area_ptr: [2]f32 = .{ area.interaction.rect.x + area.interaction.pointer[0], area.interaction.rect.y + area.interaction.pointer[1] };
     if (area.interaction.began) if (a.player().placement()) |place| {
-        const at: [2]f32 = .{ area.interaction.rect.x + area.interaction.pointer[0], area.interaction.rect.y + area.interaction.pointer[1] };
-        const hit = clipUnder(s, place, at);
+        const hit = clipUnder(s, place, area_ptr);
         if (u.mods.shift) {
             if (hit) |h| a.act(.{ .edit = .{ .toggle_select = h } });
-        } else a.act(.{ .edit = .{ .select = hit } });
+        } else {
+            a.act(.{ .edit = .{ .select = hit } });
+            if (hit) |h| if (s.project.clip(h)) |hc| {
+                a.handle = .{ .mode = .move, .start_xf = s.shownTransform(hc), .start_ptr = area_ptr, .area = .{ 0, 0, 0, 0 }, .from_area = true };
+            };
+        }
     };
     const id = s.selected orelse return;
     const c = s.project.clip(id) orelse return;
@@ -187,8 +193,13 @@ fn preview(u: *Ui, a: *App) void {
     const grab: [4]f32 = if (a.handle) |h| h.area else .{ bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1] };
     const hb = u.box(M.init().floatingOver().offsetBy(grab[0] - origin.x, grab[1] - origin.y).size(@max(8, grab[2]), @max(8, grab[3])).hoverable().withCursor(.grab), .{});
     const it = hb.interaction;
-    const ptr: [2]f32 = .{ grab[0] + it.pointer[0], grab[1] + it.pointer[1] };
-    if (it.began) {
+    // The drag is tracked by whichever element it began on: the handles, or the
+    // picture (a press on an unselected clip).
+    const via_area = if (a.handle) |h| h.from_area else false;
+    const pressed = if (via_area) area.interaction.pressed else it.pressed;
+    const released = if (via_area) area.interaction.released else it.released;
+    const ptr: [2]f32 = if (via_area) area_ptr else .{ grab[0] + it.pointer[0], grab[1] + it.pointer[1] };
+    if (it.began and !via_area) {
         const near = struct {
             fn f(p: [2]f32, q: [2]f32, r: f32) bool {
                 return @abs(p[0] - q[0]) < r and @abs(p[1] - q[1]) < r;
@@ -199,7 +210,7 @@ fn preview(u: *Ui, a: *App) void {
         } else .move;
         a.handle = .{ .mode = mode, .start_xf = xf, .start_ptr = ptr, .area = grab };
     }
-    if (a.handle) |h| if (it.pressed) {
+    if (a.handle) |h| if (pressed) {
         var n = h.start_xf;
         switch (h.mode) {
             .move => {
@@ -222,7 +233,7 @@ fn preview(u: *Ui, a: *App) void {
         }
         s.preview(id, n);
     };
-    if (it.released) {
+    if (released) {
         if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
         a.handle = null;
     }

@@ -61,7 +61,7 @@ quit: bool = false,
 bin_selected: ?u32 = null,
 /// The preview handles' drag: what it grabbed, where it started (the grab area
 /// stays there while dragging: its pointer is relative to it).
-handle: ?struct { mode: enum { move, scale, rotate }, start_xf: @import("timeline").Project.Transform, start_ptr: [2]f32, area: [4]f32 } = null,
+handle: ?struct { mode: enum { move, scale, rotate }, start_xf: @import("timeline").Project.Transform, start_ptr: [2]f32, area: [4]f32, from_area: bool = false } = null,
 
 win_layout: flex.Node = undefined,
 preview_cell: flex.Node = undefined,
