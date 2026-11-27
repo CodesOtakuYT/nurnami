@@ -7,6 +7,12 @@
 //! clip's transform as of the frame shown — asked of the owner (`Transforms`), so
 //! a transform being dragged shows on the next vsync (`invalidate`), no decoding
 //! involved. The layer is letterboxed in its cell at the canvas's aspect.
+//!
+//! Only consistent sets are composited: while any lane is still landing a seek
+//! (its frame for the new position not drawn yet), the last composite stays on
+//! screen — else tracks at different positions (or a stale gap) would show
+//! stacked together and seem to swap while scrubbing. The composite goes to an
+//! image kept for that (`held`), copied to the layer each draw.
 const Compositor = @This();
 const std = @import("std");
 const rt_mod = @import("root.zig");
@@ -33,6 +39,8 @@ composite: media.Composite,
 transforms: Transforms,
 /// Recomposite on the next vsync even without new frames.
 dirty: bool = true,
+/// The last consistent composite (canvas-sized, linear premultiplied).
+held: ?struct { id: gpu.ImageId, image: *gpu.Image, storage: gpu.Heap.Index, sampled: gpu.Heap.Index } = null,
 letterbox: flex.Node,
 fit: [4]f32 = .{ 0, 0, 0, 0 },
 /// Called when the layer goes (its owner tears the lanes down).
@@ -101,6 +109,17 @@ fn extentFn(ctx: *anyopaque) ?vk.Extent2D {
     return .{ .width = c.canvas[0], .height = c.canvas[1] };
 }
 
+/// Every lane shows a frame for its stream's current position (none is landing a
+/// seek still).
+fn consistent(c: *const Compositor) bool {
+    for (c.lanes.items) |v| {
+        const s = v.stream;
+        if (s.awaiting != null or v.last_drawn == null) return false;
+        if (s.mode == .hold and s.landed == null) return false;
+    }
+    return true;
+}
+
 fn planFn(ctx: *anyopaque, scanout_ns: i64) !?i64 {
     const c: *Compositor = @ptrCast(@alignCast(ctx));
     var any = false;
@@ -113,15 +132,24 @@ fn planFn(ctx: *anyopaque, scanout_ns: i64) !?i64 {
             if (tag == null) tag = x;
         }
     }
+    // Lanes with a new frame are recorded (their images stay current); the
+    // composite itself waits for a consistent set (recordFn).
     if (!any and !c.dirty) return null;
     // Nothing drawn yet anywhere: nothing to show.
     if (c.lanes.items.len == 0 or c.lanes.items[0].last_drawn == null) return null;
-    c.dirty = false;
     return tag orelse c.lanes.items[0].last_drawn.?;
 }
 
 fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     const c: *Compositor = @ptrCast(@alignCast(ctx));
+    const gctx = &d.device.ctx;
+    if (c.held == null) {
+        const id = try gctx.resources.createImage(gctx, "compositor: held composite", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = c.canvas[0], .height = c.canvas[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+        const img = gctx.resources.get(.image, id);
+        img.initBarrier(d.cmd, gpu.Scope.compute_write);
+        c.held = .{ .id = id, .image = img, .storage = try d.device.heap.image(gctx, .storage, img.handle, img.format), .sampled = try d.device.heap.image(gctx, .sampled, img.handle, img.format) };
+    }
+    const held = c.held.?;
     var waits: rt_mod.Waits = .{};
     for (c.lanes.items, 0..) |v, i| if (c.fresh[i]) {
         const w = try v.record(c.device, d.cmd);
@@ -131,14 +159,22 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         };
     };
     gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
-    var layers: [media.Composite.max_layers]media.Composite.Layer = undefined;
-    var n: usize = 0;
-    for (c.lanes.items, 0..) |v, i| if (v.last_drawn) |t| {
-        layers[n] = .{ .image = v.target.?.sampled, .xf = c.transforms.at(c.transforms.ctx, i, t) };
-        n += 1;
-    };
     d.device.heap.bind(d.cmd);
-    c.composite.record(d.cmd, &d.device.heap, layers[0..n], d.image_index, .{ d.extent.width, d.extent.height });
+    if (c.consistent()) {
+        var layers: [media.Composite.max_layers]media.Composite.Layer = undefined;
+        var n: usize = 0;
+        for (c.lanes.items, 0..) |v, i| if (v.last_drawn) |t| {
+            layers[n] = .{ .image = v.target.?.sampled, .xf = c.transforms.at(c.transforms.ctx, i, t) };
+            n += 1;
+        };
+        // (The held image's previous reader — the last draw's copy — comes first.)
+        gpu.barrier(d.cmd, gpu.Scope.compute_sample, gpu.Scope.compute_write);
+        c.composite.record(d.cmd, &d.device.heap, layers[0..n], held.storage, c.canvas);
+        gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
+        c.dirty = false;
+    }
+    // The held composite onto the layer (one untransformed layer).
+    c.composite.record(d.cmd, &d.device.heap, &.{.{ .image = held.sampled }}, d.image_index, .{ d.extent.width, d.extent.height });
     // Described as the bottom lane's space (the mixers wrote linear light in it).
     if (c.lanes.items.len > 0) if (c.lanes.items[0].target) |t| c.layer.setSpace(t.space);
     return waits;
@@ -147,6 +183,11 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
 fn destroyFn(ctx: *anyopaque) void {
     const c: *Compositor = @ptrCast(@alignCast(ctx));
     if (c.on_destroy) |cb| cb.f(cb.ctx);
+    if (c.held) |h| {
+        c.device.heap.release(h.storage);
+        c.device.heap.release(h.sampled);
+        c.device.ctx.resources.destroy(&c.device.ctx, .image, h.id);
+    }
     c.composite.deinit(&c.device.ctx);
     c.lanes.deinit(c.rt.gpa);
     c.letterbox.deinit();
