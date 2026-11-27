@@ -67,6 +67,8 @@ const libs = [_]Lib{
     .{ .name = "audio", .deps = &.{ "sys", "formats", "pipewire" }, .c_from = "pipewire" },
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" } },
+    // Declarative UI (Compose-style): layout, state, interaction, widgets.
+    .{ .name = "ui", .deps = &.{ "gpu", "text" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{"mix.comp"} },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },

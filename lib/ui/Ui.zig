@@ -1,0 +1,917 @@
+//! Declarative UI, Compose-style, for Zig.
+//!
+//! Every frame the app *describes* its UI from its state — no widget objects to keep
+//! in sync:
+//!
+//!   fn content(ui: *Ui, app: *App) void {
+//!       const bar = ui.row(Modifier.init().fillMaxWidth().padding(.all(8)), .{ .spacing = 8 });
+//!       defer bar.end();
+//!       if (ui.iconButton(icons.play, .{}).clicked) app.play();
+//!       ui.text("1:23", .{});
+//!   }
+//!
+//! * **Identity is positional** (where an element sits in the tree, like Compose's
+//!   slot table); inside loops give items a `key` so identity follows the data.
+//! * **`remember`** keeps a value at that identity across frames (gone when the
+//!   element stops being composed); **`animate`** eases a value toward a target.
+//! * **Interactions are values, not callbacks**: an interactive element returns what
+//!   the pointer did to it (hovered, pressed, clicked, dragged, scrolled), from the
+//!   previous frame's layout — one frame of latency, no closures.
+//! * **Layout**: constraints go down, sizes come up (Row/Column with weights,
+//!   arrangement and alignment; Box stacking), in logical units; one pass.
+//!
+//! Frame: `begin` (input → interactions) → the app's content → `end` (measure, place,
+//! keep rects for next frame's hit testing) → `draw` (quads). Fonts are cached per
+//! output scale. Thread: the UI thread only.
+const Ui = @This();
+const std = @import("std");
+const gpu = @import("gpu");
+const txt = @import("text");
+pub const Modifier = @import("Modifier.zig");
+pub const Theme = @import("Theme.zig");
+
+pub const Rect = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    w: f32 = 0,
+    h: f32 = 0,
+    pub fn contains(r: Rect, px: f32, py: f32) bool {
+        return px >= r.x and px < r.x + r.w and py >= r.y and py < r.y + r.h;
+    }
+};
+
+pub const Align = enum { start, center, end };
+pub const Arrangement = enum { start, center, end, space_between, space_evenly };
+
+pub const Interaction = struct {
+    hovered: bool = false,
+    /// Held down (pressed on it and not released yet — even if the pointer left).
+    pressed: bool = false,
+    /// Released over it after pressing on it, this frame.
+    clicked: bool = false,
+    double_clicked: bool = false,
+    /// While pressed: the pointer relative to the element (logical units, may be
+    /// outside it), and as a fraction of its size (clamped 0..1).
+    pointer: [2]f32 = .{ 0, 0 },
+    fraction: [2]f32 = .{ 0, 0 },
+    /// Pressed this frame / released this frame (after pressing on it).
+    began: bool = false,
+    released: bool = false,
+    /// Wheel steps while hovered this frame (positive = down).
+    scroll: f32 = 0,
+};
+
+pub const Key = struct { keysym: u32, codepoint: u21, repeat: bool };
+
+/// Pointer/keyboard input fed by the host between frames.
+pub const Input = union(enum) {
+    motion: [2]f32,
+    leave,
+    button: struct { pressed: bool },
+    scroll: f32,
+    key: Key,
+};
+
+const Kind = enum { box, row, column, text, icon, spacer, canvas };
+
+pub const TextStyle = struct {
+    /// Logical size; null = the theme's body size.
+    size: ?f32 = null,
+    color: ?[4]f32 = null,
+    /// Wrap to the available width (multi-line), lines aligned with `align_lines`.
+    wrap: bool = false,
+    align_lines: Align = .start,
+    /// Draw an outline (readability over video).
+    outline: ?[4]f32 = null,
+    face: Theme.Face = .body,
+};
+
+pub const Canvas = struct {
+    ctx: *const anyopaque,
+    draw: *const fn (ctx: *const anyopaque, p: Painter, r: Rect) void,
+};
+
+const Node = struct {
+    id: u64,
+    kind: Kind,
+    m: Modifier,
+    parent: u32,
+    first: u32 = none,
+    last: u32 = none,
+    next: u32 = none,
+    count: u32 = 0,
+    /// Children that called `remember` under this node.
+    remembers: u32 = 0,
+    // container
+    spacing: f32 = 0,
+    arrangement: Arrangement = .start,
+    cross: Align = .start,
+    /// Box: where children sit.
+    content_align: [2]Align = .{ .start, .start },
+    // leaves
+    str: []const u8 = "",
+    style: TextStyle = .{},
+    icon: u21 = 0,
+    canvas: ?Canvas = null,
+    // results
+    size: [2]f32 = .{ 0, 0 },
+    rect: Rect = .{},
+    run: ?txt.Font.Run = null,
+    layout: ?txt.Layout = null,
+    font: ?*txt.Font = null,
+};
+
+const none = std.math.maxInt(u32);
+const FontKey = struct { face: Theme.Face, px: u32 };
+
+const Slot = struct { bytes: []align(16) u8, frame: u64 };
+
+gpa: std.mem.Allocator,
+theme: Theme,
+lib: txt.Font.Library,
+fonts: std.AutoHashMapUnmanaged(FontKey, *txt.Font) = .empty,
+/// Logical → pixel scale of the target.
+scale: f32 = 1,
+size: [2]f32 = .{ 0, 0 },
+/// Frame time (monotonic ns) and counter.
+now: i64 = 0,
+frame: u64 = 0,
+
+nodes: std.ArrayList(Node) = .empty,
+stack: std.ArrayList(u32) = .empty,
+arena: std.heap.ArenaAllocator,
+pending_key: ?u64 = null,
+slots: std.AutoHashMapUnmanaged(u64, Slot) = .empty,
+
+// input
+queued: std.ArrayList(Input) = .empty,
+keys_now: std.ArrayList(Key) = .empty,
+pointer: ?[2]f32 = null,
+down: bool = false,
+/// Last frame's interactive elements, in draw order (later = on top).
+targets: std.ArrayList(struct { id: u64, rect: Rect, cursor: Modifier.Cursor }) = .empty,
+hover: ?u64 = null,
+active: ?u64 = null,
+clicked: ?u64 = null,
+double_clicked: ?u64 = null,
+began: ?u64 = null,
+released: ?u64 = null,
+scroll: f32 = 0,
+last_click: struct { id: u64 = 0, at: i64 = 0 } = .{},
+/// An animation is running: the host should render another frame.
+animating: bool = false,
+
+pub fn init(gpa: std.mem.Allocator, theme: Theme) Ui {
+    return .{ .gpa = gpa, .theme = theme, .lib = txt.Font.Library.init(), .arena = .init(gpa) };
+}
+
+pub fn deinit(u: *Ui) void {
+    u.freeShaped();
+    var it = u.fonts.valueIterator();
+    while (it.next()) |f| {
+        f.*.deinit();
+        u.gpa.destroy(f.*);
+    }
+    u.fonts.deinit(u.gpa);
+    var si = u.slots.valueIterator();
+    while (si.next()) |s| u.gpa.free(s.bytes);
+    u.slots.deinit(u.gpa);
+    u.nodes.deinit(u.gpa);
+    u.stack.deinit(u.gpa);
+    u.queued.deinit(u.gpa);
+    u.keys_now.deinit(u.gpa);
+    u.targets.deinit(u.gpa);
+    u.arena.deinit();
+    u.lib.deinit();
+}
+
+/// Feed input (any time between frames).
+pub fn feed(u: *Ui, e: Input) void {
+    u.queued.append(u.gpa, e) catch @panic("oom");
+}
+
+/// The font for `face` at logical `size` on this target's scale.
+pub fn font(u: *Ui, face: Theme.Face, size: f32) *txt.Font {
+    const px: u32 = @intFromFloat(@round(size * u.scale));
+    const fk: FontKey = .{ .face = face, .px = px };
+    if (u.fonts.get(fk)) |f| return f;
+    const f = u.gpa.create(txt.Font) catch @panic("oom");
+    f.* = txt.Font.init(&u.lib, u.theme.faceBytes(face), px);
+    u.fonts.put(u.gpa, fk, f) catch @panic("oom");
+    return f;
+}
+
+// ── frame ─────────────────────────────────────────────────────────────────
+
+/// Start composing a frame for a `size` (logical units) target at `scale`.
+pub fn begin(u: *Ui, size: [2]f32, scale: f32, now: i64) void {
+    u.freeShaped();
+    u.nodes.clearRetainingCapacity();
+    u.stack.clearRetainingCapacity();
+    _ = u.arena.reset(.retain_capacity);
+    u.size = size;
+    u.scale = scale;
+    u.now = now;
+    u.frame += 1;
+    u.animating = false;
+    u.processInput();
+    // The root: a box filling the target.
+    u.nodes.append(u.gpa, .{ .id = 0x9e3779b97f4a7c15, .kind = .box, .m = Modifier.init().fillMaxSize(), .parent = none }) catch @panic("oom");
+    u.stack.append(u.gpa, 0) catch @panic("oom");
+}
+
+fn processInput(u: *Ui) void {
+    u.clicked = null;
+    u.double_clicked = null;
+    u.began = null;
+    u.released = null;
+    u.scroll = 0;
+    u.keys_now.clearRetainingCapacity();
+    for (u.queued.items) |e| switch (e) {
+        .motion => |p| {
+            u.pointer = p;
+            u.hover = u.hitTest(p);
+        },
+        .leave => {
+            u.pointer = null;
+            u.hover = null;
+        },
+        .button => |b| if (b.pressed) {
+            u.down = true;
+            u.active = u.hover;
+            u.began = u.hover;
+        } else {
+            u.down = false;
+            if (u.active) |a| {
+                u.released = a;
+                if (u.hover == a) {
+                    u.clicked = a;
+                    if (u.last_click.id == a and u.now - u.last_click.at < 350 * std.time.ns_per_ms) {
+                        u.double_clicked = a;
+                        u.last_click = .{};
+                    } else u.last_click = .{ .id = a, .at = u.now };
+                }
+            }
+            u.active = null;
+        },
+        .scroll => |s| u.scroll += s,
+        .key => |k| u.keys_now.append(u.gpa, k) catch @panic("oom"),
+    };
+    u.queued.clearRetainingCapacity();
+    // Elements moved under a still pointer: re-hit against last frame's layout.
+    if (u.pointer) |p| u.hover = u.hitTest(p);
+}
+
+fn hitTest(u: *const Ui, p: [2]f32) ?u64 {
+    var i = u.targets.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (u.targets.items[i].rect.contains(p[0], p[1])) return u.targets.items[i].id;
+    }
+    return null;
+}
+
+/// Keys pressed this frame (in order).
+pub fn keys(u: *const Ui) []const Key {
+    return u.keys_now.items;
+}
+
+/// Finish the frame: measure and place everything, keep rects for hit testing,
+/// forget state of elements that weren't composed.
+pub fn end(u: *Ui) void {
+    std.debug.assert(u.stack.items.len == 1); // every scope ended
+    _ = u.measure(0, .{ .max_w = u.size[0], .max_h = u.size[1] });
+    u.place(0, 0, 0);
+    u.targets.clearRetainingCapacity();
+    u.collectTargets(0, .{ 0, 0 });
+    // Garbage-collect remembered state not touched this frame.
+    var it = u.slots.iterator();
+    var dead: std.ArrayList(u64) = .empty;
+    defer dead.deinit(u.gpa);
+    while (it.next()) |e| if (e.value_ptr.frame != u.frame) dead.append(u.gpa, e.key_ptr.*) catch @panic("oom");
+    for (dead.items) |k| u.gpa.free(u.slots.fetchRemove(k).?.value.bytes);
+}
+
+/// Cursor for the element under the pointer (the host shows it).
+pub fn cursor(u: *const Ui) Modifier.Cursor {
+    const id = u.active orelse u.hover orelse return .default;
+    for (u.targets.items) |t| if (t.id == id) return t.cursor;
+    return .default;
+}
+
+/// Something is interactive under the pointer.
+pub fn hovering(u: *const Ui) bool {
+    return u.hover != null;
+}
+
+fn collectTargets(u: *Ui, i: u32, origin: [2]f32) void {
+    const n = &u.nodes.items[i];
+    const o = .{ origin[0] + n.m.offset[0], origin[1] + n.m.offset[1] };
+    if (n.m.interactive) u.targets.append(u.gpa, .{ .id = n.id, .rect = .{ .x = n.rect.x + o[0], .y = n.rect.y + o[1], .w = n.rect.w, .h = n.rect.h }, .cursor = n.m.cursor }) catch @panic("oom");
+    var c = n.first;
+    while (c != none) : (c = u.nodes.items[c].next) u.collectTargets(c, o);
+}
+
+fn freeShaped(u: *Ui) void {
+    for (u.nodes.items) |*n| {
+        if (n.run) |r| r.deinit(u.gpa);
+        if (n.layout) |l| l.deinit(u.gpa);
+        n.run = null;
+        n.layout = null;
+    }
+}
+
+// ── composition ───────────────────────────────────────────────────────────
+
+fn mix(a: u64, b: u64) u64 {
+    var h = a ^ (b +% 0x9e3779b97f4a7c15 +% (a << 6) +% (a >> 2));
+    h = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9;
+    h = (h ^ (h >> 27)) *% 0x94d049bb133111eb;
+    return h ^ (h >> 31);
+}
+
+/// The next element's identity follows `k` instead of its position (list items).
+pub fn key(u: *Ui, k: anytype) void {
+    const v: u64 = switch (@typeInfo(@TypeOf(k))) {
+        .int, .comptime_int => @intCast(k),
+        .pointer => std.hash.Wyhash.hash(0, k),
+        else => @compileError("key: integer or string"),
+    };
+    u.pending_key = v;
+}
+
+fn add(u: *Ui, kind: Kind, m: Modifier) u32 {
+    const pi = u.stack.items[u.stack.items.len - 1];
+    const parent = &u.nodes.items[pi];
+    const local = if (u.pending_key) |k| mix(k, 0xabcdef) else parent.count;
+    u.pending_key = null;
+    const id = mix(parent.id, local);
+    parent.count += 1;
+    const i: u32 = @intCast(u.nodes.items.len);
+    u.nodes.append(u.gpa, .{ .id = id, .kind = kind, .m = m, .parent = pi }) catch @panic("oom");
+    const p = &u.nodes.items[pi];
+    if (p.last == none) p.first = i else u.nodes.items[p.last].next = i;
+    p.last = i;
+    return i;
+}
+
+/// An open container; `end` closes it (use `defer scope.end()`).
+pub const Scope = struct {
+    ui: *Ui,
+    node: u32,
+    /// What the pointer did to it (when the modifier is interactive).
+    interaction: Interaction,
+
+    pub fn end(s: Scope) void {
+        const top = s.ui.stack.pop().?;
+        std.debug.assert(top == s.node); // scopes end in reverse order
+    }
+
+    /// Set the background once the interaction is known (hover/press states).
+    pub fn background(s: Scope, c: [4]f32) void {
+        s.ui.nodes.items[s.node].m.fill = .{ .color = c };
+    }
+};
+
+pub const RowOptions = struct { spacing: f32 = 0, arrangement: Arrangement = .start, cross: Align = .center };
+pub const ColumnOptions = struct { spacing: f32 = 0, arrangement: Arrangement = .start, cross: Align = .start };
+pub const BoxOptions = struct { content_align: [2]Align = .{ .start, .start } };
+
+fn open(u: *Ui, kind: Kind, m: Modifier) Scope {
+    const i = u.add(kind, m);
+    u.stack.append(u.gpa, i) catch @panic("oom");
+    return .{ .ui = u, .node = i, .interaction = if (m.interactive) u.interactionOf(u.nodes.items[i].id) else .{} };
+}
+
+pub fn row(u: *Ui, m: Modifier, o: RowOptions) Scope {
+    const s = u.open(.row, m);
+    const n = &u.nodes.items[s.node];
+    n.spacing = o.spacing;
+    n.arrangement = o.arrangement;
+    n.cross = o.cross;
+    return s;
+}
+
+pub fn column(u: *Ui, m: Modifier, o: ColumnOptions) Scope {
+    const s = u.open(.column, m);
+    const n = &u.nodes.items[s.node];
+    n.spacing = o.spacing;
+    n.arrangement = o.arrangement;
+    n.cross = o.cross;
+    return s;
+}
+
+pub fn box(u: *Ui, m: Modifier, o: BoxOptions) Scope {
+    const s = u.open(.box, m);
+    u.nodes.items[s.node].content_align = o.content_align;
+    return s;
+}
+
+/// Text (copied for this frame).
+pub fn text(u: *Ui, m: Modifier, s: []const u8, style: TextStyle) Interaction {
+    const i = u.add(.text, m);
+    const n = &u.nodes.items[i];
+    n.str = u.arena.allocator().dupe(u8, s) catch @panic("oom");
+    n.style = style;
+    return if (m.interactive) u.interactionOf(n.id) else .{};
+}
+
+/// Formatted text.
+pub fn textf(u: *Ui, m: Modifier, style: TextStyle, comptime f: []const u8, args: anytype) void {
+    const s = std.fmt.allocPrint(u.arena.allocator(), f, args) catch @panic("oom");
+    _ = u.text(m, s, style);
+}
+
+/// A glyph of the theme's icon font, `size` logical units square.
+pub fn icon(u: *Ui, m: Modifier, cp: u21, size: f32, color: ?[4]f32) Interaction {
+    const i = u.add(.icon, m);
+    const n = &u.nodes.items[i];
+    n.icon = cp;
+    n.style = .{ .size = size, .color = color, .face = .icon };
+    return if (m.interactive) u.interactionOf(n.id) else .{};
+}
+
+pub fn spacer(u: *Ui, m: Modifier) void {
+    _ = u.add(.spacer, m);
+}
+
+/// Custom drawing in the element's rect (give it a size or weight).
+pub fn canvas(u: *Ui, m: Modifier, c: Canvas) Interaction {
+    const i = u.add(.canvas, m);
+    u.nodes.items[i].canvas = c;
+    return if (m.interactive) u.interactionOf(u.nodes.items[i].id) else .{};
+}
+
+/// Memory valid until the end of this frame (draw data for canvases).
+pub fn frameAllocator(u: *Ui) std.mem.Allocator {
+    return u.arena.allocator();
+}
+
+/// Identity of the element being composed right now (the innermost open scope).
+fn scopeNode(u: *Ui) *Node {
+    return &u.nodes.items[u.stack.items[u.stack.items.len - 1]];
+}
+
+/// State kept at this position across frames: `init` on first composition, the same
+/// pointer while the element keeps being composed, dropped when it isn't.
+pub fn remember(u: *Ui, comptime T: type, init_value: T) *T {
+    const n = u.scopeNode();
+    const id = mix(mix(n.id, 0x5eed), n.remembers);
+    n.remembers += 1;
+    const g = u.slots.getOrPut(u.gpa, id) catch @panic("oom");
+    if (!g.found_existing) {
+        const bytes = u.gpa.alignedAlloc(u8, .@"16", @max(1, @sizeOf(T))) catch @panic("oom");
+        g.value_ptr.* = .{ .bytes = bytes, .frame = u.frame };
+        @as(*T, @ptrCast(@alignCast(bytes.ptr))).* = init_value;
+    }
+    std.debug.assert(g.value_ptr.bytes.len == @max(1, @sizeOf(T))); // same type at this position
+    g.value_ptr.frame = u.frame;
+    return @ptrCast(@alignCast(g.value_ptr.bytes.ptr));
+}
+
+/// A value easing toward `target` over `ms` (cubic ease-out), restarting whenever
+/// the target changes. Requests frames while it moves.
+pub fn animate(u: *Ui, target: f32, ms: f32) f32 {
+    const A = struct { from: f32, to: f32, start: i64, value: f32 };
+    const a = u.remember(A, .{ .from = target, .to = target, .start = u.now, .value = target });
+    if (a.to != target) a.* = .{ .from = a.value, .to = target, .start = u.now, .value = a.value };
+    const t = std.math.clamp(@as(f32, @floatFromInt(u.now - a.start)) / (ms * std.time.ns_per_ms), 0, 1);
+    const e = 1 - std.math.pow(f32, 1 - t, 3);
+    a.value = a.from + (a.to - a.from) * e;
+    if (t < 1) u.animating = true;
+    return a.value;
+}
+
+fn interactionOf(u: *Ui, id: u64) Interaction {
+    var r: Interaction = .{
+        .hovered = u.hover == id,
+        .pressed = u.active == id,
+        .clicked = u.clicked == id,
+        .double_clicked = u.double_clicked == id,
+        .began = u.began == id,
+        .released = u.released == id,
+        .scroll = if (u.hover == id) u.scroll else 0,
+    };
+    if (u.pointer) |p| for (u.targets.items) |t| if (t.id == id) {
+        r.pointer = .{ p[0] - t.rect.x, p[1] - t.rect.y };
+        r.fraction = .{ std.math.clamp(r.pointer[0] / @max(1, t.rect.w), 0, 1), std.math.clamp(r.pointer[1] / @max(1, t.rect.h), 0, 1) };
+    };
+    return r;
+}
+
+// ── measure & place ───────────────────────────────────────────────────────
+
+const Constraints = struct { max_w: f32, max_h: f32 };
+
+/// Outer size including margin, given what the parent offers.
+fn measure(u: *Ui, i: u32, c: Constraints) [2]f32 {
+    var n = &u.nodes.items[i];
+    const m = n.m;
+    const avail_w = c.max_w - m.outer.horizontal();
+    const avail_h = c.max_h - m.outer.vertical();
+    const fixed_w: ?f32 = switch (m.size_w) {
+        .fixed => |v| v,
+        .fill => |f| if (std.math.isFinite(avail_w)) avail_w * f else null,
+        .wrap => null,
+    };
+    const fixed_h: ?f32 = switch (m.size_h) {
+        .fixed => |v| v,
+        .fill => |f| if (std.math.isFinite(avail_h)) avail_h * f else null,
+        .wrap => null,
+    };
+    const inner: Constraints = .{
+        .max_w = @max(0, @min(fixed_w orelse avail_w, m.max_width) - m.inner.horizontal()),
+        .max_h = @max(0, @min(fixed_h orelse avail_h, m.max_height) - m.inner.vertical()),
+    };
+    const content = u.measureContent(i, inner);
+    n = &u.nodes.items[i];
+    var w = fixed_w orelse (content[0] + m.inner.horizontal());
+    var h = fixed_h orelse (content[1] + m.inner.vertical());
+    w = std.math.clamp(w, m.min_width, @max(m.min_width, @min(m.max_width, @max(0, avail_w))));
+    h = std.math.clamp(h, m.min_height, @max(m.min_height, @min(m.max_height, @max(0, avail_h))));
+    n.size = .{ w, h };
+    return .{ w + m.outer.horizontal(), h + m.outer.vertical() };
+}
+
+fn measureContent(u: *Ui, i: u32, c: Constraints) [2]f32 {
+    const n = &u.nodes.items[i];
+    switch (n.kind) {
+        .spacer, .canvas => return .{ 0, 0 },
+        .icon => {
+            const s = n.style.size.?;
+            n.font = u.font(.icon, s);
+            return .{ s, s };
+        },
+        .text => {
+            const size = n.style.size orelse u.theme.typeSize(n.style.face);
+            const f = u.font(n.style.face, size);
+            n.font = f;
+            const line_h = f.lineHeight() / u.scale;
+            if (n.style.wrap and std.math.isFinite(c.max_w)) {
+                const l = txt.Layout.init(u.gpa, f, n.str, c.max_w * u.scale) catch @panic("oom");
+                n.layout = l;
+                var widest: f32 = 0;
+                for (l.lines) |ln| widest = @max(widest, ln.width);
+                return .{ widest / u.scale, l.height / u.scale };
+            }
+            const r = f.shape(u.gpa, n.str) catch @panic("oom");
+            n.run = r;
+            return .{ r.advance / u.scale, line_h };
+        },
+        .box => {
+            var w: f32 = 0;
+            var h: f32 = 0;
+            var ch = n.first;
+            while (ch != none) : (ch = u.nodes.items[ch].next) {
+                const s = u.measure(ch, c);
+                w = @max(w, s[0]);
+                h = @max(h, s[1]);
+            }
+            return .{ w, h };
+        },
+        .row, .column => return u.measureLinear(i, c, n.kind == .row),
+    }
+}
+
+/// Row/Column: unweighted children first, then the leftover split by weight.
+fn measureLinear(u: *Ui, i: u32, c: Constraints, horizontal: bool) [2]f32 {
+    const main_max = if (horizontal) c.max_w else c.max_h;
+    const n0 = u.nodes.items[i];
+    var used: f32 = n0.spacing * @as(f32, @floatFromInt(@max(1, n0.count) - 1));
+    var cross: f32 = 0;
+    var total_weight: f32 = 0;
+    var ch = n0.first;
+    while (ch != none) : (ch = u.nodes.items[ch].next) {
+        const m = u.nodes.items[ch].m;
+        if (m.weight > 0) {
+            total_weight += m.weight;
+            continue;
+        }
+        const left = @max(0, main_max - used);
+        const s = u.measure(ch, if (horizontal) .{ .max_w = left, .max_h = c.max_h } else .{ .max_w = c.max_w, .max_h = left });
+        used += if (horizontal) s[0] else s[1];
+        cross = @max(cross, if (horizontal) s[1] else s[0]);
+    }
+    if (total_weight > 0) {
+        const leftover = if (std.math.isFinite(main_max)) @max(0, main_max - used) else 0;
+        ch = n0.first;
+        while (ch != none) : (ch = u.nodes.items[ch].next) {
+            const node = &u.nodes.items[ch];
+            if (node.m.weight == 0) continue;
+            const share = leftover * node.m.weight / total_weight;
+            // A weighted child gets exactly its share along the main axis.
+            var m = node.m;
+            if (horizontal) m.size_w = .{ .fixed = share - m.outer.horizontal() } else m.size_h = .{ .fixed = share - m.outer.vertical() };
+            node.m = m;
+            const s = u.measure(ch, .{ .max_w = if (horizontal) share else c.max_w, .max_h = if (horizontal) c.max_h else share });
+            used += if (horizontal) s[0] else s[1];
+            cross = @max(cross, if (horizontal) s[1] else s[0]);
+        }
+    }
+    return if (horizontal) .{ used, cross } else .{ cross, used };
+}
+
+/// Positions: `x`,`y` is where the node's margin box starts.
+fn place(u: *Ui, i: u32, x: f32, y: f32) void {
+    const n = &u.nodes.items[i];
+    n.rect = .{ .x = x + n.m.outer.left, .y = y + n.m.outer.top, .w = n.size[0], .h = n.size[1] };
+    const inner: Rect = .{ .x = n.rect.x + n.m.inner.left, .y = n.rect.y + n.m.inner.top, .w = n.rect.w - n.m.inner.horizontal(), .h = n.rect.h - n.m.inner.vertical() };
+    switch (n.kind) {
+        .box => {
+            var ch = n.first;
+            while (ch != none) : (ch = u.nodes.items[ch].next) {
+                const c = u.nodes.items[ch];
+                const ow = c.size[0] + c.m.outer.horizontal();
+                const oh = c.size[1] + c.m.outer.vertical();
+                u.place(ch, inner.x + alignOffset(n.content_align[0], inner.w - ow), inner.y + alignOffset(n.content_align[1], inner.h - oh));
+            }
+        },
+        .row, .column => u.placeLinear(i, inner, n.kind == .row),
+        else => {},
+    }
+}
+
+fn alignOffset(a: Align, free: f32) f32 {
+    return switch (a) {
+        .start => 0,
+        .center => free / 2,
+        .end => free,
+    };
+}
+
+fn placeLinear(u: *Ui, i: u32, inner: Rect, horizontal: bool) void {
+    const n = u.nodes.items[i];
+    var total: f32 = 0;
+    var ch = n.first;
+    while (ch != none) : (ch = u.nodes.items[ch].next) {
+        const c = u.nodes.items[ch];
+        total += if (horizontal) c.size[0] + c.m.outer.horizontal() else c.size[1] + c.m.outer.vertical();
+    }
+    const count: f32 = @floatFromInt(n.count);
+    const main = if (horizontal) inner.w else inner.h;
+    const free = @max(0, main - total - n.spacing * @max(0, count - 1));
+    var pos: f32 = 0;
+    var gap = n.spacing;
+    switch (n.arrangement) {
+        .start => {},
+        .center => pos = free / 2,
+        .end => pos = free,
+        .space_between => gap += if (count > 1) free / (count - 1) else 0,
+        .space_evenly => {
+            gap += free / (count + 1);
+            pos = free / (count + 1);
+        },
+    }
+    ch = n.first;
+    while (ch != none) : (ch = u.nodes.items[ch].next) {
+        const c = u.nodes.items[ch];
+        const ow = c.size[0] + c.m.outer.horizontal();
+        const oh = c.size[1] + c.m.outer.vertical();
+        if (horizontal) {
+            u.place(ch, inner.x + pos, inner.y + alignOffset(n.cross, inner.h - oh));
+            pos += ow + gap;
+        } else {
+            u.place(ch, inner.x + alignOffset(n.cross, inner.w - ow), inner.y + pos);
+            pos += oh + gap;
+        }
+    }
+}
+
+/// The rect an element got last frame (by the Scope it was opened with this frame is
+/// not laid out yet — use this for drawing decisions that need sizes).
+pub fn rectOf(u: *const Ui, s: Scope) Rect {
+    return u.nodes.items[s.node].rect;
+}
+
+// ── draw ──────────────────────────────────────────────────────────────────
+
+/// Drawing into a quad batch, in logical units (scaled to pixels here).
+pub const Painter = struct {
+    quads: *gpu.Quads,
+    atlas: *txt.Atlas,
+    scale: f32,
+    alpha: f32 = 1,
+
+    fn fade(p: Painter, c: [4]f32) [4]f32 {
+        const a = p.alpha;
+        return .{ c[0] * a, c[1] * a, c[2] * a, c[3] * a };
+    }
+
+    /// Straight sRGB color.
+    pub fn rect(p: Painter, r: Rect, color: [4]f32, radius: f32) void {
+        const c = p.fade(premul(color));
+        const rad = @min(radius, @min(r.w, r.h) / 2);
+        p.quads.rect(r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale, c, rad * p.scale) catch {};
+    }
+
+    pub fn gradient(p: Painter, r: Rect, top: [4]f32, bottom: [4]f32) void {
+        p.quads.gradient(r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale, p.fade(premul(top)), p.fade(premul(bottom))) catch {};
+    }
+};
+
+fn premul(c: [4]f32) [4]f32 {
+    return .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] };
+}
+
+/// Emit the frame into `quads` (glyphs through `atlas`); the caller draws the batch.
+pub fn draw(u: *Ui, quads: *gpu.Quads, atlas: *txt.Atlas) void {
+    if (u.nodes.items.len == 0) return;
+    u.drawNode(0, .{ .quads = quads, .atlas = atlas, .scale = u.scale }, .{ 0, 0 });
+}
+
+fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
+    const n = &u.nodes.items[i];
+    var p = parent;
+    p.alpha *= n.m.alpha;
+    if (p.alpha <= 0.001) return;
+    const o = .{ origin[0] + n.m.offset[0], origin[1] + n.m.offset[1] };
+    const r: Rect = .{ .x = n.rect.x + o[0], .y = n.rect.y + o[1], .w = n.rect.w, .h = n.rect.h };
+    if (n.m.border) |b| p.rect(r, b.color, n.m.radius);
+    const body: Rect = if (n.m.border) |b| .{ .x = r.x + b.width, .y = r.y + b.width, .w = r.w - 2 * b.width, .h = r.h - 2 * b.width } else r;
+    switch (n.m.fill) {
+        .none => {},
+        .color => |c| p.rect(body, c, n.m.radius),
+        .vertical => |g| p.gradient(body, g.top, g.bottom),
+    }
+    const inner: Rect = .{ .x = r.x + n.m.inner.left, .y = r.y + n.m.inner.top, .w = r.w - n.m.inner.horizontal(), .h = r.h - n.m.inner.vertical() };
+    switch (n.kind) {
+        .text => u.drawText(n, p, inner),
+        .icon => {
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(n.icon, &buf) catch return;
+            const f = n.font.?;
+            const run = f.shape(u.gpa, buf[0..len]) catch return;
+            defer run.deinit(u.gpa);
+            const s = n.style.size.?;
+            const x = inner.x + (inner.w - run.advance / u.scale) / 2;
+            const y = inner.y + (inner.h - s) / 2;
+            txt.draw.run(p.quads, p.atlas, f, run, @round(x * u.scale), @round(y * u.scale + f.ascent()), p.fade(n.style.color orelse u.theme.colors.on_surface)) catch {};
+        },
+        .canvas => if (n.canvas) |c| c.draw(c.ctx, p, inner),
+        else => {},
+    }
+    var ch = n.first;
+    while (ch != none) : (ch = u.nodes.items[ch].next) u.drawNode(ch, p, o);
+}
+
+fn drawText(u: *Ui, n: *Node, p: Painter, inner: Rect) void {
+    const f = n.font.?;
+    const color = p.fade(n.style.color orelse u.theme.colors.on_surface);
+    const outline: ?[4]f32 = if (n.style.outline) |c| p.fade(c) else null;
+    const k = u.scale;
+    const Emit = struct {
+        fn run(pp: Painter, ff: *txt.Font, r: txt.Font.Run, x: f32, y: f32, col: [4]f32, ol: ?[4]f32, kk: f32) void {
+            if (ol) |oc| for ([_][2]f32{ .{ -1.5, 0 }, .{ 1.5, 0 }, .{ 0, -1.5 }, .{ 0, 1.5 }, .{ -1, -1 }, .{ 1, -1 }, .{ -1, 1 }, .{ 1, 1 } }) |d| {
+                txt.draw.run(pp.quads, pp.atlas, ff, r, x + d[0] * kk, y + d[1] * kk, oc) catch {};
+            };
+            txt.draw.run(pp.quads, pp.atlas, ff, r, x, y, col) catch {};
+        }
+    };
+    if (n.layout) |l| {
+        for (l.lines) |line| {
+            const lx = inner.x * k + alignOffset(n.style.align_lines, inner.w * k - line.width);
+            for (line.runs) |pl| Emit.run(p, f, pl.run, @round(lx + pl.x), @round(inner.y * k + line.baseline), color, outline, k);
+        }
+    } else if (n.run) |r| {
+        Emit.run(p, f, r, @round(inner.x * k), @round(inner.y * k + f.ascent()), color, outline, k);
+    }
+}
+
+// ── tests (layout, identity, state, interaction; no GPU) ──────────────────
+
+const testing = std.testing;
+
+fn testUi() Ui {
+    return Ui.init(testing.allocator, Theme.dark(@import("test_fonts").inter_regular, @import("test_fonts").inter_regular));
+}
+
+test "row: fixed children, weight takes the rest, cross-axis centered" {
+    var u = testUi();
+    defer u.deinit();
+    u.begin(.{ 300, 100 }, 1, 0);
+    {
+        const r = u.row(Modifier.init().fillMaxWidth().height(40).padding(.xy(10, 0)), .{ .spacing = 5 });
+        defer r.end();
+        u.spacer(Modifier.init().size(20, 20));
+        u.spacer(Modifier.init().weighted(1).height(10));
+        u.spacer(Modifier.init().size(30, 30));
+    }
+    u.end();
+    const n = u.nodes.items;
+    try testing.expectEqual(@as(f32, 300), n[1].rect.w);
+    try testing.expectEqual(Rect{ .x = 10, .y = 10, .w = 20, .h = 20 }, n[2].rect);
+    // 300 − 20 padding − 20 − 30 − 2×5 spacing = 220 for the weighted child.
+    try testing.expectEqual(Rect{ .x = 35, .y = 15, .w = 220, .h = 10 }, n[3].rect);
+    try testing.expectEqual(Rect{ .x = 260, .y = 5, .w = 30, .h = 30 }, n[4].rect);
+}
+
+test "column arrangement, box alignment, margin outside padding inside" {
+    var u = testUi();
+    defer u.deinit();
+    u.begin(.{ 200, 200 }, 1, 0);
+    {
+        const b = u.box(Modifier.init().fillMaxSize(), .{ .content_align = .{ .center, .end } });
+        defer b.end();
+        const c = u.column(Modifier.init().margin(.all(5)).padding(.all(10)), .{ .spacing = 4, .cross = .center });
+        defer c.end();
+        u.spacer(Modifier.init().size(40, 10));
+        u.spacer(Modifier.init().size(20, 10));
+    }
+    u.end();
+    const n = u.nodes.items;
+    // Column: content 40×24, + padding 20 → 60×44, centered horizontally, at the bottom
+    // with its 5 margin.
+    try testing.expectEqual(Rect{ .x = 70, .y = 151, .w = 60, .h = 44 }, n[2].rect);
+    try testing.expectEqual(Rect{ .x = 80, .y = 161, .w = 40, .h = 10 }, n[3].rect);
+    try testing.expectEqual(Rect{ .x = 90, .y = 175, .w = 20, .h = 10 }, n[4].rect);
+}
+
+test "text measures with the font; wrapping respects the width" {
+    var u = testUi();
+    defer u.deinit();
+    u.begin(.{ 120, 400 }, 1, 0);
+    {
+        const c = u.column(Modifier.init().fillMaxWidth(), .{});
+        defer c.end();
+        _ = u.text(.{}, "Hello", .{ .size = 20 });
+        _ = u.text(Modifier.init().fillMaxWidth(), "a fairly long sentence that must wrap", .{ .size = 20, .wrap = true });
+    }
+    u.end();
+    const n = u.nodes.items;
+    try testing.expect(n[2].rect.w > 30 and n[2].rect.w < 70);
+    try testing.expect(n[3].rect.h > 2 * n[2].rect.h); // several lines
+}
+
+test "remember: kept by position, keyed items follow their key, forgotten when gone" {
+    var u = testUi();
+    defer u.deinit();
+    var keys_list = [_]u32{ 7, 9 };
+    for (0..2) |frame| {
+        u.begin(.{ 100, 100 }, 1, 0);
+        {
+            const c = u.column(.{}, .{});
+            defer c.end();
+            const counter = u.remember(u32, 0);
+            counter.* += 1;
+            try testing.expectEqual(@as(u32, @intCast(frame + 1)), counter.*);
+            for (keys_list) |k| {
+                u.key(k);
+                const item = u.box(.{}, .{});
+                defer item.end();
+                const v = u.remember(u32, k * 100);
+                if (frame == 1) try testing.expectEqual(k * 100, v.*); // its own state, despite reordering
+            }
+        }
+        u.end();
+        std.mem.swap(u32, &keys_list[0], &keys_list[1]); // reorder the list
+    }
+    const before = u.slots.count();
+    u.begin(.{ 100, 100 }, 1, 0); // nothing composed
+    u.end();
+    try testing.expect(before == 3 and u.slots.count() == 0);
+}
+
+test "interaction: hover, press, click from last frame's layout; drag fraction" {
+    var u = testUi();
+    defer u.deinit();
+    var clicks: u32 = 0;
+    var last: Interaction = .{};
+    const script = [_][]const Input{
+        &.{}, // first frame: layout only
+        &.{.{ .motion = .{ 50, 15 } }},
+        &.{.{ .button = .{ .pressed = true } }},
+        &.{ .{ .motion = .{ 75, 15 } }, .{ .button = .{ .pressed = false } } },
+    };
+    for (script) |events| {
+        for (events) |e| u.feed(e);
+        u.begin(.{ 200, 100 }, 1, 0);
+        {
+            const s = u.box(Modifier.init().size(100, 30).clickable(), .{});
+            defer s.end();
+            last = s.interaction;
+            if (s.interaction.clicked) clicks += 1;
+        }
+        u.end();
+    }
+    try testing.expectEqual(@as(u32, 1), clicks);
+    try testing.expect(last.hovered and last.released);
+    try testing.expectEqual(@as(f32, 0.75), last.fraction[0]);
+    try testing.expectEqual(Modifier.Cursor.pointer, u.cursor());
+}
+
+test "animate eases toward a target and reports it is moving" {
+    var u = testUi();
+    defer u.deinit();
+    var target: f32 = 0;
+    var values: [3]f32 = undefined;
+    for (0..3) |f| {
+        u.begin(.{ 10, 10 }, 1, @intCast(f * 100 * std.time.ns_per_ms));
+        if (f == 1) target = 1;
+        values[f] = u.animate(target, 200);
+        u.end();
+    }
+    try testing.expectEqual(@as(f32, 0), values[0]);
+    try testing.expectEqual(@as(f32, 0), values[1]); // target just changed: starts from 0
+    try testing.expect(values[2] > 0.8 and values[2] < 1); // halfway in time, ease-out
+    try testing.expect(u.animating);
+}

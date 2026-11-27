@@ -133,7 +133,9 @@ pub fn init(gpa: std.mem.Allocator, font: *const Font, text: []const u8, max_wid
 
     // Ownership of runs moved into lines.
     for (segs.items) |*s| s.run = .{ .glyphs = &.{}, .advance = 0 };
-    return .{ .lines = try lines.toOwnedSlice(gpa), .height = line_h * @as(f32, @floatFromInt(lines.items.len)) };
+    // Height before handing the list over (toOwnedSlice empties it).
+    const height = line_h * @as(f32, @floatFromInt(lines.items.len));
+    return .{ .lines = try lines.toOwnedSlice(gpa), .height = height };
 }
 
 pub fn deinit(self: Layout, gpa: std.mem.Allocator) void {
@@ -209,4 +211,16 @@ test "rtl runs are reordered visually" {
     // run[0] = "ab ", run[1] = "גד" (logically last), run[2] = "אב "
     try std.testing.expectEqual(@as(usize, 2), runs[1].run.glyphs.len);
     try std.testing.expect(runs[1].x < runs[2].x);
+}
+
+test "height covers every line" {
+    const gpa = std.testing.allocator;
+    var lib = Font.Library.init();
+    defer lib.deinit();
+    var f = Font.init(&lib, @import("test_fonts").inter_regular, 20);
+    defer f.deinit();
+    const l = try init(gpa, &f, "a fairly long sentence that must wrap", 120);
+    defer l.deinit(gpa);
+    try std.testing.expect(l.lines.len > 1);
+    try std.testing.expectEqual(f.lineHeight() * @as(f32, @floatFromInt(l.lines.len)), l.height);
 }
