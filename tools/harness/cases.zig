@@ -135,9 +135,7 @@ fn paragraphCase(h: *H) !gpu.ImageId {
     var q = try gpu.Quads.init(h.ctx, h.heap);
     defer q.deinit();
 
-    const l = try text.Layout.init(h.gpa, &font,
-        "Subsurfaces are first-class: every layer presents on its own cadence, zero-copy, with explicit sync.\nNew paragraph after a hard break.",
-        280);
+    const l = try text.Layout.init(h.gpa, &font, "Subsurfaces are first-class: every layer presents on its own cadence, zero-copy, with explicit sync.\nNew paragraph after a hard break.", 280);
     defer l.deinit(h.gpa);
 
     try text.draw.layout(&q, &atlas, &font, l, 20, 12, .{ 0.9, 0.92, 1, 1 });

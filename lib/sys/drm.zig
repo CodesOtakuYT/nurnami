@@ -123,7 +123,7 @@ pub const Syncobj = struct {
             .points = @intFromPtr(&p),
             .timeout_nsec = std.math.maxInt(i64),
             .count_handles = 1,
-            .flags = @intFromEnum(what),
+            .flags = @backingInt(what),
         };
         ioctl(self.dev.fd, iowr(0xCA, TimelineWait), &a);
     }
@@ -131,7 +131,7 @@ pub const Syncobj = struct {
     /// Make `efd` readable when `point` reaches `what` — lets io_uring wait on
     /// GPU/compositor fences instead of blocking in an ioctl.
     pub fn eventfd(self: Syncobj, point: u64, what: WaitFor, efd: linux.fd_t) void {
-        var a: Eventfd = .{ .handle = self.handle, .flags = if (what == .available) @intFromEnum(what) else 0, .point = point, .fd = efd };
+        var a: Eventfd = .{ .handle = self.handle, .flags = if (what == .available) @backingInt(what) else 0, .point = point, .fd = efd };
         ioctl(self.dev.fd, iowr(0xCF, Eventfd), &a);
     }
 };

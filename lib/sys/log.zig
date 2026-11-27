@@ -38,7 +38,7 @@ pub fn on(comptime scope: @EnumLiteral()) bool {
 }
 
 fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
-    if (@intFromEnum(level) > @intFromEnum(std.log.Level.warn) and !wanted(@tagName(scope))) return;
+    if (@backingInt(level) > @backingInt(std.log.Level.warn) and !wanted(@tagName(scope))) return;
     lock.lock();
     defer lock.unlock();
     std.debug.print("[{d:>12.3} {d}] {s}({s}): " ++ fmt ++ "\n", .{

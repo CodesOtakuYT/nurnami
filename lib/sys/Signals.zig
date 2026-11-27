@@ -65,7 +65,10 @@ fn arm(self: *Signals) void {
 
 fn onSignal(op: *Op, res: i32) void {
     const self: *Signals = @fieldParentPtr("op", op);
-    if (res <= 0) return; // fd closed at uninstall
+    // A failed read (cancelled with the ring): nothing to act on. (Closing
+    // the fd at uninstall does not complete a pending read: the loop must not
+    // run again with it pending, see `uninstall`.)
+    if (res <= 0) return;
     switch (self.state) {
         .running => {
             self.state = .stop_requested;

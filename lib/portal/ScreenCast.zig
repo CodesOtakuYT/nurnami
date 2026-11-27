@@ -39,8 +39,10 @@ bus: *dbus.Bus,
 opts: Options,
 state: State = .creating,
 token: u32 = 0,
-/// The Response match of the request in flight.
+/// The Response match of the request in flight, and the method call in
+/// flight (released at the latest in deinit: no reply runs on a freed self).
 pending: ?dbus.Slot = null,
+call: ?dbus.Slot = null,
 session: ?[:0]u8 = null,
 streams: [8]Stream = undefined,
 n_streams: usize = 0,
@@ -59,7 +61,14 @@ pub fn start(gpa: std.mem.Allocator, bus: *dbus.Bus, opts: Options) !*ScreenCast
 
 pub fn deinit(self: *ScreenCast) void {
     if (self.pending) |p| p.release();
-    if (self.session) |s| self.gpa.free(s);
+    if (self.call) |cl| cl.release();
+    if (self.session) |s| {
+        // The portal session ends with us (else it lives as long as the bus).
+        if (self.bus.method(dest, s, "org.freedesktop.portal.Session", "Close")) |m| {
+            self.bus.send(m) catch {};
+        } else |_| {}
+        self.gpa.free(s);
+    }
     if (self.restore_token) |t| self.gpa.free(t);
     if (self.fd >= 0) _ = std.os.linux.close(self.fd);
     self.gpa.destroy(self);
@@ -94,9 +103,9 @@ fn request(self: *ScreenCast, member: [:0]const u8) !void {
             try m.objectPath(self.session.?);
             const o = self.opts;
             if (o.restore_token) |rt| {
-                try m.options(.{ .{ "handle_token", @as([:0]const u8, tok) }, .{ "types", @as(u32, @bitCast(o.sources)) }, .{ "cursor_mode", @intFromEnum(o.cursor) }, .{ "multiple", o.multiple }, .{ "persist_mode", o.persist }, .{ "restore_token", rt } });
+                try m.options(.{ .{ "handle_token", @as([:0]const u8, tok) }, .{ "types", @as(u32, @bitCast(o.sources)) }, .{ "cursor_mode", @backingInt(o.cursor) }, .{ "multiple", o.multiple }, .{ "persist_mode", o.persist }, .{ "restore_token", rt } });
             } else {
-                try m.options(.{ .{ "handle_token", @as([:0]const u8, tok) }, .{ "types", @as(u32, @bitCast(o.sources)) }, .{ "cursor_mode", @intFromEnum(o.cursor) }, .{ "multiple", o.multiple }, .{ "persist_mode", o.persist } });
+                try m.options(.{ .{ "handle_token", @as([:0]const u8, tok) }, .{ "types", @as(u32, @bitCast(o.sources)) }, .{ "cursor_mode", @backingInt(o.cursor) }, .{ "multiple", o.multiple }, .{ "persist_mode", o.persist } });
             }
         },
         .starting => {
@@ -106,7 +115,12 @@ fn request(self: *ScreenCast, member: [:0]const u8) !void {
         },
         else => unreachable,
     }
-    try self.bus.call(m, onCallReply, self);
+    self.setCall(try self.bus.call(m, onCallReply, self));
+}
+
+fn setCall(self: *ScreenCast, s: dbus.Slot) void {
+    if (self.call) |cl| cl.release();
+    self.call = s;
 }
 
 /// The method reply only carries the request path (already known); errors here
@@ -134,11 +148,15 @@ fn response(self: *ScreenCast, r: dbus.Reader) !void {
         const key = try r.string();
         if (std.mem.eql(u8, key, "session_handle")) {
             _ = try r.enter('v', "s");
-            self.session = try self.gpa.dupeSentinel(u8, try r.string(), 0);
+            const v = try self.gpa.dupeSentinel(u8, try r.string(), 0);
+            if (self.session) |old| self.gpa.free(old);
+            self.session = v;
             try r.exit();
         } else if (std.mem.eql(u8, key, "restore_token")) {
             _ = try r.enter('v', "s");
-            self.restore_token = try self.gpa.dupeSentinel(u8, try r.string(), 0);
+            const v = try self.gpa.dupeSentinel(u8, try r.string(), 0);
+            if (self.restore_token) |old| self.gpa.free(old);
+            self.restore_token = v;
             try r.exit();
         } else if (std.mem.eql(u8, key, "streams")) {
             try self.readStreams(r);
@@ -161,7 +179,7 @@ fn response(self: *ScreenCast, r: dbus.Reader) !void {
             const m = try self.bus.method(dest, obj, iface, "OpenPipeWireRemote");
             try m.objectPath(self.session.?);
             try m.options(.{});
-            try self.bus.call(m, onRemote, self);
+            self.setCall(try self.bus.call(m, onRemote, self));
         },
         else => {},
     }
@@ -207,8 +225,10 @@ fn onRemote(ctx: *anyopaque, r: dbus.Reader) void {
     const fd = r.fd() catch return self.fail("OpenPipeWireRemote", "no fd");
     // The message owns its fd: keep our own.
     const d = std.os.linux.fcntl(fd, std.os.linux.F.DUPFD_CLOEXEC, 3);
+    if (std.os.linux.errno(d) != .SUCCESS) return self.fail("OpenPipeWireRemote", "dup of its fd failed");
     self.fd = @intCast(d);
     self.state = .ready;
+    if (self.n_streams == 0) return self.fail("Start", "no streams chosen");
     log.info("ready: pipewire fd {d}, {d} stream(s)", .{ self.fd, self.n_streams });
 }
 

@@ -1,7 +1,7 @@
 //! nurnami-remux — copy streams into another container (format from the extension),
 //! no decoding. Built with `container` only (no GPU, no Wayland).
 //!
-//!   nurnami-remux <in> <out.mkv|out.mp4|...> [--video-only | --audio-only]
+//!   nurnami-remux <in> <out.mkv|out.mp4|...> [--only video|audio]
 const std = @import("std");
 const container = @import("container");
 const c = container.c;
@@ -41,7 +41,8 @@ pub fn main(init: std.process.Init) !u8 {
         c.av_packet_free(&p);
     }
     var n: u64 = 0;
-    while (try in.read(pkt)) if (map[@intCast(pkt.*.stream_index)]) |o| {
+    // (A stream that appears mid-file is not in the map: dropped.)
+    while (try in.read(pkt)) if (if (pkt.*.stream_index >= 0 and pkt.*.stream_index < map.len) map[@intCast(pkt.*.stream_index)] else null) |o| {
         try mux.write(o, pkt);
         n += 1;
     };

@@ -9,6 +9,7 @@
 //! URIs; `paths` gives them decoded.
 const FileChooser = @This();
 const std = @import("std");
+const sys = @import("sys");
 const dbus = @import("dbus");
 const log = std.log.scoped(.portal);
 
@@ -37,8 +38,10 @@ gpa: std.mem.Allocator,
 bus: *dbus.Bus,
 state: State = .asking,
 pending: ?dbus.Slot = null,
+/// The method call (its reply never runs after deinit).
+call: ?dbus.Slot = null,
 /// Chosen files as paths (owned).
-chosen: std.ArrayList([]u8) = .empty,
+chosen: std.ArrayList([:0]u8) = .empty,
 /// For the host: what this request was for.
 purpose: u32 = 0,
 
@@ -112,12 +115,13 @@ pub fn start(gpa: std.mem.Allocator, bus: *dbus.Bus, o: Options) !*FileChooser {
         try m.endEntry();
     }
     try m.endOptions();
-    try bus.call(m, onCallReply, self);
+    self.call = try bus.call(m, onCallReply, self);
     return self;
 }
 
 pub fn deinit(self: *FileChooser) void {
     if (self.pending) |p| p.release();
+    if (self.call) |cl| cl.release();
     for (self.chosen.items) |p| self.gpa.free(p);
     self.chosen.deinit(self.gpa);
     self.gpa.destroy(self);
@@ -163,7 +167,7 @@ fn response(self: *FileChooser, r: dbus.Reader) !void {
                 const p = try r.peek() orelse break;
                 if (p.kind != 's') break;
                 const uri = try r.string();
-                if (try pathOfUri(self.gpa, uri)) |path| try self.chosen.append(self.gpa, path);
+                if (try sys.uri.localPath(self.gpa, uri)) |path| try self.chosen.append(self.gpa, path);
             }
             try r.exit();
             try r.exit();
@@ -172,33 +176,4 @@ fn response(self: *FileChooser, r: dbus.Reader) !void {
     }
     try r.exit();
     self.state = .chosen;
-}
-
-/// file:///a%20b → /a b (null: not a local file).
-pub fn pathOfUri(gpa: std.mem.Allocator, uri: []const u8) !?[]u8 {
-    const prefix = "file://";
-    if (!std.mem.startsWith(u8, uri, prefix)) return null;
-    const rest = uri[prefix.len..];
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        if (rest[i] == '%' and i + 2 < rest.len) {
-            const v = std.fmt.parseInt(u8, rest[i + 1 .. i + 3], 16) catch {
-                try out.append(gpa, rest[i]);
-                continue;
-            };
-            try out.append(gpa, v);
-            i += 2;
-        } else try out.append(gpa, rest[i]);
-    }
-    return try out.toOwnedSlice(gpa);
-}
-
-test "file uris decode to paths" {
-    const gpa = std.testing.allocator;
-    const p = (try pathOfUri(gpa, "file:///home/me/My%20Videos/clip%231.mp4")).?;
-    defer gpa.free(p);
-    try std.testing.expectEqualStrings("/home/me/My Videos/clip#1.mp4", p);
-    try std.testing.expect(try pathOfUri(gpa, "https://example.com/x") == null);
 }

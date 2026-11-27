@@ -1,17 +1,19 @@
 //! sched: sharing the machine between runs.
 //!
 //!   * admission — a run declares what it needs (runs.Needs: GPU memory, cores,
-//!     memory); it starts only while the reservations of the runs going (plus
-//!     its own) fit the machine (sysmon.capacity), else it waits, queued. The
-//!     decision is taken under a lock on the runs directory: two runs can't
-//!     both take the last room.
+//!     memory); what it reserves is that, or what the same command used last
+//!     time if more (`reservation`). It starts only while the reservations of
+//!     the runs going (plus its own) fit the machine (sysmon.capacity), else it
+//!     waits, queued — until its deadline. A request the machine can never
+//!     meet is refused at once. The decision is taken under a lock on the runs
+//!     directory: two runs can't both take the last room.
 //!   * enforcement — each run's processes go into a systemd transient scope
 //!     (D-Bus StartTransientUnit on the user's manager): its own cgroup, with
-//!     MemoryMax / CPUQuota / TasksMax from the needs. The kernel holds the run
-//!     to them; `kill` empties the cgroup (cgroup.kill: every process, even
-//!     ones that left the process group); `usage` reads the cgroup's exact
-//!     accounting. GPU memory has no cgroup controller (NVIDIA): it is admitted
-//!     by reservation and measured (sysmon), not enforced.
+//!     MemoryMax / CPUQuota from the needs. The kernel holds the run to them;
+//!     `kill` empties the cgroup (cgroup.kill: every process, even ones that
+//!     left the process group); sysmon reads the cgroup's own accounting. GPU
+//!     memory has no cgroup controller (NVIDIA): it is admitted by reservation
+//!     and measured (sysmon), not enforced.
 const std = @import("std");
 const sys = @import("sys");
 const dbus = @import("dbus");
@@ -21,22 +23,57 @@ const linux = std.os.linux;
 
 // ── admission ──
 
-/// Wait until `needs` fits beside the runs already admitted, then admit (call
-/// `admitted` under the lock: it records the admission, e.g. in the run's log).
-/// `on_wait` is told once when it has to wait, and why.
+/// Of the GPU memory free now, what runs may reserve (the desktop's use
+/// moves; some slack for it).
+pub const gpu_share = 0.9;
+/// Of the machine's memory, what runs may reserve (the desktop, the page
+/// cache).
+pub const mem_share = 0.8;
+
+/// What a run reserves: what it declares, or what the same command line used
+/// at its peak in its latest finished run, whichever is more (a learned peak
+/// above the machine is held to the machine: it ran, so it fits). A
+/// declaration the machine can never meet is `error.Impossible` (`why` says
+/// which).
+pub fn reservation(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []const u8, declared: runs.Needs, why: *[]const u8) !runs.Needs {
+    const cap = sysmon.capacity();
+    if (declared.cpu > cap.cpus) {
+        why.* = "more cores than the machine has";
+        return error.Impossible;
+    }
+    if (cap.mem > 0 and declared.mem_mb * 1e6 > cap.mem * mem_share) {
+        why.* = "more memory than runs may reserve on this machine";
+        return error.Impossible;
+    }
+    if (declared.gpu_mb > 0 and declared.gpu_mb * 1e6 > cap.gpu_mem * gpu_share) {
+        why.* = "more GPU memory than the card has";
+        return error.Impossible;
+    }
+    const l = try learned(gpa, io, dir, self_log);
+    const fit: runs.Needs = .{
+        .cpu = @min(l.cpu, cap.cpus),
+        .mem_mb = if (cap.mem > 0) @min(l.mem_mb, cap.mem * mem_share / 1e6) else l.mem_mb,
+        .gpu_mb = @min(l.gpu_mb, cap.gpu_mem * gpu_share / 1e6),
+    };
+    return declared.max(fit);
+}
+
+/// Wait until `want` (a `reservation`) fits beside the runs already admitted,
+/// then admit (call `admitted` under the lock: it records the admission, e.g.
+/// in the run's log). `on_wait` is told once when it has to wait, and why.
+/// Still waiting at `deadline` (monotonic ns): `error.Timeout`.
 pub fn admit(
     gpa: std.mem.Allocator,
     io: std.Io,
     dir: []const u8,
     self_log: []const u8,
-    needs: runs.Needs,
+    want: runs.Needs,
+    deadline: i64,
     ctx: anytype,
     comptime on_wait: fn (@TypeOf(ctx), []const u8) void,
     comptime admitted: fn (@TypeOf(ctx)) void,
 ) !void {
     const cap = sysmon.capacity();
-    // What this command used last time, if more than it asks for.
-    const want = needs.max(try learned(gpu_alloc(gpa), io, dir, self_log));
     const lock_path = try std.fmt.allocPrintSentinel(gpa, "{s}/.admission.lock", .{dir}, 0);
     defer gpa.free(lock_path);
     const lr = linux.open(lock_path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o644);
@@ -45,10 +82,16 @@ pub fn admit(
     defer _ = linux.close(lfd);
     var told = false;
     while (true) {
-        _ = linux.flock(lfd, linux.LOCK.EX);
-        const in_use = try reserved(gpa, io, dir, self_log);
-        const total = in_use.add(want);
-        const short = shortOf(total, cap, in_use, want);
+        while (true) switch (linux.errno(linux.flock(lfd, linux.LOCK.EX))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.Lock,
+        };
+        const in_use = reserved(gpa, io, dir, self_log) catch |e| {
+            _ = linux.flock(lfd, linux.LOCK.UN);
+            return e;
+        };
+        const short = shortOf(in_use.add(want), cap, in_use, want);
         if (short == null) {
             admitted(ctx);
             _ = linux.flock(lfd, linux.LOCK.UN);
@@ -60,6 +103,7 @@ pub fn admit(
             var b: [256]u8 = undefined;
             on_wait(ctx, std.fmt.bufPrint(&b, "{s}: wants {d:.0} MB GPU; {d:.0} MB free on the card, {d:.0} MB of it reserved by runs going; {d:.1}/{d:.0} cores reserved", .{ short.?, want.gpu_mb, sysmon.gpuFree() / 1e6, in_use.gpu_untaken, in_use.sum.cpu, cap.cpus }) catch "waiting for room");
         }
+        if (sys.time.realNs() >= deadline) return error.Timeout;
         var ts: linux.timespec = .{ .sec = 0, .nsec = 500 * std.time.ns_per_ms };
         _ = linux.nanosleep(&ts, null);
     }
@@ -70,10 +114,10 @@ pub fn admit(
 fn shortOf(total: runs.Needs, cap: sysmon.Capacity, in_use: Reserved, want: runs.Needs) ?[]const u8 {
     if (cap.gpu_mem > 0 and want.gpu_mb > 0) {
         const headroom = sysmon.gpuFree() - in_use.gpu_untaken * 1e6;
-        if (want.gpu_mb * 1e6 > headroom * 0.9) return "GPU memory";
+        if (want.gpu_mb * 1e6 > headroom * gpu_share) return "GPU memory";
     }
     if (total.cpu > cap.cpus) return "cores";
-    if (cap.mem > 0 and total.mem_mb * 1e6 > cap.mem * 0.8) return "memory";
+    if (cap.mem > 0 and total.mem_mb * 1e6 > cap.mem * mem_share) return "memory";
     return null;
 }
 
@@ -87,11 +131,8 @@ const Reserved = struct {
     }
 };
 
-fn gpu_alloc(gpa: std.mem.Allocator) std.mem.Allocator {
-    return gpa;
-}
-
-/// The peak the same command reached in its latest finished run (or none).
+/// The peak the same command line reached in its latest finished run (or
+/// none).
 fn learned(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []const u8) !runs.Needs {
     var me = try runs.Run.init(gpa, self_log);
     defer me.deinit();
@@ -107,14 +148,10 @@ fn learned(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []cons
         var r = try runs.Run.init(gpa, p);
         defer r.deinit();
         _ = r.update() catch continue;
-        if (r.peak == null or !std.mem.eql(u8, std.fs.path.basename(firstWord(r.command)), std.fs.path.basename(firstWord(me.command)))) continue;
+        if (r.peak == null or !std.mem.eql(u8, r.command, me.command)) continue;
         return r.peak.?;
     }
     return .{};
-}
-
-fn firstWord(s: []const u8) []const u8 {
-    return s[0 .. std.mem.indexOfScalar(u8, s, ' ') orelse s.len];
 }
 
 fn reserved(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []const u8) !Reserved {
@@ -128,23 +165,16 @@ fn reserved(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []con
         if (std.mem.eql(u8, p, self_log)) continue;
         var r = try runs.Run.init(gpa, p);
         defer r.deinit();
-        _ = r.update() catch continue;
+        _ = r.update() catch continue; // (a lost run is no longer running)
         if (!r.running() or !r.admitted or !r.needs.any()) continue;
-        if (!alive(&r)) continue; // its supervisor died without an end line
         res.sum = res.sum.add(r.needs);
-        if (r.pid) |pg| {
+        if (r.cgroup) |cg| {
             var m = sysmon.Monitor.init();
-            const used = m.sample(pg).get(.gpu_memory) / 1e6;
+            const used = m.sample(cg).get(.gpu_memory) / 1e6;
             res.gpu_untaken += @max(0, r.needs.gpu_mb - used);
         } else res.gpu_untaken += r.needs.gpu_mb;
     }
     return res;
-}
-
-fn alive(r: *const runs.Run) bool {
-    if (r.cgroup) |cg| return populated(cg);
-    const pid = r.pid orelse return true;
-    return linux.errno(linux.kill(-pid, @enumFromInt(0))) == .SUCCESS;
 }
 
 // ── systemd scopes ──
@@ -163,7 +193,7 @@ pub fn startScope(gpa: std.mem.Allocator, name: []const u8, pids: []const i32, n
     var bus = try dbus.Bus.openSession();
     defer bus.deinit();
     bus.attach(&loop);
-    const unit = try std.fmt.allocPrintSentinel(gpa, "nurnami-{s}-{d}.scope", .{ name, pids[0] }, 0);
+    const unit = try unitName(gpa, name, pids[0]);
     errdefer gpa.free(unit);
     const m = try bus.method("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit");
     try m.string(unit);
@@ -213,11 +243,12 @@ pub fn startScope(gpa: std.mem.Allocator, name: []const u8, pids: []const i32, n
         }
     };
     var reply: Reply = .{};
-    try bus.call(m, Reply.f, &reply);
-    const until = monotonic() + 5 * std.time.ns_per_s;
-    while (!reply.done and monotonic() < until) {
+    const call = try bus.call(m, Reply.f, &reply);
+    defer call.release();
+    const until = sys.time.realNs() + 5 * std.time.ns_per_s;
+    while (!reply.done and sys.time.realNs() < until) {
         bus.dispatch();
-        loop.wakeAt(monotonic() + 50 * std.time.ns_per_ms);
+        loop.wakeAt(sys.time.realNs() + 50 * std.time.ns_per_ms);
         loop.run(1);
     }
     if (!reply.done) return error.ScopeTimeout;
@@ -227,8 +258,8 @@ pub fn startScope(gpa: std.mem.Allocator, name: []const u8, pids: []const i32, n
     }
     // systemd moves the processes as the unit starts: wait until they're in.
     var cg: ?[]u8 = null;
-    while (monotonic() < until) {
-        if (cgroupOf(gpa, pids[0])) |p| {
+    while (sys.time.realNs() < until) {
+        if (sysmon.cgroupOf(gpa, pids[0])) |p| {
             if (std.mem.endsWith(u8, p, unit)) {
                 cg = p;
                 break;
@@ -241,23 +272,36 @@ pub fn startScope(gpa: std.mem.Allocator, name: []const u8, pids: []const i32, n
     return .{ .unit = unit, .cgroup = cg orelse return error.ScopeTimeout };
 }
 
+/// "nurnami-<name>-<pid>.scope", the name escaped as systemd-escape does
+/// (anything but [A-Za-z0-9:_.] as \xHH; '/' as '-').
+fn unitName(gpa: std.mem.Allocator, name: []const u8, pid: i32) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "nurnami-");
+    for (name, 0..) |ch, i| {
+        if (ch == '/') {
+            try out.append(gpa, '-');
+        } else if (std.ascii.isAlphanumeric(ch) or ch == ':' or ch == '_' or (ch == '.' and i > 0)) {
+            try out.append(gpa, ch);
+        } else try out.print(gpa, "\\x{x:0>2}", .{ch});
+    }
+    try out.print(gpa, "-{d}.scope", .{pid});
+    return out.toOwnedSliceSentinel(gpa, 0);
+}
+
+test "unit names are escaped" {
+    const gpa = std.testing.allocator;
+    const u = try unitName(gpa, "stop check/é", 42);
+    defer gpa.free(u);
+    try std.testing.expectEqualStrings("nurnami-stop\\x20check-\\xc3\\xa9-42.scope", u);
+}
+
 /// One (sv) property of StartTransientUnit opened up to its value: the caller
 /// appends the value, then closes twice (variant, struct).
 fn prop(m: dbus.Msg, key: [:0]const u8, sig: [:0]const u8) !void {
     try m.open('r', "sv");
     try m.string(key);
     try m.open('v', sig);
-}
-
-/// /sys/fs/cgroup/… of `pid` (caller frees).
-pub fn cgroupOf(gpa: std.mem.Allocator, pid: i32) ?[]u8 {
-    var pb: [64]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&pb, "/proc/{d}/cgroup", .{pid}, 0) catch return null;
-    var b: [1024]u8 = undefined;
-    const t = readFile(path, &b) orelse return null;
-    const at = std.mem.indexOf(u8, t, "0::") orelse return null;
-    const rel = std.mem.trimEnd(u8, t[at + 3 ..], "\n");
-    return std.fmt.allocPrint(gpa, "/sys/fs/cgroup{s}", .{rel}) catch null;
 }
 
 /// Every process in the cgroup, at once (cgroup.kill).
@@ -300,10 +344,4 @@ fn readFile(path: [*:0]const u8, buf: []u8) ?[]const u8 {
     const n = linux.read(fd, buf.ptr, buf.len);
     if (linux.errno(n) != .SUCCESS) return null;
     return buf[0..n];
-}
-
-fn monotonic() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
 }

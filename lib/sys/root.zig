@@ -3,8 +3,8 @@
 //! wakeups) is an SQE here. Uses std.os.linux.IoUring directly (kernel ABI).
 //!
 //! The event manager: components never hand-roll wakeups.
-//!   * `Loop.wakeAt(ns)` — "run me again by this monotonic time"; the loop keeps
-//!     absolute io_uring timeouts for the earliest requests.
+//!   * `Loop.wakeAt(ns)` — "run me again by this time"; one absolute io_uring
+//!     timeout, moved earlier in place when an earlier deadline is asked for.
 //!   * `EventFd` — the one cross-thread / kernel→loop signal type (poke, watch, arm,
 //!     wait), used by decode threads, buffer releases, and their consumers.
 const std = @import("std");
@@ -28,9 +28,20 @@ pub const RingAllocator = @import("RingAllocator.zig").RingAllocator;
 
 pub const Loop = struct {
     ring: linux.IoUring,
-    /// Earliest deadline requested since the last `run` (monotonic ns).
+    /// Earliest deadline requested since the last `run` (process clock: virtual
+    /// while this loop drives virtual time), and the earliest in real time.
     wake_at: ?i64 = null,
-    timers: [8]Timer = @splat(.{}),
+    real_wake_at: ?i64 = null,
+    /// The one wake timer: an absolute io_uring timeout, retargeted to an
+    /// earlier deadline in place (IORING_TIMEOUT_UPDATE) — never one per
+    /// request, so no request is ever dropped.
+    timer: Op = .{ .callback = onTimer },
+    timer_armed: bool = false,
+    timer_deadline: i64 = 0,
+    /// The update request's own completion (and the timespec it reads).
+    retarget: Op = .{ .callback = onRetarget },
+    /// A cancel request's own completion (the cancelled op completes itself).
+    cancel_op: Op = .{ .callback = onRetarget },
     /// This loop drives virtual time (the app's main loop; see time.monotonicNs).
     drives_clock: bool = false,
     /// Virtual time: the earliest deadline asked for (instead of a timeout).
@@ -45,46 +56,65 @@ pub const Loop = struct {
     /// that was reported.
     held_since: i64 = 0,
     held_told: bool = false,
+    /// Virtual time held this long (real ns) is reported, and this long is a
+    /// panic (a deadlock, or a worker that never stops being busy). A test
+    /// with long real work in flight (a GPU export) may raise them.
+    held_warn_ns: i64 = 2 * std.time.ns_per_s,
+    held_limit_ns: i64 = 10 * std.time.ns_per_s,
 
     fn onGlance(op: *Op, _: i32) void {
         const self: *Loop = @fieldParentPtr("glance", op);
         self.glance_pending = false;
     }
 
-    const Timer = struct {
-        op: Op = .{ .callback = onTimer },
-        deadline: i64 = 0,
-        active: bool = false,
-    };
-
     fn onTimer(op: *Op, _: i32) void {
-        const t: *Timer = @fieldParentPtr("op", op);
-        t.active = false;
+        const self: *Loop = @fieldParentPtr("timer", op);
+        self.timer_armed = false;
     }
 
-    /// Make the next `run` return by monotonic time `ns` (it may return earlier).
-    /// Cheap to call every tick: only an earlier deadline arms a new timeout.
+    /// 0, or -ENOENT when the timer had fired already (its completion is on
+    /// its way, and the earlier deadline has passed too): nothing to do.
+    fn onRetarget(_: *Op, _: i32) void {}
+
+    /// Make the next `run` return by time `ns` of the process clock
+    /// (`time.monotonicNs`: virtual while this loop drives virtual time). It
+    /// may return earlier. Cheap to call every tick.
     pub fn wakeAt(self: *Loop, ns: i64) void {
         self.wake_at = if (self.wake_at) |w| @min(w, ns) else ns;
     }
 
+    /// Make the next `run` return by real monotonic time `ns` (`time.realNs`),
+    /// virtual time or not: deadlines kept by others (a D-Bus method timeout).
+    pub fn wakeAtReal(self: *Loop, ns: i64) void {
+        self.real_wake_at = if (self.real_wake_at) |w| @min(w, ns) else ns;
+    }
+
     fn armWake(self: *Loop) void {
-        const want = self.wake_at orelse return;
-        self.wake_at = null;
-        if (self.drives_clock and time.isVirtual()) {
-            self.virtual_deadline = if (self.virtual_deadline) |d| @min(d, want) else want;
+        var want = self.real_wake_at;
+        self.real_wake_at = null;
+        if (self.wake_at) |w| {
+            self.wake_at = null;
+            if (self.drives_clock and time.isVirtual()) {
+                self.virtual_deadline = if (self.virtual_deadline) |d| @min(d, w) else w;
+            } else want = if (want) |x| @min(x, w) else w;
+        }
+        const t = want orelse return;
+        if (self.timer_armed) {
+            if (self.timer_deadline <= t) return; // it fires soon enough
+            self.timer_deadline = t;
+            self.retarget.ts = absTs(t);
+            const sqe = self.ring.timeout_remove(ud(&self.retarget), ud(&self.timer), linux.IORING_TIMEOUT_UPDATE | linux.IORING_TIMEOUT_ABS) catch |e| full(e);
+            sqe.off = @intFromPtr(&self.retarget.ts);
             return;
         }
-        for (&self.timers) |*t| if (t.active and t.deadline <= want) return; // covered
-        for (&self.timers) |*t| if (!t.active) {
-            t.active = true;
-            t.deadline = want;
-            t.op.ts = .{ .sec = @intCast(@divTrunc(want, std.time.ns_per_s)), .nsec = @intCast(@mod(want, std.time.ns_per_s)) };
-            _ = self.ring.timeout(ud(&t.op), &t.op.ts, 0, linux.IORING_TIMEOUT_ABS) catch |e| full(e);
-            return;
-        };
-        // All slots hold later deadlines that are still pending: rare; the earliest
-        // pending one fires soon enough to re-plan.
+        self.timer_armed = true;
+        self.timer_deadline = t;
+        self.timer.ts = absTs(t);
+        _ = self.ring.timeout(ud(&self.timer), &self.timer.ts, 0, linux.IORING_TIMEOUT_ABS) catch |e| full(e);
+    }
+
+    fn absTs(ns: i64) linux.kernel_timespec {
+        return .{ .sec = @intCast(@divTrunc(ns, std.time.ns_per_s)), .nsec = @intCast(@mod(ns, std.time.ns_per_s)) };
     }
 
     /// Virtual time: dispatch what is ready; with nothing ready and no worker busy,
@@ -96,22 +126,23 @@ pub const Loop = struct {
             if (self.held_since == 0) self.held_since = time.realNs();
             // Held for long: a deadlock (nothing can move it) or a worker that
             // never stops being busy. Fail with why, instead of hanging.
-            if (self.held_since != 0 and time.realNs() - self.held_since > 10 * std.time.ns_per_s)
-                std.debug.panic("virtual time stuck for 10 s: {d} worker(s) busy, deadline {?d} (now {d})", .{ time.busyCount(), self.virtual_deadline, time.monotonicNs() });
-            if (time.realNs() - self.held_since > 2 * std.time.ns_per_s and !self.held_told) {
+            if (time.realNs() - self.held_since > self.held_limit_ns)
+                std.debug.panic("virtual time stuck for {d} s: {d} worker(s) busy, deadline {?d} (now {d})", .{ @divTrunc(self.held_limit_ns, std.time.ns_per_s), time.busyCount(), self.virtual_deadline, time.monotonicNs() });
+            if (time.realNs() - self.held_since > self.held_warn_ns and !self.held_told) {
                 self.held_told = true;
-                std.log.warn("virtual time held 2 s: {d} worker(s) busy, deadline {?d} (now {d})", .{ time.busyCount(), self.virtual_deadline, time.monotonicNs() });
+                std.log.warn("virtual time held {d} s: {d} worker(s) busy, deadline {?d} (now {d})", .{ @divTrunc(self.held_warn_ns, std.time.ns_per_s), time.busyCount(), self.virtual_deadline, time.monotonicNs() });
             }
             const ready = self.dispatchReady();
             if (ready.real > 0) {
                 // Something happened (not just our own glance): progress.
-                self.held_since = 0;
-                self.held_told = false;
+                self.progressed();
                 return;
             }
             if (ready.total > 0 or min == 0) return;
             if (self.virtual_deadline) |d| if (d <= time.monotonicNs()) {
+                // Its deadline came (time moved): progress too.
                 self.virtual_deadline = null;
+                self.progressed();
                 return;
             };
             if (time.anyBusy() or self.held() or self.virtual_deadline == null) {
@@ -127,13 +158,16 @@ pub const Loop = struct {
                 continue;
             }
             time.advanceTo(self.virtual_deadline.?);
-            self.held_since = 0;
-            self.held_told = false;
+            self.progressed();
             self.virtual_deadline = null;
             return;
         }
     }
 
+    fn progressed(self: *Loop) void {
+        self.held_since = 0;
+        self.held_told = false;
+    }
     pub const Hold = struct { ctx: *anyopaque, busy: *const fn (*anyopaque) bool };
 
     /// Register work virtual time waits for (removed with `unhold`).
@@ -166,7 +200,7 @@ pub const Loop = struct {
             const n = self.ring.copy_cqes(&cqes, 0) catch |e| std.debug.panic("io_uring cq: {t}", .{e});
             for (cqes[0..n]) |cqe| {
                 const op: *Op = @ptrFromInt(cqe.user_data);
-                if (op != &self.glance) real += 1;
+                if (op != &self.glance and op != &self.retarget and op != &self.cancel_op) real += 1;
                 op.callback(op, cqe.res);
             }
             total += n;
@@ -195,6 +229,12 @@ pub const Loop = struct {
     }
 
     /// One-shot readiness poll on an fd (Wayland display fd, PipeWire loop fd).
+    /// Cancel `op` in flight: it completes (with -ECANCELED, or as it would
+    /// have if it was already done) and its callback runs as usual.
+    pub fn cancel(self: *Loop, op: *Op) void {
+        _ = self.ring.cancel(ud(&self.cancel_op), ud(op), 0) catch |e| full(e);
+    }
+
     pub fn poll(self: *Loop, op: *Op, fd: linux.fd_t, mask: u32) void {
         _ = self.ring.poll_add(ud(op), fd, mask) catch |e| full(e);
     }
@@ -259,7 +299,7 @@ test "timeout completes" {
     var t: T = .{};
     loop.timeout(&t.op, 1 * std.time.ns_per_ms);
     loop.run(1);
-    try std.testing.expectEqual(@as(?i32, -@as(i32, @intFromEnum(linux.E.TIME))), t.res);
+    try std.testing.expectEqual(@as(?i32, -@as(i32, @backingInt(linux.E.TIME))), t.res);
 }
 
 test "pipe write then read" {
@@ -297,4 +337,20 @@ test "wakeAt returns by the deadline with nothing else pending" {
     loop.run(1);
     const dt = time.monotonicNs() - t0;
     try std.testing.expect(dt >= 4 * std.time.ns_per_ms and dt < 50 * std.time.ns_per_ms);
+}
+
+test "an earlier wakeAt is never dropped, however many later ones are pending" {
+    var loop = Loop.init(8);
+    defer loop.deinit();
+    const t0 = time.monotonicNs();
+    // Ever earlier deadlines, each submitted (more than any fixed set of slots).
+    var k: i64 = 20;
+    while (k > 0) : (k -= 1) {
+        loop.wakeAt(t0 + 2 * std.time.ns_per_s + k * 100 * std.time.ns_per_ms);
+        loop.run(0);
+    }
+    loop.wakeAt(t0 + 5 * std.time.ns_per_ms);
+    while (loop.timer_armed) loop.run(1);
+    const dt = time.monotonicNs() - t0;
+    try std.testing.expect(dt >= 4 * std.time.ns_per_ms and dt < 500 * std.time.ns_per_ms);
 }

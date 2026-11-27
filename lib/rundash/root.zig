@@ -21,6 +21,8 @@ pub const Panel = enum { runs, output, usage };
 pub const Shell = shell_mod.Shell(Panel);
 
 const row_h: f32 = 18;
+/// Runs shown (and held in memory), newest first.
+const max_runs = 100;
 
 pub const Dashboard = struct {
     gpa: std.mem.Allocator,
@@ -70,9 +72,9 @@ pub const Dashboard = struct {
     }
 
     /// Per frame, before the runtime ticks: new runs, new lines, fresh samples.
-    /// Runs are polled a few times a second, and only the ones still going (an
-    /// ended run's log is final); the window redraws only when something
-    /// changed — not at the display's rate.
+    /// Runs going are polled a few times a second; ended ones at each scan (a
+    /// rerun under the same name replaces the log: the run starts over). The
+    /// window redraws only when something changed — not at the display's rate.
     pub fn update(d: *Dashboard) void {
         const now = sys.time.monotonicNs();
         if (now - d.polled_at >= 250 * std.time.ns_per_ms) {
@@ -93,7 +95,8 @@ pub const Dashboard = struct {
         d.shell.update();
     }
 
-    /// The runs directory: runs not seen yet join (newest first).
+    /// The runs directory: runs not seen yet join, deleted ones go, ended ones
+    /// are looked at again (newest first; at most `max_runs`).
     fn scan(d: *Dashboard) void {
         d.scanned_at = sys.time.monotonicNs();
         const paths = runs.list(d.gpa, d.io, d.dir) catch return;
@@ -101,9 +104,33 @@ pub const Dashboard = struct {
             for (paths) |p| d.gpa.free(p);
             d.gpa.free(paths);
         }
-        const keep = if (d.list.items.len > 0) d.list.items[d.selected] else null;
+        var keep = if (d.list.items.len > 0) d.list.items[d.selected] else null;
+        // Gone from the directory (pruned, deleted), or past the newest
+        // `max_runs`: forgotten.
+        var j: usize = 0;
+        while (j < d.list.items.len) {
+            const r = d.list.items[j];
+            const at = for (paths, 0..) |p, k| {
+                if (std.mem.eql(u8, r.path, p)) break k;
+            } else null;
+            if (at == null or at.? >= max_runs) {
+                if (keep == r) keep = null;
+                r.deinit();
+                d.gpa.destroy(r);
+                _ = d.list.orderedRemove(j);
+                d.changed = true;
+                continue;
+            }
+            if (!r.running()) {
+                if (r.update() catch false) d.changed = true;
+            }
+            j += 1;
+        }
+        const kept = for (d.list.items) |r| {
+            if (r == keep) break keep;
+        } else null;
         var newest: ?*runs.Run = null;
-        for (paths) |p| {
+        for (paths[0..@min(paths.len, max_runs)]) |p| {
             const known = for (d.list.items) |r| {
                 if (std.mem.eql(u8, r.path, p)) break true;
             } else false;
@@ -124,10 +151,11 @@ pub const Dashboard = struct {
         std.mem.sort(*runs.Run, d.list.items, {}, struct {
             fn f(_: void, a: *runs.Run, b: *runs.Run) bool {
                 if (a.running() != b.running()) return a.running();
-                return a.read > b.read and a.grew_at >= b.grew_at;
+                if (a.grew_at != b.grew_at) return a.grew_at > b.grew_at;
+                return std.mem.lessThan(u8, a.path, b.path);
             }
         }.f);
-        const focus = newest orelse keep;
+        const focus = newest orelse kept;
         if (focus) |k| for (d.list.items, 0..) |r, i| if (r == k) {
             if (newest != null) d.select(i) else d.selected = i;
         };

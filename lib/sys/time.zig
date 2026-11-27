@@ -59,11 +59,8 @@ pub const Busy = struct {
         b.asleep.store(true, .release);
         _ = busy.fetchSub(1, .acq_rel);
     }
-    /// It woke (for any reason): counted again unless a waker already did.
-    pub fn woke(b: *Busy) void {
-        if (b.asleep.swap(false, .acq_rel)) _ = busy.fetchAdd(1, .acq_rel);
-    }
-    /// Another thread wakes it.
+    /// It is awake (woken by another thread, or woke by itself): counted again
+    /// unless whoever woke it already did.
     pub fn wake(b: *Busy) void {
         if (b.asleep.swap(false, .acq_rel)) _ = busy.fetchAdd(1, .acq_rel);
     }

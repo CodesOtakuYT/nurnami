@@ -16,13 +16,13 @@ pub fn SlotMap(comptime T: type) type {
         pub const Id = enum(u64) {
             _,
             pub fn index(id: Id) u32 {
-                return @truncate(@intFromEnum(id));
+                return @truncate(@backingInt(id));
             }
             pub fn generation(id: Id) u32 {
-                return @intCast(@intFromEnum(id) >> 32);
+                return @intCast(@backingInt(id) >> 32);
             }
             fn make(i: u32, g: u32) Id {
-                return @enumFromInt((@as(u64, g) << 32) | i);
+                return @fromBackingInt(@intCast((@as(u64, g) << 32) | i));
             }
             pub fn format(id: Id, w: *std.Io.Writer) std.Io.Writer.Error!void {
                 try w.print("{d}v{d}", .{ id.index(), id.generation() });

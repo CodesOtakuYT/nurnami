@@ -23,8 +23,15 @@ fn check(what: []const u8, r: c_int) Error!c_int {
 pub const Bus = struct {
     bus: *c.sd_bus,
     loop: ?*sys.Loop = null,
-    poll_op: sys.Op = .{ .callback = onReadable },
+    poll_op: sys.Op = .{ .callback = onReady },
+    /// The fd poll in flight, and the events it waits for.
     polling: bool = false,
+    polled_events: u32 = 0,
+    /// It is being cancelled, to be re-armed for more events.
+    repolling: bool = false,
+    /// The connection failed (the bus went away): nothing more is processed;
+    /// `broken` tells the owner, who drops it.
+    broken: bool = false,
 
     /// The user's session bus.
     pub fn openSession() !Bus {
@@ -46,26 +53,43 @@ pub const Bus = struct {
     /// Process everything pending, then wait on what sd-bus needs next (fd events,
     /// timeout). Call once per loop iteration.
     pub fn dispatch(self: *Bus) void {
+        if (self.broken) return;
         while (true) {
             const r = c.sd_bus_process(self.bus, null);
-            if (r < 0) std.debug.panic("dbus: process: {s}", .{std.mem.span(c.strerror(-r))});
+            if (r < 0) {
+                // The bus is gone (a session-bus restart): not this process's
+                // failure. Reported once; the owner sees `broken`.
+                log.err("process: {s}; the connection is closed", .{std.mem.span(c.strerror(-r))});
+                self.broken = true;
+                return;
+            }
             if (r == 0) break;
         }
         const loop = self.loop orelse return;
-        if (!self.polling) {
-            const ev = c.sd_bus_get_events(self.bus);
-            if (ev > 0) {
-                loop.poll(&self.poll_op, c.sd_bus_get_fd(self.bus), @intCast(ev));
+        const ev = c.sd_bus_get_events(self.bus);
+        if (ev > 0) {
+            const want: u32 = @intCast(ev);
+            if (!self.polling) {
+                loop.poll(&self.poll_op, c.sd_bus_get_fd(self.bus), want);
                 self.polling = true;
+                self.polled_events = want;
+            } else if (want & ~self.polled_events != 0 and !self.repolling) {
+                // The poll in flight waits for less than sd-bus now needs
+                // (POLLOUT for a queued write): cancel it; its completion
+                // re-arms with what is needed.
+                loop.cancel(&self.poll_op);
+                self.repolling = true;
             }
         }
+        // sd-bus's deadlines are in real monotonic time, virtual time or not.
         var usec: u64 = 0;
-        if (c.sd_bus_get_timeout(self.bus, &usec) >= 0 and usec != std.math.maxInt(u64)) loop.wakeAt(@intCast(usec * std.time.ns_per_us));
+        if (c.sd_bus_get_timeout(self.bus, &usec) >= 0 and usec != std.math.maxInt(u64)) loop.wakeAtReal(@intCast(usec * std.time.ns_per_us));
     }
 
-    fn onReadable(op: *sys.Op, _: i32) void {
+    fn onReady(op: *sys.Op, _: i32) void {
         const self: *Bus = @fieldParentPtr("poll_op", op);
         self.polling = false;
+        self.repolling = false;
         self.dispatch();
     }
 
@@ -84,56 +108,69 @@ pub const Bus = struct {
     pub const Handler = *const fn (ctx: *anyopaque, reply: Reader) void;
 
     /// Send `msg` (consumed); `handler(ctx, reply)` runs from `dispatch` with the
-    /// reply (or the error reply). The slot is floating: sd-bus frees it.
-    pub fn call(self: *Bus, msg: Msg, handler: Handler, ctx: *anyopaque) !void {
+    /// reply (or the error reply), at most once. The returned slot is the
+    /// caller's: releasing it (at the latest when `ctx` goes) drops a reply
+    /// still to come, so the handler never runs on a freed `ctx`.
+    pub fn call(self: *Bus, msg: Msg, handler: Handler, ctx: *anyopaque) !Slot {
         defer _ = c.sd_bus_message_unref(msg.m);
         const cb = try Callback.new(handler, ctx);
-        _ = try check("sd_bus_call_async", c.sd_bus_call_async(self.bus, null, msg.m, Callback.trampoline, cb, 0));
+        errdefer std.heap.c_allocator.destroy(cb);
+        var slot: ?*c.sd_bus_slot = null;
+        _ = try check("sd_bus_call_async", c.sd_bus_call_async(self.bus, &slot, msg.m, Callback.trampoline, cb, 0));
+        return .{ .slot = slot.?, .cb = cb };
+    }
+
+    /// Send `msg` (consumed) expecting no reply (a Close on the way out).
+    pub fn send(self: *Bus, msg: Msg) !void {
+        defer _ = c.sd_bus_message_unref(msg.m);
+        _ = try check("sd_bus_message_set_expect_reply", c.sd_bus_message_set_expect_reply(msg.m, 0));
+        _ = try check("sd_bus_send", c.sd_bus_send(self.bus, msg.m, null));
     }
 
     /// Run `handler` for every matching signal until the returned slot is released.
     pub fn match(self: *Bus, sender: ?[:0]const u8, path: [:0]const u8, iface: [:0]const u8, member: [:0]const u8, handler: Handler, ctx: *anyopaque) !Slot {
-        const cb = try Callback.newPersistent(handler, ctx);
+        const cb = try Callback.new(handler, ctx);
+        errdefer std.heap.c_allocator.destroy(cb);
         var slot: ?*c.sd_bus_slot = null;
         _ = try check("sd_bus_match_signal_async", c.sd_bus_match_signal_async(self.bus, &slot, if (sender) |s| s.ptr else null, path, iface, member, Callback.trampoline, null, cb));
         return .{ .slot = slot.?, .cb = cb };
     }
 };
 
+/// A call's or a match's registration; `release` ends it — also from inside
+/// its own handler (the handler's memory goes once the handler returns).
 pub const Slot = struct {
     slot: *c.sd_bus_slot,
     cb: *Callback,
 
     pub fn release(s: Slot) void {
         _ = c.sd_bus_slot_unref(s.slot);
-        std.heap.c_allocator.destroy(s.cb);
+        if (s.cb.dispatching) s.cb.released = true else std.heap.c_allocator.destroy(s.cb);
     }
 };
 
-/// A handler + context; one-shot ones free themselves after the reply.
+/// A handler + context, owned by its Slot.
 const Callback = struct {
     handler: Bus.Handler,
     ctx: *anyopaque,
-    once: bool,
+    /// Its handler is running (a release now waits for it to return).
+    dispatching: bool = false,
+    released: bool = false,
 
     fn new(h: Bus.Handler, ctx: *anyopaque) !*Callback {
         const cb = try std.heap.c_allocator.create(Callback);
-        cb.* = .{ .handler = h, .ctx = ctx, .once = true };
-        return cb;
-    }
-    fn newPersistent(h: Bus.Handler, ctx: *anyopaque) !*Callback {
-        const cb = try new(h, ctx);
-        cb.once = false;
+        cb.* = .{ .handler = h, .ctx = ctx };
         return cb;
     }
     fn trampoline(m: ?*c.sd_bus_message, userdata: ?*anyopaque, _: [*c]c.sd_bus_error) callconv(.c) c_int {
         const cb: *Callback = @ptrCast(@alignCast(userdata));
+        cb.dispatching = true;
         cb.handler(cb.ctx, .{ .m = m.? });
-        if (cb.once) std.heap.c_allocator.destroy(cb);
+        cb.dispatching = false;
+        if (cb.released) std.heap.c_allocator.destroy(cb);
         return 0;
     }
 };
-
 /// Building a message (method call arguments).
 pub const Msg = struct {
     m: *c.sd_bus_message,
@@ -284,10 +321,44 @@ test "session bus: async call to the bus itself (GetId)" {
     };
     var st: State = .{};
     const m = try bus.method("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId");
-    try bus.call(m, State.done, &st);
+    const slot = try bus.call(m, State.done, &st);
+    defer slot.release();
     while (st.id == null) {
         bus.dispatch();
         loop.run(1);
     }
     try std.testing.expect(bus.uniqueName().len > 0);
+}
+
+test "a slot released inside its own handler; a released call's reply never runs" {
+    var bus = try Bus.openSession();
+    defer bus.deinit();
+    var loop = sys.Loop.init(8);
+    defer loop.deinit();
+    bus.attach(&loop);
+    const State = struct {
+        slot: ?Slot = null,
+        replies: u32 = 0,
+        fn done(ctx: *anyopaque, _: Reader) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.replies += 1;
+            s.slot.?.release(); // from inside: freed once this returns
+            s.slot = null;
+        }
+        fn never(_: *anyopaque, _: Reader) void {
+            @panic("a released call's reply ran");
+        }
+    };
+    var st: State = .{};
+    st.slot = try bus.call(try bus.method("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId"), State.done, &st);
+    const dropped = try bus.call(try bus.method("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId"), State.never, &st);
+    dropped.release();
+    // A third call after both: once it is answered, the earlier replies were too.
+    var last: State = .{};
+    last.slot = try bus.call(try bus.method("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetId"), State.done, &last);
+    while (last.replies == 0) {
+        bus.dispatch();
+        loop.run(1);
+    }
+    try std.testing.expectEqual(@as(u32, 1), st.replies);
 }

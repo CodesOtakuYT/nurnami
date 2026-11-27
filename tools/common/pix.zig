@@ -65,13 +65,19 @@ pub const Diff = struct {
     }
 };
 
+/// How far two pixels are apart: the largest channel difference.
+pub fn delta(a: [4]u8, b: [4]u8) u8 {
+    var d: u8 = 0;
+    for (a, b) |x, y| d = @max(d, @max(x, y) - @min(x, y));
+    return d;
+}
+
 pub fn diff(a: Rgba8, b: Rgba8, tolerance: u8) Diff {
     if (a.width != b.width or a.height != b.height) return .{ .bad_pixels = 0, .max_delta = 0, .size_mismatch = true };
     var d: Diff = .{ .bad_pixels = 0, .max_delta = 0, .size_mismatch = false };
     var i: usize = 0;
     while (i < a.data.len) : (i += 4) {
-        var px_max: u8 = 0;
-        for (0..4) |c| px_max = @max(px_max, @max(a.data[i + c], b.data[i + c]) - @min(a.data[i + c], b.data[i + c]));
+        const px_max = delta(a.data[i..][0..4].*, b.data[i..][0..4].*);
         d.max_delta = @max(d.max_delta, px_max);
         if (px_max > tolerance) d.bad_pixels += 1;
     }
