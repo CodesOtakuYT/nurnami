@@ -29,7 +29,15 @@ const Lib = struct {
     /// C/C++ glue in lib/<name>/ compiled into the module against its vendored
     /// libraries' headers (with their flags).
     cpp_sources: []const []const u8 = &.{},
+    /// Generated or pinned files the lib's code imports (and nothing else gets
+    /// them: building a tool never waits for test clips it doesn't use).
+    assets: []const Asset = &.{},
 };
+
+/// What a module may import beside libraries: the test clips (ffmpeg-made),
+/// the pinned test font, the UI face, the Lucide icons, the vector fixtures,
+/// the tools' pixel helpers.
+const Asset = enum { test_media, test_fonts, fonts, icons, test_vectors, pix };
 
 /// Layer table, bottom to top. Order matters: a lib may only depend on libs above it in this list.
 const libs = [_]Lib{
@@ -38,18 +46,18 @@ const libs = [_]Lib{
     .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{"/usr/include/spa-0.2"} },
     // Geometry + interpolation/easing: one Rect/Edges for every library.
     .{ .name = "geom", .deps = &.{} },
-    // Run logs (nurnami-run): read live, one published status per run.
     .{ .name = "flex", .deps = &.{"geom"}, .vendored = &.{"yoga"} },
     .{ .name = "dbus", .deps = &.{"sys"}, .c_libs = &.{"libsystemd"} },
     .{ .name = "portal", .deps = &.{ "sys", "dbus" } },
-    // What a process group uses: CPU, memory, files, disk, GPU (NVML).
-    .{ .name = "sysmon", .deps = &.{} },
-    .{ .name = "runs", .deps = &.{"sysmon"} },
+    // What a cgroup's processes use: CPU, memory, files, disk, GPU (NVML).
+    .{ .name = "sysmon", .deps = &.{"sys"} },
+    // Run logs (nurnami-run): read live, one published status per run.
+    .{ .name = "runs", .deps = &.{ "sys", "sysmon" } },
     // Sharing the machine between runs: admission by reservation, systemd
     // scopes (cgroups) to hold each run to it.
     .{ .name = "sched", .deps = &.{ "sys", "dbus", "runs", "sysmon" } },
     .{ .name = "store", .deps = &.{ "sys", "portal" } },
-    .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample", "libavfilter", "libswscale" } },
+    .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample", "libavfilter", "libswscale" }, .assets = &.{.test_media} },
     // L1 — device/platform libraries, independent of each other
     .{ .name = "gpu", .deps = &.{ "sys", "geom", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{ "test_gradient.comp", "quad.vert", "quad.frag", "yuv_to_rgba.comp", "rgb_to_yuv.comp" } },
     .{
@@ -78,15 +86,15 @@ const libs = [_]Lib{
     .{ .name = "pipewire", .deps = &.{"sys"}, .c_libs = &.{"libpipewire-0.3"} },
     .{ .name = "audio", .deps = &.{ "sys", "formats", "pipewire" }, .c_from = "pipewire" },
     // L2 — GPU-backed subsystems
-    .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak" }, .vendored = &.{"sheenbidi"} },
+    .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak" }, .vendored = &.{"sheenbidi"}, .assets = &.{.test_fonts} },
     // Declarative UI (Compose-style): layout, state, interaction, widgets.
     // Vector graphics: SVG/Lottie documents (ThorVG's model) rendered by our GPU
     // path rasterizer.
-    .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_bin.comp", "vector_flatten.comp", "vector_measure.comp", "vector_stroke.comp", "vector_raster.comp" } },
-    .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
-    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container", "geom" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp", "thumb.comp", "fit.comp", "composite.comp", "wave_peaks.comp", "wave_draw.comp" } },
+    .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_bin.comp", "vector_flatten.comp", "vector_measure.comp", "vector_stroke.comp", "vector_raster.comp" }, .assets = &.{.test_vectors} },
+    .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" }, .assets = &.{.test_fonts} },
+    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container", "geom" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp", "thumb.comp", "fit.comp", "composite.comp", "wave_peaks.comp", "wave_draw.comp" }, .assets = &.{.test_media} },
     .{ .name = "capture", .deps = &.{ "sys", "gpu", "pipewire", "formats", "media" }, .c_from = "pipewire", .shaders = &.{"yuy2.comp"} },
-    .{ .name = "annotate", .deps = &.{ "sys", "gpu", "media", "vector" }, .c_from = "container" },
+    .{ .name = "annotate", .deps = &.{ "sys", "gpu", "media", "vector" }, .c_from = "container", .assets = &.{.test_media} },
     .{ .name = "ml", .deps = &.{"gpu"} },
     // Editing: a cut timeline (clips, edits, undo) — pure data, no GPU.
     .{ .name = "timeline", .deps = &.{} },
@@ -97,12 +105,12 @@ const libs = [_]Lib{
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
     .{ .name = "scene", .deps = &.{ "flex", "gpu", "geom" } },
     // L4 — runtime: orchestrates everything
-    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "platform", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" } },
+    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "platform", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" }, .assets = &.{.test_media} },
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
     // L6 — an app's window with panels, interface, toasts, drops (apps wire it).
     .{ .name = "shell", .deps = &.{ "runtime", "ui" } },
-    .{ .name = "rundash", .deps = &.{ "runtime", "ui", "shell", "runs", "sysmon" } },
-    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container", "shell" }, .c_from = "container" },
+    .{ .name = "rundash", .deps = &.{ "runtime", "ui", "shell", "runs", "sysmon" }, .assets = &.{ .fonts, .icons } },
+    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container", "shell" }, .c_from = "container", .assets = &.{ .test_media, .test_fonts, .fonts, .icons } },
 };
 
 pub fn build(b: *std.Build) void {
@@ -249,6 +257,8 @@ pub fn build(b: *std.Build) void {
     // suites that only run on request.
     const check_step = b.step("check", "Compile all tests and executables, run nothing");
 
+    const pix = b.createModule(.{ .root_source_file = b.path("tools/common/pix.zig"), .target = target, .optimize = optimize });
+    const assets: Assets = .{ .b = b, .test_media = test_media, .test_fonts = test_fonts, .icons = icons, .pix = pix };
     var c_mods = std.StringHashMap(*std.Build.Module).init(b.allocator);
     inline for (libs) |l| {
         const m = b.addModule(l.name, .{
@@ -297,19 +307,7 @@ pub fn build(b: *std.Build) void {
         if (l.c_from) |from| m.addImport("c", c_mods.get(from) orelse @panic("c_from: lib must come earlier"));
         mods.put(l.name, m) catch @panic("oom");
 
-        m.addImport("test_fonts", test_fonts);
-        m.addImport("test_media", test_media);
-        // UI assets every layer may use (the face, the Lucide icons).
-        m.addImport("fonts", test_fonts);
-        m.addImport("icons", icons);
-        m.addAnonymousImport("test_shapes_svg", .{ .root_source_file = b.path("tests/vector/shapes.svg") });
-        m.addAnonymousImport("test_strokes_svg", .{ .root_source_file = b.path("tests/vector/strokes.svg") });
-        m.addAnonymousImport("test_masks_svg", .{ .root_source_file = b.path("tests/vector/masks.svg") });
-        m.addAnonymousImport("test_blends_svg", .{ .root_source_file = b.path("tests/vector/blends.svg") });
-        m.addAnonymousImport("test_blends_nonsep_svg", .{ .root_source_file = b.path("tests/vector/blends_nonsep.svg") });
-        m.addAnonymousImport("test_icons20_svg", .{ .root_source_file = b.path("tests/vector/icons20.svg") });
-        m.addAnonymousImport("test_slide_lottie", .{ .root_source_file = b.path("tests/vector/slide.json") });
-        m.addAnonymousImport("test_spinner_lottie", .{ .root_source_file = b.path("app/player/assets/spinner.json") });
+        for (l.assets) |a| assets.add(m, a);
         const t = b.addTest(.{ .name = l.name, .root_module = m });
         // Suites that open windows (compositor) or play audio run only on request.
         const gui = comptime for ([_][]const u8{ "wl", "present", "audio" }) |g| {
@@ -322,24 +320,23 @@ pub fn build(b: *std.Build) void {
     // Every executable lists the libraries it may use and gets nothing else: a
     // tool that only declares `container` can't reach the GPU or Wayland — the
     // build proves the libraries are decoupled.
-    const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8 };
+    const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8, assets: []const Asset = &.{} };
     const exes = [_]Exe{
-        .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"} },
+        .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"}, .assets = &.{ .test_fonts, .test_media } },
         .{ .name = "nurnami-edit", .path = "app/editor/main.zig", .step = "edit", .desc = "Cut editor: zig build edit -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor" } },
-        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor" } },
-        .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"} },
-        .{ .name = "nurnami-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text", "sys" } },
-        .{ .name = "nurnami-ctl", .path = "tools/ctl/main.zig", .step = "ctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats", "sys" } },
+        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui", "vector", "timeline", "editor" }, .assets = &.{ .test_fonts, .icons } },
+        .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"}, .assets = &.{ .test_fonts, .test_media } },
+        .{ .name = "nurnami-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text", "sys" }, .assets = &.{ .test_fonts, .test_media, .pix } },
+        .{ .name = "nurnami-ctl", .path = "tools/ctl/main.zig", .step = "ctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats", "sys" }, .assets = &.{.pix} },
         .{ .name = "nurnami-probe", .path = "tools/probe/main.zig", .step = "probe", .desc = "What's in a media file (container only): zig build probe -- <file>", .deps = &.{ "container", "sys" } },
         .{ .name = "nurnami-record", .path = "tools/record/main.zig", .step = "record", .desc = "Record the screen + audio on the GPU: zig build record -- <out.mkv>", .deps = &.{ "sys", "dbus", "portal", "pipewire", "capture", "audio", "gpu", "media", "container" } },
         .{ .name = "nurnami-transcode", .path = "tools/transcode/main.zig", .step = "transcode", .desc = "GPU transcode (Vulkan decode→encode): zig build transcode -- <in> <out>", .deps = &.{ "container", "media", "gpu", "sys" } },
         .{ .name = "nurnami-eval", .path = "tools/eval/main.zig", .step = "eval", .desc = "Frame interpolation quality (PSNR vs dropped frames): zig build eval -- <file>", .deps = &.{ "media", "gpu", "sys" } },
-        .{ .name = "nurnami-guard", .path = "tools/guard/main.zig", .step = "guard", .desc = "Claude Code hooks: existing tests guarded, the suite green before stopping", .deps = &.{"runs"} },
+        .{ .name = "nurnami-guard", .path = "tools/guard/main.zig", .step = "guard", .desc = "Claude Code hooks: existing tests guarded, the suite green before stopping", .deps = &.{} },
         .{ .name = "nurnami-runs", .path = "app/runs/main.zig", .step = "runs", .desc = "The runs dashboard: everything nurnami-run supervises, live", .deps = &.{ "runtime", "rundash" } },
-        .{ .name = "nurnami-run", .path = "tools/run/main.zig", .step = "runner", .desc = "Run a command so it can't hang its caller (log, stall stacks, detach/wait/follow/show/list/kill/reap/retry)", .deps = &.{ "runs", "sysmon", "sched" } },
+        .{ .name = "nurnami-run", .path = "tools/run/main.zig", .step = "runner", .desc = "Run a command so it can't hang its caller (log, stall stacks, detach/wait/follow/show/list/kill/reap/retry)", .deps = &.{ "sys", "runs", "sysmon", "sched" } },
         .{ .name = "nurnami-remux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
     };
-    const pix = b.createModule(.{ .root_source_file = b.path("tools/common/pix.zig"), .target = target, .optimize = optimize });
     for (exes) |e| {
         const exe = b.addExecutable(.{
             .name = e.name,
@@ -351,10 +348,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         for (e.deps) |d| exe.root_module.addImport(d, mods.get(d) orelse @panic("unknown lib"));
-        exe.root_module.addImport("pix", pix);
-        exe.root_module.addImport("icons", icons);
-        exe.root_module.addImport("test_fonts", test_fonts);
-        exe.root_module.addImport("test_media", test_media);
+        for (e.assets) |a| assets.add(exe.root_module, a);
         check_step.dependOn(&exe.step);
         b.installArtifact(exe);
         const run = b.addRunArtifact(exe);
@@ -374,6 +368,37 @@ pub fn build(b: *std.Build) void {
         }
     }
 }
+
+/// The asset modules, added to a module by name (see `Asset`).
+const Assets = struct {
+    b: *std.Build,
+    test_media: *std.Build.Module,
+    test_fonts: *std.Build.Module,
+    icons: *std.Build.Module,
+    pix: *std.Build.Module,
+
+    fn add(a: Assets, m: *std.Build.Module, which: Asset) void {
+        switch (which) {
+            .test_media => m.addImport("test_media", a.test_media),
+            .test_fonts => m.addImport("test_fonts", a.test_fonts),
+            // The UI face: the pinned font tests use too.
+            .fonts => m.addImport("fonts", a.test_fonts),
+            .icons => m.addImport("icons", a.icons),
+            .pix => m.addImport("pix", a.pix),
+            .test_vectors => {
+                const b = a.b;
+                m.addAnonymousImport("test_shapes_svg", .{ .root_source_file = b.path("tests/vector/shapes.svg") });
+                m.addAnonymousImport("test_strokes_svg", .{ .root_source_file = b.path("tests/vector/strokes.svg") });
+                m.addAnonymousImport("test_masks_svg", .{ .root_source_file = b.path("tests/vector/masks.svg") });
+                m.addAnonymousImport("test_blends_svg", .{ .root_source_file = b.path("tests/vector/blends.svg") });
+                m.addAnonymousImport("test_blends_nonsep_svg", .{ .root_source_file = b.path("tests/vector/blends_nonsep.svg") });
+                m.addAnonymousImport("test_icons20_svg", .{ .root_source_file = b.path("tests/vector/icons20.svg") });
+                m.addAnonymousImport("test_slide_lottie", .{ .root_source_file = b.path("tests/vector/slide.json") });
+                m.addAnonymousImport("test_spinner_lottie", .{ .root_source_file = b.path("app/player/assets/spinner.json") });
+            },
+        }
+    }
+};
 
 /// Run wayland-scanner over pinned protocol XMLs: headers + glue C compiled into `m`.
 fn waylandProtocols(b: *std.Build, m: *std.Build.Module, xmls: []const []const u8) std.Build.LazyPath {

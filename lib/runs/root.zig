@@ -10,8 +10,10 @@
 //! the exit code) computed here, once, from the lines; the runner's summary and
 //! the dashboard only read it.
 const std = @import("std");
+const sys = @import("sys");
 const sysmon = @import("sysmon");
 const linux = std.os.linux;
+pub const cache = @import("cache.zig");
 
 /// The runs directory: $XDG_STATE_HOME/nurnami/runs (or ~/.local/state/…).
 pub fn dir(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
@@ -36,7 +38,27 @@ pub const Kind = enum {
 };
 
 /// lost: its supervisor is gone without an end (killed, crashed).
-pub const State = enum { queued, running, passed, failed, stalled, timed_out, lost };
+pub const State = enum {
+    queued,
+    running,
+    passed,
+    failed,
+    stalled,
+    timed_out,
+    lost,
+
+    /// What `--wait` / `--follow` exit with for a run in this state (`code`:
+    /// the one its end line gave) — the one mapping, here.
+    pub fn exitCode(s: State, code: ?u8) u8 {
+        return switch (s) {
+            .queued, .running => 124, // still going after the cap
+            .passed => 0,
+            .failed => if (code) |c| (if (c == 0) 1 else c) else 1,
+            .stalled, .timed_out => 124,
+            .lost => 125, // its supervisor died: nobody knows how it ended
+        };
+    }
+};
 
 /// What a run reserved (nurnami-run --needs): GPU memory and memory in MB,
 /// CPU in cores. Runs start only while the reservations fit the machine.
@@ -111,8 +133,13 @@ pub const Run = struct {
     admitted: bool = true,
     /// A pipeline's stage commands (empty: a single command).
     stages: std.ArrayList([]const u8) = .empty,
-    /// The nurnami-run process supervising it (from "== supervisor: N").
+    /// The nurnami-run process supervising it (from "== supervisor: N start
+    /// T": T its start time in clock ticks since boot, so a reused pid isn't
+    /// taken for it).
     supervisor: ?i32 = null,
+    supervisor_start: ?u64 = null,
+    /// The log file read (a rerun replaces it: then this run starts over).
+    inode: u64 = 0,
     /// The command's process (and group), from "== pid: N".
     pid: ?i32 = null,
     /// When the log last grew (monotonic ns, as seen by `update`).
@@ -138,15 +165,28 @@ pub const Run = struct {
     /// whose supervisor is gone without an end becomes `lost`.
     pub fn update(r: *Run) !bool {
         const any = try r.read_();
-        if (r.running()) {
-            // Its supervisor (or, in logs without one, its process group).
-            const who: ?i32 = if (r.supervisor) |sp| sp else if (r.pid) |pg| -pg else null;
-            if (who) |w| if (linux.errno(linux.kill(w, @enumFromInt(0))) == .SRCH) {
-                _ = try r.read_(); // its last words, if it wrote them as it went
-                if (r.running()) r.state = .lost;
-            };
+        if (r.running() and !r.supervised()) {
+            _ = try r.read_(); // its last words, if it wrote them as it went
+            if (r.running()) r.state = .lost;
         }
         return any;
+    }
+
+    /// Its supervisor is alive (the same process: pid and start time). A log
+    /// that names none yet counts as supervised.
+    pub fn supervised(r: *const Run) bool {
+        const sp = r.supervisor orelse return true;
+        const st = startTime(sp) orelse return false;
+        return if (r.supervisor_start) |want| st == want else true;
+    }
+
+    /// Forget everything read (the log was replaced by a rerun).
+    fn reset(r: *Run) void {
+        r.lines.deinit(r.gpa);
+        r.stages.deinit(r.gpa);
+        r.partial.deinit(r.gpa);
+        _ = r.arena.reset(.free_all);
+        r.* = .{ .gpa = r.gpa, .path = r.path, .arena = r.arena, .monitor = r.monitor };
     }
 
     fn read_(r: *Run) !bool {
@@ -156,6 +196,12 @@ pub const Run = struct {
         if (linux.errno(fd_r) != .SUCCESS) return false;
         const fd: i32 = @intCast(fd_r);
         defer _ = linux.close(fd);
+        // Replaced (a rerun of the same name) or truncated: start over.
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true, .SIZE = true }, &st)) == .SUCCESS) {
+            if ((r.inode != 0 and st.ino != r.inode) or st.size < r.read) r.reset();
+            r.inode = st.ino;
+        }
         var buf: [65536]u8 = undefined;
         var any = false;
         while (true) {
@@ -163,7 +209,7 @@ pub const Run = struct {
             if (linux.errno(n) != .SUCCESS or n == 0) break;
             r.read += n;
             any = true;
-            r.grew_at = monotonic();
+            r.grew_at = sys.time.realNs();
             for (buf[0..n]) |b| {
                 if (b == '\n') {
                     try r.addLine(r.partial.items);
@@ -212,7 +258,13 @@ pub const Run = struct {
                     if (r.command.len == 0) r.command = cmd;
                 };
                 if (std.mem.startsWith(u8, text, "== pid: ")) r.pid = std.fmt.parseInt(i32, text["== pid: ".len..], 10) catch null;
-                if (std.mem.startsWith(u8, text, "== supervisor: ")) r.supervisor = std.fmt.parseInt(i32, text["== supervisor: ".len..], 10) catch null;
+                if (std.mem.startsWith(u8, text, "== supervisor: ")) {
+                    var it = std.mem.tokenizeScalar(u8, text["== supervisor: ".len..], ' ');
+                    r.supervisor = std.fmt.parseInt(i32, it.next() orelse "", 10) catch null;
+                    if (it.next()) |w| if (std.mem.eql(u8, w, "start")) {
+                        r.supervisor_start = std.fmt.parseInt(u64, it.next() orelse "", 10) catch null;
+                    };
+                }
                 if (std.mem.startsWith(u8, text, "== needs: ")) {
                     r.needs = Needs.parse(text["== needs: ".len..]) catch .{};
                     r.admitted = false;
@@ -249,7 +301,7 @@ pub const Run = struct {
     /// Seconds since the log last grew (while running: how long it's been quiet).
     pub fn quiet(r: *const Run) f32 {
         if (r.grew_at == 0) return 0;
-        return @as(f32, @floatFromInt(monotonic() - r.grew_at)) / 1e9;
+        return @as(f32, @floatFromInt(sys.time.realNs() - r.grew_at)) / 1e9;
     }
 
     /// The last line that isn't the supervisor's: where the run is.
@@ -263,20 +315,35 @@ pub const Run = struct {
         return "";
     }
 
-    /// Sample the process group's use now (while running).
+    /// Sample its scope's use now (while running; a run without a scope —
+    /// queued, or an old log — has nothing to sample).
     pub fn sample(r: *Run) void {
-        const pid = r.pid orelse return;
+        const cg = r.cgroup orelse return;
         if (!r.running()) return;
         if (r.monitor == null) r.monitor = sysmon.Monitor.init();
-        r.usage = r.monitor.?.sample(pid);
+        r.usage = r.monitor.?.sample(cg);
         r.history.push(r.usage);
     }
 };
 
-fn monotonic() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+/// A process's start time (clock ticks since boot, /proc/<pid>/stat field 22);
+/// null: no such process.
+pub fn startTime(pid: i32) ?u64 {
+    var pb: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&pb, "/proc/{d}/stat", .{pid}, 0) catch return null;
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    var b: [1024]u8 = undefined;
+    const n = linux.read(fd, &b, b.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    const s = b[0..n];
+    const close = std.mem.lastIndexOfScalar(u8, s, ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, s[close + 1 ..], ' ');
+    var i: usize = 3; // the first field after ')' is field 3
+    while (it.next()) |tok| : (i += 1) if (i == 22) return std.fmt.parseInt(u64, tok, 10) catch null;
+    return null;
 }
 
 fn codeOf(end: []const u8) ?u8 {
@@ -301,8 +368,9 @@ pub fn classify(text: []const u8) Kind {
     // What the test runner, the compiler or the runtime call a failure — not any
     // line with "error" in it (tests print expected errors).
     // (zig build's "failed command:" heads any step's stderr, passing ones too.)
-    const fails = [_][]const u8{ "FAIL (", "panic:", "Segmentation fault", "leaked" };
-    for (fails) |f| if (std.mem.indexOf(u8, text, f) != null) return .failure;
+    if (std.mem.indexOf(u8, text, "FAIL (") != null or panicLine(text)) return .failure;
+    // The runtime's, the test runner's and the allocator's own words.
+    for ([_][]const u8{ "Segmentation fault at address", "leaked memory", " leaked: " }) |f| if (std.mem.indexOf(u8, text, f) != null) return .failure;
     if (compileError(text)) return .failure;
     if (std.mem.startsWith(u8, text, "error(") or std.mem.indexOf(u8, text, "] error(") != null) return .failure;
     if (totals(text)) |t| return if (t.failed > 0) .failure else .ok;
@@ -311,6 +379,15 @@ pub fn classify(text: []const u8) Kind {
     if (std.mem.endsWith(u8, text, "...OK") or std.mem.indexOf(u8, text, "tests passed") != null) return .ok;
     if (std.mem.indexOf(u8, text, ".zig:") != null and std.mem.indexOf(u8, text, ": 0x") != null) return .frame;
     return .output;
+}
+
+/// "panic: …" or "thread 123 panic: …" at the start of a line.
+fn panicLine(text: []const u8) bool {
+    if (std.mem.startsWith(u8, text, "panic: ")) return true;
+    if (!std.mem.startsWith(u8, text, "thread ")) return false;
+    var j: usize = "thread ".len;
+    while (j < text.len and std.ascii.isDigit(text[j])) j += 1;
+    return j > "thread ".len and std.mem.startsWith(u8, text[j..], " panic: ");
 }
 
 /// "path.zig:12:5: error: …" (a compiler diagnostic).
@@ -404,85 +481,79 @@ test "failures are what the runner and compiler call failures" {
     try std.testing.expectEqual(Kind.ok, classify("17 passed; 0 skipped; 0 failed."));
     try std.testing.expectEqual(Kind.detail, classify("5/18 a...expected 0, found 2000000000"));
     try std.testing.expectEqual(Kind.failure, classify("thread 1 panic: index out of bounds"));
+    try std.testing.expectEqual(Kind.failure, classify("1 tests leaked memory."));
+    try std.testing.expectEqual(Kind.failure, classify("Segmentation fault at address 0x0"));
+    // Lines that merely mention the words.
+    try std.testing.expectEqual(Kind.ok, classify("3/9 sys.test.leaked handles are reported...OK"));
+    try std.testing.expectEqual(Kind.output, classify("checking that panic: is printed"));
 }
 
-// ── the build cache ──
-
-/// Zig's build cache keeps every build it ever made (each a full debug binary):
-/// left alone it fills the disk. Before work starts, the oldest entries of
-/// `<cache>/o` are deleted until it's under `limit` (to ¾ of it, so this isn't
-/// every run); entries touched in the last hour are kept (a build may be using
-/// them). The limit: `NURNAMI_CACHE_LIMIT_GB` (default 20; 0 turns this off).
-pub const CacheTrim = struct { before: u64, after: u64, removed: usize };
-
-pub fn cacheLimit(env: *const std.process.Environ.Map) u64 {
-    const gb = if (env.get("NURNAMI_CACHE_LIMIT_GB")) |v| std.fmt.parseInt(u64, v, 10) catch 20 else 20;
-    return gb << 30;
+test "exit codes by state" {
+    try std.testing.expectEqual(@as(u8, 125), State.lost.exitCode(null));
+    try std.testing.expectEqual(@as(u8, 0), State.passed.exitCode(0));
+    try std.testing.expectEqual(@as(u8, 3), State.failed.exitCode(3));
+    try std.testing.expectEqual(@as(u8, 1), State.failed.exitCode(null));
+    try std.testing.expectEqual(@as(u8, 124), State.running.exitCode(null));
 }
 
-/// Trim `cache` (a `.zig-cache` directory) to `limit` bytes; null when it was
-/// already under (or absent, or the limit is 0).
-pub fn trimCache(gpa: std.mem.Allocator, io: std.Io, cache: []const u8, limit: u64) !?CacheTrim {
-    if (limit == 0) return null;
-    const o_path = try std.fs.path.join(gpa, &.{ cache, "o" });
-    defer gpa.free(o_path);
-    var o = std.Io.Dir.cwd().openDir(io, o_path, .{ .iterate = true }) catch return null;
-    defer o.close(io);
-    const Entry = struct { name: []u8, mtime: i96, size: u64 };
-    var entries: std.ArrayList(Entry) = .empty;
+test "a rerun replacing the log starts the run over" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const path = try std.fs.path.join(gpa, &.{ buf[0..n], "t.log" });
+    defer gpa.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.log", .data = "   0.00 == run: zig\n   0.10 x...FAIL (E)\n   0.20 == end: exited, code 1, 0.2 s, 0 stall(s)\n" });
+    var r = try Run.init(gpa, path);
+    defer r.deinit();
+    _ = try r.update();
+    try std.testing.expectEqual(State.failed, r.state);
+    // The rerun: a fresh file under the same name.
+    try tmp.dir.deleteFile(io, "t.log");
+    try tmp.dir.writeFile(io, .{ .sub_path = "t.log", .data = "   0.00 == run: zig\n" });
+    _ = try r.update();
+    try std.testing.expectEqual(State.running, r.state);
+    try std.testing.expectEqual(@as(u32, 0), r.failures);
+    try std.testing.expectEqual(@as(usize, 1), r.lines.items.len);
+}
+
+test "a supervisor is known by its pid and start time" {
+    const me = linux.getpid();
+    const st = startTime(me).?;
+    var r = try Run.init(std.testing.allocator, "/nonexistent");
+    defer r.deinit();
+    r.supervisor = me;
+    r.supervisor_start = st;
+    try std.testing.expect(r.supervised());
+    r.supervisor_start = st + 1; // the pid, reused by another process
+    try std.testing.expect(!r.supervised());
+}
+
+/// Keep the runs directory to the newest `keep` ended runs (their logs and
+/// saved arguments); running ones always stay.
+pub fn prune(gpa: std.mem.Allocator, io: std.Io, path: []const u8, keep: usize) !void {
+    const paths = try list(gpa, io, path);
     defer {
-        for (entries.items) |e| gpa.free(e.name);
-        entries.deinit(gpa);
+        for (paths) |p| gpa.free(p);
+        gpa.free(paths);
     }
-    var total: u64 = 0;
-    var it = o.iterate();
-    while (try it.next(io)) |e| {
-        if (e.kind != .directory) continue;
-        var sub = o.openDir(io, e.name, .{ .iterate = true }) catch continue;
-        defer sub.close(io);
-        var size: u64 = 0;
-        var newest: i96 = 0;
-        var walker = try sub.walk(gpa);
-        defer walker.deinit(io);
-        while (try walker.next(io)) |f| {
-            if (f.kind != .file) continue;
-            const st = sub.statFile(io, f.path, .{}) catch continue;
-            size += st.size;
-            newest = @max(newest, st.mtime.nanoseconds);
-        }
-        total += size;
-        try entries.append(gpa, .{ .name = try gpa.dupe(u8, e.name), .mtime = newest, .size = size });
+    var ended: usize = 0;
+    for (paths) |p| { // newest first
+        var r = try Run.init(gpa, p);
+        defer r.deinit();
+        _ = r.update() catch continue;
+        if (r.running()) continue;
+        ended += 1;
+        if (ended <= keep) continue;
+        std.Io.Dir.cwd().deleteFile(io, p) catch {};
+        const args = try std.fmt.allocPrint(gpa, "{s}.args", .{p});
+        defer gpa.free(args);
+        std.Io.Dir.cwd().deleteFile(io, args) catch {};
     }
-    if (total <= limit) return null;
-    std.mem.sort(Entry, entries.items, {}, struct {
-        fn f(_: void, a: Entry, b: Entry) bool {
-            return a.mtime < b.mtime;
-        }
-    }.f);
-    const target = limit / 4 * 3;
-    const recent = @as(i96, now_wall()) - std.time.ns_per_hour;
-    var left = total;
-    var removed: usize = 0;
-    for (entries.items) |e| {
-        if (left <= target) break;
-        if (e.mtime > recent) break; // the rest are newer still
-        o.deleteTree(io, e.name) catch continue;
-        left -= e.size;
-        removed += 1;
-    }
-    return .{ .before = total, .after = left, .removed = removed };
 }
 
-fn now_wall() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &ts);
-    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
-}
-
-test "cache limit from the environment" {
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try std.testing.expectEqual(@as(u64, 20 << 30), cacheLimit(&env));
-    try env.put("NURNAMI_CACHE_LIMIT_GB", "0");
-    try std.testing.expectEqual(@as(u64, 0), cacheLimit(&env));
+test {
+    _ = cache;
 }

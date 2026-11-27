@@ -1,18 +1,24 @@
-//! sysmon: what a group of processes uses — CPU, memory, threads, open files,
+//! sysmon: what a cgroup's processes use — CPU, memory, threads, open files,
 //! disk traffic, and the GPU (utilization, memory, video encode / decode).
 //!
-//! One `Monitor` per watched group; `sample(pgid)` measures every process in the
-//! group now and publishes one `Sample` (a value per `Metric`, rates computed
-//! against the previous sample); `History` keeps the recent ones. Sources:
+//! One `Monitor` per watched cgroup (a run's systemd scope: every process the
+//! run started, even ones that left its process group); `sample(cgroup)`
+//! measures it now and publishes one `Sample` (a value per `Metric`, rates
+//! computed against the previous sample); `History` keeps the recent ones.
+//! Sources:
 //!
-//!   * /proc/<pid>/stat, /fd, /io — CPU ticks, resident memory, threads, open
-//!     files, bytes read / written from storage;
+//!   * the cgroup's own accounting — memory.current (each page once, not RSS
+//!     summed over processes), cpu.stat usage_usec, cgroup.procs (its members);
+//!   * /proc/<pid>/stat, /fd, /io of the members — threads, open files, bytes
+//!     read / written from storage;
 //!   * NVML (libnvidia-ml, loaded at runtime when present) — per-process GPU
-//!     utilization (SM, memory controller, encoder, decoder) and GPU memory.
-//!     Without it the GPU metrics read 0 and `gpu_available` is false.
+//!     utilization (SM, memory controller, encoder, decoder) and GPU memory,
+//!     matched against the members. Without it the GPU metrics read 0 and
+//!     `gpu_available` is false.
 //!
 //! Metrics are data: consumers iterate `Metric` and format by `unit`.
 const std = @import("std");
+const sys = @import("sys");
 const linux = std.os.linux;
 
 pub const Metric = enum {
@@ -142,7 +148,7 @@ fn readFile(path: [*:0]const u8, buf: []u8) ?[]const u8 {
 }
 
 pub const Monitor = struct {
-    prev: ?struct { at: i64, ticks: u64, read: u64, written: u64 } = null,
+    prev: ?struct { at: i64, cpu_us: u64, read: u64, written: u64 } = null,
     gpu: ?*Nvml = null,
     gpu_available: bool = false,
     /// NVML's utilization samples since this time (µs) are new.
@@ -153,68 +159,94 @@ pub const Monitor = struct {
         return .{ .gpu = g, .gpu_available = g != null };
     }
 
-    /// Every process of group `pgid`, now.
-    pub fn sample(m: *Monitor, pgid: i32) Sample {
+    /// Every process of `cgroup` (its /sys/fs/cgroup directory), now.
+    pub fn sample(m: *Monitor, cgroup: []const u8) Sample {
         var s = Sample.initFill(0);
-        var pids: [512]i32 = undefined;
-        const g = groupScan(pgid, &pids);
-        s.set(.memory, @floatFromInt(g.rss));
+        var pids: [max_procs]i32 = undefined;
+        const g = members(cgroup, &pids);
+        s.set(.memory, @floatFromInt(cgroupValue(cgroup, "memory.current", "") orelse 0));
         s.set(.threads, @floatFromInt(g.threads));
         s.set(.processes, @floatFromInt(g.n));
         s.set(.open_files, @floatFromInt(g.fds));
-        const now = monotonic();
+        const cpu_us = cgroupValue(cgroup, "cpu.stat", "usage_usec ") orelse 0;
+        const now = sys.time.realNs();
         if (m.prev) |p| {
             const dt = @as(f64, @floatFromInt(now - p.at)) / 1e9;
             if (dt > 0) {
-                s.set(.cpu, @as(f64, @floatFromInt(g.ticks -| p.ticks)) / 100 / dt * 100);
+                s.set(.cpu, @as(f64, @floatFromInt(cpu_us -| p.cpu_us)) / 1e6 / dt * 100);
                 s.set(.disk_read, @as(f64, @floatFromInt(g.read -| p.read)) / dt);
                 s.set(.disk_write, @as(f64, @floatFromInt(g.written -| p.written)) / dt);
             }
         }
-        m.prev = .{ .at = now, .ticks = g.ticks, .read = g.read, .written = g.written };
-        if (m.gpu) |nv| nv.sample(pids[0..g.n], &s, &m.gpu_seen_us);
+        m.prev = .{ .at = now, .cpu_us = cpu_us, .read = g.read, .written = g.written };
+        if (m.gpu) |nv| nv.sample(pids[0..@min(g.n, pids.len)], &s, &m.gpu_seen_us);
         return s;
     }
 };
 
+/// The most memory the cgroup used at once (memory.peak), bytes.
+pub fn memoryPeak(cgroup: []const u8) ?u64 {
+    return cgroupValue(cgroup, "memory.peak", "");
+}
+
+/// Processes of a cgroup looked at, at most (more are counted, not inspected).
+pub const max_procs = 1024;
+
+/// A number in a cgroup file: the file's first number (`key` ""), or the one
+/// after `key` ("usage_usec ").
+fn cgroupValue(cgroup: []const u8, file: []const u8, key: []const u8) ?u64 {
+    var pb: [512]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&pb, "{s}/{s}", .{ cgroup, file }, 0) catch return null;
+    var b: [2048]u8 = undefined;
+    const t = readFile(path, &b) orelse return null;
+    const at = if (key.len == 0) 0 else (std.mem.indexOf(u8, t, key) orelse return null) + key.len;
+    var end = at;
+    while (end < t.len and std.ascii.isDigit(t[end])) end += 1;
+    return std.fmt.parseInt(u64, t[at..end], 10) catch null;
+}
+
 // ── /proc ──
 
-const Group = struct { n: usize = 0, ticks: u64 = 0, rss: u64 = 0, threads: u32 = 0, fds: u32 = 0, read: u64 = 0, written: u64 = 0 };
+const Group = struct { n: usize = 0, threads: u32 = 0, fds: u32 = 0, read: u64 = 0, written: u64 = 0 };
 
-fn groupScan(pgid: i32, pids: []i32) Group {
+/// The cgroup's members (cgroup.procs) and what /proc says of each.
+fn members(cgroup: []const u8, pids: []i32) Group {
     var g: Group = .{};
-    const fd_r = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(fd_r) != .SUCCESS) return g;
-    const fd: i32 = @intCast(fd_r);
+    var pb: [512]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&pb, "{s}/cgroup.procs", .{cgroup}, 0) catch return g;
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return g;
+    const fd: i32 = @intCast(r);
     defer _ = linux.close(fd);
-    var buf: [16384]u8 align(8) = undefined;
+    var buf: [4096]u8 = undefined;
+    var carry: usize = 0;
     while (true) {
-        const n = linux.getdents64(fd, &buf, buf.len);
-        if (linux.errno(n) != .SUCCESS or n == 0) break;
-        var off: usize = 0;
-        while (off < n) {
-            const d: *align(1) linux.dirent64 = @ptrCast(&buf[off]);
-            off += d.reclen;
-            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&d.name)), 0);
-            const pid = std.fmt.parseInt(i32, name, 10) catch continue;
-            var sb: [1024]u8 = undefined;
-            const st = statFields(readProc(pid, "stat", &sb) orelse continue) orelse continue;
-            if (st.pgrp != pgid) continue;
-            if (g.n < pids.len) pids[g.n] = pid;
-            g.n += 1;
-            g.ticks += st.ticks;
-            g.rss += st.rss_pages * 4096;
-            g.threads += st.threads;
-            g.fds += countFds(pid);
-            var ib: [1024]u8 = undefined;
-            if (readProc(pid, "io", &ib)) |io| {
-                g.read += field(io, "read_bytes: ");
-                g.written += field(io, "write_bytes: ");
-            }
-        }
+        const n = linux.read(fd, buf[carry..].ptr, buf.len - carry);
+        if (linux.errno(n) != .SUCCESS) break;
+        const have = carry + n;
+        var start: usize = 0;
+        for (buf[0..have], 0..) |ch, i| if (ch == '\n') {
+            if (std.fmt.parseInt(i32, buf[start..i], 10)) |pid| member(&g, pid, pids) else |_| {}
+            start = i + 1;
+        };
+        if (n == 0) break;
+        carry = have - start;
+        std.mem.copyForwards(u8, buf[0..carry], buf[start..have]);
     }
-    g.n = @min(g.n, pids.len);
     return g;
+}
+
+fn member(g: *Group, pid: i32, pids: []i32) void {
+    if (g.n < pids.len) pids[g.n] = pid;
+    g.n += 1;
+    var sb: [1024]u8 = undefined;
+    if (statFields(readProc(pid, "stat", &sb) orelse "")) |st| g.threads += st.threads;
+    g.fds += countFds(pid);
+    var ib: [1024]u8 = undefined;
+    if (readProc(pid, "io", &ib)) |io| {
+        g.read += field(io, "read_bytes: ");
+        g.written += field(io, "write_bytes: ");
+    }
 }
 
 fn readProc(pid: i32, what: []const u8, buf: []u8) ?[]const u8 {
@@ -271,12 +303,6 @@ fn statFields(s: []const u8) ?struct { pgrp: i32, ticks: u64, threads: u32, rss_
         f[i] = std.fmt.parseInt(u64, tok, 10) catch 0;
     }
     return .{ .pgrp = @intCast(f[5]), .ticks = f[14] + f[15], .threads = @intCast(f[20]), .rss_pages = f[24] };
-}
-
-fn monotonic() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
 // ── NVML (NVIDIA's management library), loaded when present ──
@@ -337,7 +363,7 @@ const Nvml = struct {
     fn sample(nv: *Nvml, pids: []const i32, s: *Sample, seen_us: *u64) void {
         var newest = seen_us.*;
         for (nv.devices[0..nv.count]) |dev| {
-            var samples: [256]ProcSample = undefined;
+            var samples: [max_procs]ProcSample = undefined;
             var n: u32 = samples.len;
             if (nv.utilization(dev, &samples, &n, seen_us.*) == 0) {
                 for (samples[0..n]) |x| if (mine(pids, x.pid)) {
@@ -348,8 +374,8 @@ const Nvml = struct {
                 };
             }
             // Memory: graphics and compute users (a process may be both).
-            var infos: [256]ProcInfo = undefined;
-            var seen: [256]u32 = undefined;
+            var infos: [max_procs]ProcInfo = undefined;
+            var seen: [max_procs]u32 = undefined;
             var ns: usize = 0;
             for ([_]@TypeOf(nv.graphics){ nv.graphics, nv.compute }) |f| {
                 var c: u32 = infos.len;
@@ -380,14 +406,26 @@ test "stat fields: group, ticks, threads, memory" {
     try std.testing.expectEqual(@as(u64, 300), f.rss_pages);
 }
 
-test "a group's sample: this process" {
+/// /sys/fs/cgroup/… of `pid` (caller frees).
+pub fn cgroupOf(gpa: std.mem.Allocator, pid: i32) ?[]u8 {
+    var b: [1024]u8 = undefined;
+    const t = readProc(pid, "cgroup", &b) orelse return null;
+    const at = std.mem.indexOf(u8, t, "0::") orelse return null;
+    const rel = std.mem.trimEnd(u8, t[at + 3 ..], "\n");
+    return std.fmt.allocPrint(gpa, "/sys/fs/cgroup{s}", .{rel}) catch null;
+}
+
+test "a cgroup's sample: this process's" {
+    const gpa = std.testing.allocator;
+    const cg = cgroupOf(gpa, linux.getpid()).?;
+    defer gpa.free(cg);
     var m = Monitor.init();
-    const pgid: i32 = @intCast(linux.getpgid(0));
-    _ = m.sample(pgid);
-    const s = m.sample(pgid);
+    _ = m.sample(cg);
+    const s = m.sample(cg);
     try std.testing.expect(s.get(.processes) >= 1);
     try std.testing.expect(s.get(.memory) > 0);
     try std.testing.expect(s.get(.open_files) >= 1);
+    try std.testing.expect(memoryPeak(cg).? >= @as(u64, @intFromFloat(s.get(.memory))) / 2);
 }
 
 test "units format" {
