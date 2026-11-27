@@ -2,43 +2,53 @@
 #extension GL_EXT_descriptor_heap : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_scalar_block_layout : require
-// Tracks stacked into one picture: each layer (a canvas-sized image of
-// premultiplied linear light, transparent where nothing plays) drawn bottom → top
-// with its transform — scaled and rotated about the canvas centre, offset (canvas
-// fractions), its look applied (exposure, contrast about mid-grey, saturation,
-// temperature — in linear light, unpremultiplied), faded — "over" the ones
-// below, on black.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Tracks stacked into one picture, seen through a view: each output pixel maps to
+// canvas coordinates (the view's centre and zoom), and each layer (a canvas-sized
+// image of premultiplied linear light, transparent where nothing plays) is drawn
+// bottom → top with its transform — scaled and rotated about the canvas centre,
+// offset (canvas fractions) —, its look (exposure, contrast about mid-grey,
+// saturation, temperature; linear light, unpremultiplied), faded, "over" the ones
+// below. Inside the canvas the base is black; outside it a dark backdrop, and the
+// layers there are dimmed (`outside`): the infinite canvas around the frame.
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(descriptor_heap) uniform texture2D frames[];
 layout(descriptor_heap) uniform sampler samplers[];
 layout(descriptor_heap) uniform writeonly image2D images[];
 struct Layer { uint tex; float x; float y; float scale; float cos_r; float sin_r; float opacity; float brightness; float contrast; float saturation; float temperature; };
-layout(push_constant, scalar) uniform Push { uvec2 size; uint dst; uint smp; uint count; Layer layers[5]; } p;
+layout(buffer_reference, scalar) readonly buffer Layers { Layer l[]; };
+layout(push_constant, scalar) uniform Push {
+    uint64_t layers; uvec2 size; uvec2 canvas; vec2 centre; float zoom; float outside; uint dst; uint smp; uint count;
+} p;
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(id, p.size))) return;
-    vec2 cs = vec2(p.size);
+    vec2 cs = vec2(p.canvas);
     vec2 c = cs * 0.5;
-    vec4 acc = vec4(0.0);
+    // This output pixel in canvas pixels.
+    vec2 at = (vec2(id) + 0.5 - vec2(p.size) * 0.5) / p.zoom + p.centre;
+    bool inside = all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, cs));
+    vec4 acc = inside ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.012, 0.012, 0.016, 1.0);
+    Layers ls = Layers(p.layers);
     for (uint i = 0u; i < p.count; i++) {
-        Layer l = p.layers[i];
-        // Where this output pixel comes from in the layer: undo offset, rotation,
-        // scale (about the centre).
-        vec2 q = vec2(id) + 0.5 - c - vec2(l.x, l.y) * cs;
+        Layer l = ls.l[i];
+        // Where `at` comes from in the layer: undo offset, rotation, scale.
+        vec2 q = at - c - vec2(l.x, l.y) * cs;
         q = vec2(l.cos_r * q.x + l.sin_r * q.y, -l.sin_r * q.x + l.cos_r * q.y) / l.scale + c;
         vec2 uv = q / cs;
         if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) continue;
         vec4 s = texture(sampler2D(frames[l.tex], samplers[p.smp]), uv);
         if (s.a > 0.0) {
-            vec3 c = s.rgb / s.a;
-            c *= exp2(l.brightness);
-            c = 0.18 * pow(max(c, vec3(0.0)) / 0.18, vec3(l.contrast));
-            float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
-            c = max(mix(vec3(y), c, l.saturation), vec3(0.0));
-            c *= vec3(1.0 + 0.25 * l.temperature, 1.0, 1.0 - 0.25 * l.temperature);
-            s = vec4(c * s.a, s.a);
+            vec3 col = s.rgb / s.a;
+            col *= exp2(l.brightness);
+            col = 0.18 * pow(max(col, vec3(0.0)) / 0.18, vec3(l.contrast));
+            float y = dot(col, vec3(0.2126, 0.7152, 0.0722));
+            col = max(mix(vec3(y), col, l.saturation), vec3(0.0));
+            col *= vec3(1.0 + 0.25 * l.temperature, 1.0, 1.0 - 0.25 * l.temperature);
+            s = vec4(col * s.a, s.a);
         }
-        s *= l.opacity;
+        s *= l.opacity * (inside ? 1.0 : p.outside);
         acc = s + acc * (1.0 - s.a);
     }
     imageStore(images[p.dst], ivec2(id), vec4(acc.rgb, 1.0));

@@ -223,6 +223,7 @@ fn programBar(u: *Ui, a: *App) void {
     u.textf(.{}, .{ .face = .title }, "{f}", .{Time{ .ns = head }});
     u.textf(M.init().margin(.{ .left = 8 }), .{ .color = u.theme.colors.on_surface_dim }, "/ {f}", .{Time{ .ns = s.project.duration() }});
     u.spacer(M.init().weighted(1));
+    if (w.iconButton(u, icons.maximize, tip(o, "Fit the frame (Shift+F)")).clicked) p.fitView();
     if (w.iconButton(u, if (a.loop) icons.repeat else icons.@"repeat-off", .{ .size = 30, .icon_size = 16, .tint = if (a.loop) u.theme.colors.primary else null, .tooltip = "Loop (Shift+L)" }).clicked) a.act(.toggle_loop);
 }
 
@@ -237,8 +238,19 @@ fn pictureArea(u: *Ui, a: *App) void {
     // topmost visible video clip there, as composited at the playhead — and
     // start moving it in the same press (no click first).
     const area_ptr: [2]f32 = .{ area.interaction.rect.x + area.interaction.pointer[0], area.interaction.rect.y + area.interaction.pointer[1] };
+    // The infinite canvas: the wheel zooms toward the pointer; dragging where no
+    // clip is pans the view.
+    if (area.interaction.scroll != 0) if (u.pointer) |ptr| a.player().zoomAt(ptr, if (area.interaction.scroll < 0) 1.2 else 1.0 / 1.2);
+    const panning = u.remember(?[2]f32, null);
+    if (panning.*) |last| {
+        if (area.interaction.pressed) {
+            a.player().pan(.{ area_ptr[0] - last[0], area_ptr[1] - last[1] });
+            panning.* = area_ptr;
+        } else panning.* = null;
+    }
     if (area.interaction.began) if (a.player().placement()) |place| {
         const hit = clipUnder(s, place, area_ptr);
+        if (hit == null and !u.mods.shift) panning.* = area_ptr;
         if (u.mods.shift) {
             if (hit) |h| a.act(.{ .edit = .{ .toggle_select = h } });
         } else {
@@ -754,6 +766,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         0xff50 => .{ .seek_to = 0 }, // Home
         0xff57 => .{ .seek_to = 0.9999 }, // End
         'L' => if (rep) null else .toggle_loop, // Shift+L
+        'F' => if (rep) null else .fit_view, // Shift+F
         'b' => if (rep) null else .{ .edit = .split },
         'i' => if (rep) null else .{ .edit = .trim_in },
         'o' => if (rep) null else .{ .edit = .trim_out },

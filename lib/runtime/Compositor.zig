@@ -6,7 +6,9 @@
 //! with a new frame, then stacks them (media.Composite) bottom → top with each
 //! clip's transform as of the frame shown — asked of the owner (`Transforms`), so
 //! a transform being dragged shows on the next vsync (`invalidate`), no decoding
-//! involved. The layer is letterboxed in its cell at the canvas's aspect.
+//! involved. The layer fills its cell: an infinite canvas — the project frame
+//! seen through a view (centre and zoom: fitted until zoomed or panned), what
+//! lies outside the frame dimmed around it.
 //!
 //! Only consistent sets are composited: while any lane is still landing a seek
 //! (its frame for the new position not drawn yet), the last composite stays on
@@ -21,6 +23,8 @@ const media = @import("media");
 const flex = @import("flex");
 const Video = @import("Video.zig");
 const vk = gpu.vk;
+
+const Held = struct { id: gpu.ImageId, image: *gpu.Image, storage: gpu.Heap.Index, sampled: gpu.Heap.Index };
 
 pub const Transforms = struct {
     ctx: *anyopaque,
@@ -40,9 +44,19 @@ transforms: Transforms,
 /// Recomposite on the next vsync even without new frames.
 dirty: bool = true,
 /// The last consistent composite (canvas-sized, linear premultiplied).
-held: ?struct { id: gpu.ImageId, image: *gpu.Image, storage: gpu.Heap.Index, sampled: gpu.Heap.Index } = null,
+held: ?Held = null,
+/// The cell the layer fills (its layout node).
 letterbox: flex.Node,
 fit: [4]f32 = .{ 0, 0, 0, 0 },
+/// The view: the canvas point at the centre, output pixels per canvas pixel;
+/// `fitted`: follow the cell (the whole frame, with a margin).
+view_centre: [2]f32 = .{ 0, 0 },
+view_zoom: f32 = 1,
+fitted: bool = true,
+/// The held image's size (it follows the output's).
+held_size: [2]u32 = .{ 0, 0 },
+/// Held images outgrown (freed with the compositor: a frame may still read them).
+retired: std.ArrayList(Held) = .empty,
 /// Called when the layer goes (its owner tears the lanes down).
 on_destroy: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque) void } = null,
 
@@ -86,27 +100,83 @@ pub fn invalidate(c: *Compositor) void {
     c.dirty = true;
 }
 
-/// Where the picture is, in the window's logical units (x, y, w, h).
+/// Output pixels per logical unit (the surface's scale).
+fn scale(c: *const Compositor) f32 {
+    return @as(f32, @floatFromInt(c.layer.surface.scale120)) / 120.0;
+}
+
+/// The output's size in pixels.
+fn outSize(c: *const Compositor) [2]f32 {
+    const k = c.scale();
+    return .{ @max(1, @round(c.fit[2] * k)), @max(1, @round(c.fit[3] * k)) };
+}
+
+/// Where the project frame is, in the window's logical units (x, y, w, h).
 pub fn placement(c: *const Compositor) ?[4]f32 {
     if (c.fit[2] < 1) return null;
     const r = c.letterbox.absolute();
-    return .{ r.x, r.y, r.w, r.h };
+    const k = c.scale();
+    const out = c.outSize();
+    const z = c.view_zoom / k; // logical units per canvas pixel
+    const cw = @as(f32, @floatFromInt(c.canvas[0]));
+    const ch = @as(f32, @floatFromInt(c.canvas[1]));
+    return .{ r.x + out[0] / k / 2 - c.view_centre[0] * z, r.y + out[1] / k / 2 - c.view_centre[1] * z, cw * z, ch * z };
 }
 
-/// Per tick: fit the picture into its cell (as Video does).
+/// Back to the whole frame, fitted.
+pub fn fitView(c: *Compositor) void {
+    c.fitted = true;
+    c.refit();
+}
+
+/// Zoom by `factor` keeping the canvas point under window point `at` (logical) put.
+pub fn zoomAt(c: *Compositor, at: [2]f32, factor: f32) void {
+    const pl = c.placement() orelse return;
+    const z0 = pl[2] / @as(f32, @floatFromInt(c.canvas[0])); // logical per canvas px
+    const p: [2]f32 = .{ (at[0] - pl[0]) / z0, (at[1] - pl[1]) / z0 }; // canvas point
+    const nz = std.math.clamp(c.view_zoom * factor, 0.02, 64);
+    // Keep p under `at`: centre moves so (p - centre)·zoom stays the same offset.
+    const f = c.view_zoom / nz;
+    c.view_centre = .{ p[0] + (c.view_centre[0] - p[0]) * f, p[1] + (c.view_centre[1] - p[1]) * f };
+    c.view_zoom = nz;
+    c.fitted = false;
+    c.dirty = true;
+}
+
+/// Pan by `d` logical units (the picture moves with the pointer).
+pub fn pan(c: *Compositor, d: [2]f32) void {
+    const k = c.scale();
+    c.view_centre = .{ c.view_centre[0] - d[0] * k / c.view_zoom, c.view_centre[1] - d[1] * k / c.view_zoom };
+    c.fitted = false;
+    c.dirty = true;
+}
+
+fn refit(c: *Compositor) void {
+    const out = c.outSize();
+    const cw = @as(f32, @floatFromInt(c.canvas[0]));
+    const ch = @as(f32, @floatFromInt(c.canvas[1]));
+    c.view_zoom = @min(out[0] / cw, out[1] / ch) * 0.94;
+    c.view_centre = .{ cw / 2, ch / 2 };
+    c.dirty = true;
+}
+
+/// Per tick: the layer fills its cell (as laid out last tick).
 pub fn update(c: *Compositor) void {
     const cell = c.letterbox.parentRect() orelse return;
     if (cell.w < 1 or cell.h < 1) return;
-    const fit = Video.fitBox(cell.w, cell.h, @as(f32, @floatFromInt(c.canvas[0])) / @as(f32, @floatFromInt(c.canvas[1])));
+    const fit: [4]f32 = .{ 0, 0, @round(cell.w), @round(cell.h) };
     if (std.meta.eql(fit, c.fit)) return;
-    c.letterbox.setStyle(.{ .absolute = true, .inset = .{ .left = fit[0], .top = fit[1] }, .width = .{ .points = fit[2] }, .height = .{ .points = fit[3] } });
+    c.letterbox.setStyle(.{ .absolute = true, .inset = .{ .left = 0, .top = 0 }, .width = .{ .points = fit[2] }, .height = .{ .points = fit[3] } });
     c.fit = fit;
+    if (c.fitted) c.refit();
     c.dirty = true;
 }
 
 fn extentFn(ctx: *anyopaque) ?vk.Extent2D {
     const c: *Compositor = @ptrCast(@alignCast(ctx));
-    return .{ .width = c.canvas[0], .height = c.canvas[1] };
+    if (c.fit[2] < 1) return null;
+    const o = c.outSize();
+    return .{ .width = @intFromFloat(o[0]), .height = @intFromFloat(o[1]) };
 }
 
 /// Every lane shows a frame for its stream's current position (none is landing a
@@ -143,8 +213,15 @@ fn planFn(ctx: *anyopaque, scanout_ns: i64) !?i64 {
 fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     const c: *Compositor = @ptrCast(@alignCast(ctx));
     const gctx = &d.device.ctx;
+    const size: [2]u32 = .{ d.extent.width, d.extent.height };
+    if (c.held != null and !std.meta.eql(c.held_size, size)) {
+        try c.retired.append(c.rt.gpa, c.held.?);
+        c.held = null;
+        c.dirty = true;
+    }
     if (c.held == null) {
-        const id = try gctx.resources.createImage(gctx, "compositor: held composite", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = c.canvas[0], .height = c.canvas[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+        c.held_size = size;
+        const id = try gctx.resources.createImage(gctx, "compositor: held composite", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = size[0], .height = size[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
         const img = gctx.resources.get(.image, id);
         img.initBarrier(d.cmd, gpu.Scope.compute_write);
         c.held = .{ .id = id, .image = img, .storage = try d.device.heap.image(gctx, .storage, img.handle, img.format), .sampled = try d.device.heap.image(gctx, .sampled, img.handle, img.format) };
@@ -160,7 +237,7 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     };
     gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
     d.device.heap.bind(d.cmd);
-    if (c.consistent()) {
+    if (c.consistent() or c.dirty) {
         var layers: [media.Composite.max_layers]media.Composite.Layer = undefined;
         var n: usize = 0;
         for (c.lanes.items, 0..) |v, i| if (v.last_drawn) |t| {
@@ -169,25 +246,29 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         };
         // (The held image's previous reader — the last draw's copy — comes first.)
         gpu.barrier(d.cmd, gpu.Scope.compute_sample, gpu.Scope.compute_write);
-        c.composite.record(d.cmd, &d.device.heap, layers[0..n], held.storage, c.canvas);
+        c.composite.record(gctx, d.cmd, &d.device.heap, layers[0..n], held.storage, size, .{ .canvas = c.canvas, .centre = c.view_centre, .zoom = c.view_zoom, .outside = 0.35 });
         gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
         c.dirty = false;
     }
     // The held composite onto the layer (one untransformed layer).
-    c.composite.record(d.cmd, &d.device.heap, &.{.{ .image = held.sampled }}, d.image_index, .{ d.extent.width, d.extent.height });
+    c.composite.record(gctx, d.cmd, &d.device.heap, &.{.{ .image = held.sampled }}, d.image_index, size, media.Composite.View.identity(size));
     // Described as the bottom lane's space (the mixers wrote linear light in it).
     if (c.lanes.items.len > 0) if (c.lanes.items[0].target) |t| c.layer.setSpace(t.space);
     return waits;
 }
 
+fn freeHeld(c: *Compositor, h: Held) void {
+    c.device.heap.release(h.storage);
+    c.device.heap.release(h.sampled);
+    c.device.ctx.resources.destroy(&c.device.ctx, .image, h.id);
+}
+
 fn destroyFn(ctx: *anyopaque) void {
     const c: *Compositor = @ptrCast(@alignCast(ctx));
     if (c.on_destroy) |cb| cb.f(cb.ctx);
-    if (c.held) |h| {
-        c.device.heap.release(h.storage);
-        c.device.heap.release(h.sampled);
-        c.device.ctx.resources.destroy(&c.device.ctx, .image, h.id);
-    }
+    if (c.held) |h| c.freeHeld(h);
+    for (c.retired.items) |h| c.freeHeld(h);
+    c.retired.deinit(c.rt.gpa);
     c.composite.deinit(&c.device.ctx);
     c.lanes.deinit(c.rt.gpa);
     c.letterbox.deinit();

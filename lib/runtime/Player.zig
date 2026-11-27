@@ -296,6 +296,18 @@ pub fn invalidate(p: *Player) void {
     if (p.comp) |c| c.invalidate();
 }
 
+/// A project's view of its canvas (an infinite canvas): zoom about a window
+/// point, pan by logical units, back to fitted. No-ops for a single file.
+pub fn zoomAt(p: *Player, at: [2]f32, factor: f32) void {
+    if (p.comp) |c| c.zoomAt(at, factor);
+}
+pub fn pan(p: *Player, d: [2]f32) void {
+    if (p.comp) |c| c.pan(d);
+}
+pub fn fitView(p: *Player) void {
+    if (p.comp) |c| c.fitView();
+}
+
 /// Where the picture is in the window (logical x, y, w, h).
 pub fn placement(p: *const Player) ?[4]f32 {
     if (p.comp) |c| return c.placement();

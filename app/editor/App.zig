@@ -32,6 +32,8 @@ pub const Action = union(enum) {
     /// Timeline fraction.
     seek_to: f32,
     toggle_loop,
+    /// The program monitor back to the whole frame.
+    fit_view,
     /// Timeline zoom: ×factor about the playhead; 0 = fit the project.
     zoom: f32,
     edit: editor.ProjectSession.Op,
@@ -208,6 +210,7 @@ fn actOrFail(a: *App, action: Action) !void {
         },
         .seek_by_s => |s| try p.seek(p.position() + @as(i64, @intFromFloat(s * std.time.ns_per_s)), .exact),
         .seek_to => |f| try p.seek(@intFromFloat(std.math.clamp(f, 0, 1) * @as(f32, @floatFromInt(p.duration()))), .exact),
+        .fit_view => a.player().fitView(),
         .toggle_loop => {
             a.loop = !a.loop;
             try p.setLooping(a.loop);
