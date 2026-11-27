@@ -298,7 +298,7 @@ fn pictureArea(u: *Ui, a: *App) void {
     // Clip canvas pixels → window: the compositor's own maps (clip, camera,
     // monitor placement), so handles and hit tests sit exactly on the picture.
     const shape0 = s.project.sources.items[c.source].shape;
-    const box0 = s.clipBox(c.source, .{});
+    const box0 = s.clipBox(s.shownSource(c), .{});
     const to_win = s.windowFromScene(pl).mul(s.clipMatrix(xf));
     var pts: [4][2]f32 = undefined;
     for ([_][2]f32{ .{ box0[0], box0[1] }, .{ box0[0] + box0[2], box0[1] }, .{ box0[0] + box0[2], box0[1] + box0[3] }, .{ box0[0], box0[1] + box0[3] } }, &pts) |q, *o| o.* = to_win.apply(q);
@@ -442,31 +442,50 @@ fn pictureArea(u: *Ui, a: *App) void {
         }
     }
     hb.end();
+    // A title being typed: in place — the title itself shows the words as
+    // they're typed; a caret on it; Enter (or a click elsewhere) keeps them,
+    // Escape puts them back.
+    var caret: ?[2][2]f32 = null;
     if (a.title_edit) |*te| if (te.clip == id) {
-        // Over the title's box (at least wide enough to type in).
-        var lo: [2]f32 = .{ pts[0][0], pts[0][1] };
+        var lo: [2]f32 = pts[0];
         var hi = lo;
         for (pts) |q| {
             lo = .{ @min(lo[0], q[0]), @min(lo[1], q[1]) };
             hi = .{ @max(hi[0], q[0]), @max(hi[1], q[1]) };
         }
-        const fw = @max(240, hi[0] - lo[0]);
-        const cx = (lo[0] + hi[0]) / 2;
-        const cy = (lo[1] + hi[1]) / 2;
-        const box = u.box(M.init().floatingOver().offsetBy(cx - fw / 2 - origin.x, cy - 18 - origin.y).width(fw).rounded(8).background(.{ 0.1, 0.1, 0.11, 1 }).shadow(6), .{});
-        const r = w.textField(u, M.init().fillMaxWidth(), &te.buf, "Words");
+        const box = u.box(M.init().floatingOver().offsetBy(lo[0] - origin.x, lo[1] - origin.y).size(@max(8, hi[0] - lo[0]), @max(8, hi[1] - lo[1])).textInput().withCursor(.text), .{});
+        const focused = box.interaction.focused;
+        var submitted = false;
+        var changed = false;
+        if (focused) for (u.textKeys()) |tk| {
+            if (tk.keysym == 0xff0d) submitted = true else if (te.buf.key(tk)) changed = true;
+        };
         box.end();
+        if (changed) s.previewText(id, te.buf.text()) catch {};
         te.frames += 1;
         const esc = for (u.keys()) |key| {
             if (key.keysym == 0xff1b) break true;
         } else false;
         const src = s.project.sources.items[c.source];
         if (esc) {
+            s.previewText(null, "") catch {};
             a.title_edit = null;
-        } else if (r.submitted or (te.frames > 2 and !r.interaction.focused)) {
+        } else if (submitted or (te.frames > 2 and !focused)) {
             if (te.buf.len > 0 and !std.mem.eql(u8, te.buf.text(), src.path))
-                a.act(.{ .edit = .{ .set_text = .{ .clip = id, .words = te.buf.text(), .style = src.text.? } } });
+                a.act(.{ .edit = .{ .set_text = .{ .clip = id, .words = te.buf.text(), .style = src.text.? } } })
+            else
+                s.previewText(null, "") catch {};
             a.title_edit = null;
+        } else {
+            // The caret: across the words' box, where the cursor is (by its share
+            // of the text), blinking.
+            u.animating = true;
+            if (@mod(@divTrunc(u.now, 530 * std.time.ns_per_ms), 2) == 0) {
+                const f: f32 = if (te.buf.len == 0) 0 else @as(f32, @floatFromInt(te.buf.cursor)) / @as(f32, @floatFromInt(te.buf.len));
+                const top: [2]f32 = .{ pts[0][0] + (pts[1][0] - pts[0][0]) * f, pts[0][1] + (pts[1][1] - pts[0][1]) * f };
+                const bot: [2]f32 = .{ pts[3][0] + (pts[2][0] - pts[3][0]) * f, pts[3][1] + (pts[2][1] - pts[3][1]) * f };
+                caret = .{ top, bot };
+            }
         }
     };
     const Outline = struct {
@@ -474,6 +493,7 @@ fn pictureArea(u: *Ui, a: *App) void {
         knob: [2]f32,
         top_mid: [2]f32,
         sides: ?[4][2]f32,
+        caret: ?[2][2]f32,
         fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
             _ = r;
             const o: *const @This() = @ptrCast(@alignCast(ctx));
@@ -487,10 +507,11 @@ fn pictureArea(u: *Ui, a: *App) void {
             for (o.pts) |q| p.rect(.{ .x = q[0] - 6, .y = q[1] - 6, .w = 12, .h = 12 }, col, 3);
             p.rect(.{ .x = o.knob[0] - 7, .y = o.knob[1] - 7, .w = 14, .h = 14 }, col, 7);
             if (o.sides) |sd| for (sd) |q| p.rect(.{ .x = q[0] - 5, .y = q[1] - 5, .w = 10, .h = 10 }, col, 2);
+            if (o.caret) |cr| p.line(cr[0][0], cr[0][1], cr[1][0], cr[1][1], 2, .{ 0.98, 0.56, 0.12, 1 });
         }
     };
     const ol = u.frameAllocator().create(Outline) catch return;
-    ol.* = .{ .pts = pts, .knob = knob, .top_mid = top_mid, .sides = if (shape0 != null) sides else null };
+    ol.* = .{ .pts = pts, .knob = knob, .top_mid = top_mid, .sides = if (shape0 != null) sides else null, .caret = caret };
     _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = ol, .draw = Outline.draw });
 }
 

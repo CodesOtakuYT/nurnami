@@ -166,6 +166,8 @@ export_path: ?[]u8 = null,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
+/// A title being typed: its words as they are so far (drawn so until committed).
+live_text: ?struct { clip: Project.ClipId, source: Project.SourceId } = null,
 /// A shape's look while a slider is dragged (drawn so until committed).
 live_style: ?struct { clip: Project.ClipId, style: Project.ShapeStyle } = null,
 /// The camera being dragged (likewise).
@@ -426,6 +428,28 @@ pub fn attach(s: *ProjectSession) void {
 }
 
 /// Show `xf` for `clip` now (a drag in progress), or stop (null).
+/// A title shown with `words` while they're typed (null clip: as it is). Each
+/// distinct text is a source (reused when typed again); the committed one is
+/// what `set_text` keeps.
+pub fn previewText(s: *ProjectSession, clip: ?Project.ClipId, words: []const u8) !void {
+    const id = clip orelse {
+        s.live_text = null;
+        s.player.invalidate();
+        return;
+    };
+    const c = s.project.clip(id) orelse return;
+    const style = s.project.sources.items[c.source].text orelse return;
+    if (words.len == 0) return;
+    s.live_text = .{ .clip = id, .source = try s.textSource(words, style) };
+    s.player.invalidate();
+}
+
+/// The source a clip shows now (a title being typed: its words so far).
+pub fn shownSource(s: *const ProjectSession, c: Project.Clip) Project.SourceId {
+    if (s.live_text) |l| if (l.clip == c.id) return l.source;
+    return c.source;
+}
+
 /// A shape shown with `style` while it's being adjusted (null: as it is).
 pub fn previewStyle(s: *ProjectSession, clip: ?Project.ClipId, style: Project.ShapeStyle) void {
     s.live_style = if (clip) |c| .{ .clip = c, .style = style } else null;
@@ -591,7 +615,7 @@ fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
     const tl = if (total > 0) @mod(t, total) else t;
     const tr = &s.project.tracks.items[s.lanes.items[lane].track];
     const i = tr.clipAt(tl) orelse return null;
-    const src = tr.clips.items[i].source;
+    const src = s.shownSource(tr.clips.items[i]);
     if (s.project.sources.items[src].shape != null) return s.vectors.image(lane);
     if (!s.isText(src)) return null;
     return s.texts.image(src);
@@ -601,7 +625,7 @@ fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
 fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
     for (s.project.tracks.items) |*t| if (t.kind == .video) for (t.clips.items) |c| if (s.isText(c.source)) {
-        try s.texts.ensure(p.ctx, p.heap, p.rec, p.cmd, &s.project, c.source);
+        try s.texts.ensure(p.ctx, p.heap, p.rec, p.cmd, &s.project, s.shownSource(c));
     };
     // Shapes on screen now: drawn for this output (as vectors).
     const sc = s.scene();
@@ -1315,6 +1339,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.player.invalidate();
         },
         .set_text => |x| {
+            s.live_text = null;
             const src = try s.textSource(x.words, x.style);
             p.apply(.{ .set_text = .{ .clip = x.clip, .source = src } }) catch |e| return s.refused(e);
             s.player.invalidate();
