@@ -168,6 +168,7 @@ pub fn smartRender(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, in_pat
     var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
 
+    var last_dts: ?i64 = null;
     var seg: Segment = .{
         .ctx = ctx,
         .gpa = gpa,
@@ -182,7 +183,9 @@ pub fn smartRender(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, in_pat
         .tb = tb,
         .framerate = src.fmt.streams[vi].*.avg_frame_rate,
         .codec = codec,
-        .o = &o,
+        .overlay = o.overlay,
+        .qp = o.qp,
+        .last_dts = &last_dts,
         .stats = &stats,
         .framing = &frm,
     };
@@ -212,6 +215,7 @@ pub fn smartRender(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, in_pat
                 try prepend(pkt, frm.param_sets);
                 seg.restore_params = false;
             }
+            monotonic(pkt, &last_dts);
             try mux.write(v_out, pkt);
             stats.packets_copied += 1;
         } else {
@@ -230,8 +234,18 @@ pub fn smartRender(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, in_pat
     return stats;
 }
 
+/// Keep a stream's dts strictly increasing (never past pts): splices can tie.
+pub fn monotonic(pkt: *c.AVPacket, last: *?i64) void {
+    if (pkt.dts == c.AV_NOPTS_VALUE) return; // the muxer derives it
+    if (last.*) |l| if (pkt.dts <= l) {
+        pkt.dts = l + 1;
+    };
+    if (pkt.pts != c.AV_NOPTS_VALUE and pkt.dts > pkt.pts) pkt.pts = pkt.dts;
+    last.* = pkt.dts;
+}
+
 /// Replace a packet's payload, keeping its timestamps and flags.
-fn replaceData(pkt: *c.AVPacket, data: []const u8) !void {
+pub fn replaceData(pkt: *c.AVPacket, data: []const u8) !void {
     const tmp: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
     defer {
         var x: [*c]c.AVPacket = tmp;
@@ -244,7 +258,7 @@ fn replaceData(pkt: *c.AVPacket, data: []const u8) !void {
     c.av_packet_move_ref(pkt, tmp);
 }
 
-fn prepend(pkt: *c.AVPacket, head: []const u8) !void {
+pub fn prepend(pkt: *c.AVPacket, head: []const u8) !void {
     const gpa = std.heap.c_allocator;
     const both = try gpa.alloc(u8, head.len + @as(usize, @intCast(pkt.size)));
     defer gpa.free(both);
@@ -253,8 +267,9 @@ fn prepend(pkt: *c.AVPacket, head: []const u8) !void {
     try replaceData(pkt, both);
 }
 
-/// One re-encoded run: its encoder and the RGBA frames in flight.
-const Segment = struct {
+/// One re-encoded run: its encoder and the RGBA frames in flight (shared with
+/// media.cut, which re-encodes the GOPs at its cuts).
+pub const Segment = struct {
     ctx: *const gpu.Context,
     gpa: std.mem.Allocator,
     dev: *Device,
@@ -268,7 +283,8 @@ const Segment = struct {
     tb: c.AVRational,
     framerate: c.AVRational,
     codec: Encoder.Codec,
-    o: *const Options,
+    overlay: ?Overlay,
+    qp: ?u8,
     stats: *Stats,
     framing: *const nal.Framing,
     enc: ?*Encoder = null,
@@ -276,12 +292,19 @@ const Segment = struct {
     restore_params: bool = false,
     /// dts = pts − reorder (the source's delay at the run's first keyframe).
     reorder: i64 = 0,
+    /// Only frames shown in [keep[0], keep[1]) (source ns) are encoded (cut: the
+    /// rest of an edge GOP is decoded for reference only).
+    keep: ?[2]i64 = null,
+    /// Added to output timestamps (stream time base): the run's place in the output.
+    shift: i64 = 0,
+    /// Output dts never goes back (the mux needs it increasing): the last written.
+    last_dts: *?i64,
     images: [ring]?Slot = @splat(null),
     next: usize = 0,
 
     const Slot = struct { id: gpu.ImageId, image: *const gpu.Image, storage: gpu.Heap.Index, done: u64, size: [2]u32 };
 
-    fn start(s: *Segment, reorder: i64) !void {
+    pub fn start(s: *Segment, reorder: i64) !void {
         s.reorder = reorder;
         s.dec.reset();
         s.enc = try Encoder.open(s.gpa, s.dev, .{
@@ -290,7 +313,7 @@ const Segment = struct {
             .height = @intCast(s.params.height),
             .time_base = s.tb,
             .framerate = s.framerate,
-            .qp = s.o.qp,
+            .qp = s.qp,
             // One run = one GOP structure: an IDR first, then P-frames only.
             .gop = std.math.maxInt(u31),
             .b_frames = 0,
@@ -303,7 +326,7 @@ const Segment = struct {
         });
     }
 
-    fn finish(s: *Segment) !void {
+    pub fn finish(s: *Segment) !void {
         try s.dec.send(null);
         try s.drain();
         const enc = s.enc.?;
@@ -316,7 +339,7 @@ const Segment = struct {
     }
 
     /// Every frame the decoder has ready: convert, draw, encode.
-    fn drain(s: *Segment) !void {
+    pub fn drain(s: *Segment) !void {
         while (try s.dec.receive()) |f| {
             defer s.dec.release(f);
             try s.frame(f);
@@ -326,6 +349,11 @@ const Segment = struct {
 
     fn frame(s: *Segment, f: Decoder.Frame) !void {
         const enc = s.enc.?;
+        if (s.keep) |k| {
+            const raw = if (f.av.pts != c.AV_NOPTS_VALUE) f.av.pts else f.av.best_effort_timestamp;
+            const t = c.av_rescale_q(raw, s.tb, container.Demux.ns_base);
+            if (t < k[0] or t >= k[1]) return; // reference only
+        }
         const slot = try s.slotFor(f);
         // The encoder must be done reading this image (the ring's previous use).
         try enc.timeline().wait(s.ctx, slot.done);
@@ -334,15 +362,15 @@ const Segment = struct {
         const sync = try s.conv.record(cmd, s.heap, f, slot.storage);
         const raw = if (f.av.pts != c.AV_NOPTS_VALUE) f.av.pts else f.av.best_effort_timestamp;
         const pts_ns = c.av_rescale_q(raw, s.tb, container.Demux.ns_base);
-        if (s.o.overlay.drawnIn(s.o.overlay.ctx, pts_ns, pts_ns)) {
+        if (s.overlay) |ov| if (ov.drawnIn(ov.ctx, pts_ns, pts_ns)) {
             const rw: gpu.Scope = .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_storage_read = true, .shader_storage_write = true } };
             gpu.barrier(cmd, gpu.Scope.compute_write, rw);
-            try s.o.overlay.record(s.o.overlay.ctx, s.rec, cmd, slot.storage, slot.size, pts_ns);
-        }
+            try ov.record(ov.ctx, s.rec, cmd, slot.storage, slot.size, pts_ns);
+        };
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
         const value = try s.rec.submit(s.ctx, &.{sync.wait}, &.{sync.signal});
         s.conv.submitted(f);
-        slot.done = try enc.encodeImage(slot.image, .{ .semaphore = s.rec.timeline.semaphore, .value = value, .stage_mask = .{ .compute_shader = true }, .device_index = 0 }, raw);
+        slot.done = try enc.encodeImage(slot.image, .{ .semaphore = s.rec.timeline.semaphore, .value = value, .stage_mask = .{ .compute_shader = true }, .device_index = 0 }, raw + s.shift);
         s.stats.frames_encoded += 1;
     }
 
@@ -356,6 +384,7 @@ const Segment = struct {
         while (try enc.receive(pkt)) {
             defer c.av_packet_unref(pkt);
             pkt.dts = pkt.pts - s.reorder;
+            monotonic(pkt, s.last_dts);
             // Annex B → the stream's framing.
             const framed = try nal.toFraming(s.gpa, pkt.data[0..@intCast(pkt.size)], s.framing.length_size);
             defer s.gpa.free(framed);
@@ -390,7 +419,7 @@ const Segment = struct {
         s.images[i] = null;
     }
 
-    fn freeRing(s: *Segment) void {
+    pub fn freeRing(s: *Segment) void {
         // The encoders are closed (they wait for their GPU work); our recorder's
         // submissions finish before its deinit, which runs after this — wait here.
         if (s.rec.open == null) {

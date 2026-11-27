@@ -1,0 +1,339 @@
+//! Cut export: spans of source files, end to end, into one file — copying every
+//! packet it can and re-encoding only where a cut falls inside a GOP.
+//!
+//! Per span [in, out) of a source (presentation ns), each GOP is one of:
+//! - skip: no frame of it is shown in the span;
+//! - copy: every frame is — its packets go out as they are, timestamps shifted to
+//!   the span's place in the output;
+//! - re: some are — decoded, and the frames in the span encoded (a closed GOP: IDR
+//!   first, no B-frames; media.smart_render's Segment);
+//! - ref: decoded only, for the references of the open GOP after it.
+//! Open GOPs (leading pictures referencing the previous GOP) follow smart render's
+//! rules: a copied open GOP needs its predecessor copied too, else it's re-encoded,
+//! and a re-encoded open GOP decodes its predecessor (re-encoding it if it shows in
+//! the span, else as ref). Audio packets shown in the span are copied, shifted.
+//!
+//! Every span's source must match the first one's codec, size and time bases (no
+//! scaling or conversion here); the output carries the first's stream parameters,
+//! with each span's parameter sets in band at its start (MKV).
+const std = @import("std");
+const c = @import("c");
+const gpu = @import("gpu");
+const container = @import("container");
+const Device = @import("Device.zig");
+const Decoder = @import("Decoder.zig");
+const Encoder = @import("Encoder.zig");
+const Converter = @import("Converter.zig");
+const nal = @import("nal.zig");
+const sr = @import("smart_render.zig");
+
+pub const Span = struct {
+    path: []const u8,
+    /// Source presentation ns, [in, out).
+    in: i64,
+    out: i64,
+};
+
+pub const Options = struct {
+    /// Spans done of `total`.
+    progress: ?sr.Progress = null,
+    qp: ?u8 = null,
+};
+
+pub const Stats = sr.Stats;
+
+const Role = enum { skip, copy, re, ref };
+
+const Gop = struct {
+    kf_pts: i64,
+    min_pts: i64,
+    max_pts: i64,
+    reorder: i64,
+    open: bool,
+};
+
+pub fn render(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, spans: []const Span, out_path: []const u8, o: Options) !Stats {
+    if (spans.len == 0) return error.NothingToExport;
+    var stats: Stats = .{};
+    const ctx = dev.ctx;
+
+    // The output's streams: the first source's video and best audio.
+    const first = try container.Demux.open(gpa, spans[0].path);
+    defer first.close();
+    const vi0 = first.best(.video) orelse return error.NoVideo;
+    const ai0 = first.best(.audio);
+    const vst0 = first.stream(vi0);
+    const codec: Encoder.Codec = switch (vst0.params.codec_id) {
+        c.AV_CODEC_ID_H264 => .h264,
+        c.AV_CODEC_ID_HEVC => .hevc,
+        else => return error.UnsupportedCodec,
+    };
+    const mux = try container.Mux.create(gpa, out_path);
+    defer mux.destroy();
+    const v_out = try mux.addStream(vst0.params, vst0.time_base);
+    const a_out: ?u32 = if (ai0) |ai| try mux.addStream(first.stream(ai).params, first.stream(ai).time_base) else null;
+    try mux.begin();
+
+    var conv = Converter.init(gpa, ctx);
+    defer conv.deinit();
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var last_v: ?i64 = null;
+    var last_a: ?i64 = null;
+    const pkt: *c.AVPacket = c.av_packet_alloc().?;
+    defer {
+        var x: [*c]c.AVPacket = pkt;
+        c.av_packet_free(&x);
+    }
+
+    // GOP table, kept while consecutive spans share a source.
+    var gops: std.ArrayList(Gop) = .empty;
+    defer gops.deinit(gpa);
+    var gops_of: ?[]const u8 = null;
+
+    var at_ns: i64 = 0; // the span's start in the output
+    for (spans, 0..) |sp, n| {
+        if (sp.out <= sp.in) return error.EmptySpan;
+        const src = try container.Demux.open(gpa, sp.path);
+        defer src.close();
+        const vi = src.best(.video) orelse return error.NoVideo;
+        const vst = src.stream(vi);
+        if (vst.params.codec_id != vst0.params.codec_id or vst.params.width != vst0.params.width or vst.params.height != vst0.params.height or c.av_cmp_q(vst.time_base, vst0.time_base) != 0) return error.IncompatibleSources;
+        const ai = src.best(.audio);
+        if ((ai == null) != (ai0 == null)) return error.IncompatibleSources;
+        if (ai) |x| {
+            const a = src.stream(x);
+            const a0 = first.stream(ai0.?);
+            if (a.params.codec_id != a0.params.codec_id or c.av_cmp_q(a.time_base, a0.time_base) != 0) return error.IncompatibleSources;
+        }
+        const vtb = vst.time_base;
+        const ns = container.Demux.ns_base;
+
+        if (gops_of == null or !std.mem.eql(u8, gops_of.?, sp.path)) {
+            try scan(gpa, sp.path, &gops);
+            gops_of = sp.path;
+        }
+        const roles = try gpa.alloc(Role, gops.items.len);
+        defer gpa.free(roles);
+        for (gops.items, roles) |g, *r| {
+            const lo = c.av_rescale_q(g.min_pts, vtb, ns);
+            const hi = c.av_rescale_q(g.max_pts, vtb, ns);
+            r.* = if (hi < sp.in or lo >= sp.out) .skip else if (lo >= sp.in and hi < sp.out) .copy else .re;
+        }
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (0..roles.len) |i| {
+                const open = gops.items[i].open;
+                // A copied open GOP needs its predecessor copied.
+                if (roles[i] == .copy and open and (i == 0 or roles[i - 1] != .copy)) {
+                    roles[i] = .re;
+                    changed = true;
+                }
+                // A re-encoded open GOP decodes its predecessor: re-encode it if
+                // it's copied (its frames show), else decode it for reference.
+                if (roles[i] == .re and open and i > 0) switch (roles[i - 1]) {
+                    .copy => {
+                        roles[i - 1] = .re;
+                        changed = true;
+                    },
+                    .skip => {
+                        roles[i - 1] = .ref;
+                        changed = true;
+                    },
+                    .re, .ref => {},
+                };
+            }
+        }
+        var first_needed: ?usize = null;
+        var last_needed: usize = 0;
+        for (roles, 0..) |r, i| if (r != .skip) {
+            if (first_needed == null) first_needed = i;
+            last_needed = i;
+            switch (r) {
+                .copy => stats.gops += 1,
+                .re => {
+                    stats.gops += 1;
+                    stats.reencoded_gops += 1;
+                },
+                else => {},
+            }
+        };
+        const fi = first_needed orelse return error.EmptySpan;
+
+        const shift_ns = at_ns - sp.in;
+        const v_shift = c.av_rescale_q(shift_ns, ns, vtb);
+        const a_shift: i64 = if (ai) |x| c.av_rescale_q(shift_ns, ns, src.stream(x).time_base) else 0;
+
+        var frm = try nal.framing(gpa, if (codec == .h264) .h264 else .hevc, if (vst.params.extradata) |e| e[0..@intCast(vst.params.extradata_size)] else &.{});
+        defer frm.deinit(gpa);
+        const dec = try Decoder.open(gpa, dev, sp.path);
+        defer dec.close();
+        var seg: sr.Segment = .{
+            .ctx = ctx,
+            .gpa = gpa,
+            .dev = dev,
+            .heap = heap,
+            .conv = &conv,
+            .rec = &rec,
+            .dec = dec,
+            .mux = mux,
+            .v_out = v_out,
+            .params = vst.params,
+            .tb = vtb,
+            .framerate = src.fmt.streams[vi].*.avg_frame_rate,
+            .codec = codec,
+            .overlay = null,
+            .qp = o.qp,
+            .stats = &stats,
+            .framing = &frm,
+            .last_dts = &last_v,
+            .keep = .{ sp.in, sp.out },
+            .shift = v_shift,
+            // Each span's first copied packet carries its own parameter sets.
+            .restore_params = true,
+        };
+        defer seg.freeRing();
+
+        // From the first needed GOP's keyframe (the demuxer lands at or before it).
+        try src.seek(vi, c.av_rescale_q(gops.items[fi].kf_pts, vtb, ns));
+        var cur: ?usize = null; // GOP of the current video packet
+        var video_done = false;
+        const audio_until = sp.out + 500 * std.time.ns_per_ms; // audio interleaves late
+        while (try src.read(pkt)) {
+            const si: u32 = @intCast(pkt.stream_index);
+            if (ai != null and si == ai.?) {
+                const atb = src.stream(si).time_base;
+                if (pkt.pts == c.AV_NOPTS_VALUE) continue;
+                const t = c.av_rescale_q(pkt.pts, atb, ns);
+                if (t >= sp.in and t < sp.out) {
+                    pkt.pts += a_shift;
+                    if (pkt.dts != c.AV_NOPTS_VALUE) pkt.dts += a_shift;
+                    sr.monotonic(pkt, &last_a);
+                    try mux.write(a_out.?, pkt);
+                    stats.packets_copied += 1;
+                }
+                if (video_done and t >= audio_until) break;
+                continue;
+            }
+            if (si != vi or video_done) continue;
+            const pts = if (pkt.pts != c.AV_NOPTS_VALUE) pkt.pts else pkt.dts;
+            if (pkt.flags & c.AV_PKT_FLAG_KEY != 0) {
+                cur = gopAt(gops.items, cur orelse 0, pts) orelse cur;
+                const g = cur orelse continue;
+                if (g > last_needed) {
+                    video_done = true;
+                    if (seg.enc != null) try seg.finish();
+                    if (ai == null) break;
+                    continue;
+                }
+                // A run ends where a GOP that isn't decoded begins.
+                if (seg.enc != null and (roles[g] == .copy or roles[g] == .skip)) try seg.finish();
+            }
+            const g = cur orelse continue; // before the first keyframe
+            switch (roles[g]) {
+                .skip => {},
+                .copy => {
+                    if (seg.restore_params) {
+                        try sr.prepend(pkt, frm.param_sets);
+                        seg.restore_params = false;
+                    }
+                    pkt.pts += v_shift;
+                    if (pkt.dts != c.AV_NOPTS_VALUE) pkt.dts += v_shift;
+                    sr.monotonic(pkt, &last_v);
+                    try mux.write(v_out, pkt);
+                    stats.packets_copied += 1;
+                },
+                .re, .ref => {
+                    if (seg.enc == null) try seg.start(gops.items[g].reorder);
+                    try dec.send(pkt);
+                    try seg.drain();
+                },
+            }
+        }
+        if (seg.enc != null) try seg.finish();
+        at_ns += sp.out - sp.in;
+        if (o.progress) |pr| pr.f(pr.ctx, n + 1, spans.len);
+    }
+    try mux.finish();
+    return stats;
+}
+
+/// The GOP whose keyframe is at `pts`, searching from `from` (packets come in
+/// order; a seek can land a GOP early, so search the whole table if needed).
+fn gopAt(gops: []const Gop, from: usize, pts: i64) ?usize {
+    for (gops[from..], from..) |g, i| if (g.kf_pts == pts) return i;
+    for (gops[0..from], 0..) |g, i| if (g.kf_pts == pts) return i;
+    return null;
+}
+
+/// The source's GOP table (video packets only).
+fn scan(gpa: std.mem.Allocator, path: []const u8, gops: *std.ArrayList(Gop)) !void {
+    gops.clearRetainingCapacity();
+    const d = try container.Demux.open(gpa, path);
+    defer d.close();
+    const vi = d.best(.video) orelse return error.NoVideo;
+    d.only(vi);
+    const pkt: *c.AVPacket = c.av_packet_alloc().?;
+    defer {
+        var x: [*c]c.AVPacket = pkt;
+        c.av_packet_free(&x);
+    }
+    while (try d.read(pkt)) {
+        if (pkt.stream_index != vi) continue;
+        const pts = if (pkt.pts != c.AV_NOPTS_VALUE) pkt.pts else pkt.dts;
+        if (pkt.flags & c.AV_PKT_FLAG_KEY != 0 or gops.items.len == 0) {
+            const dts = if (pkt.dts != c.AV_NOPTS_VALUE) pkt.dts else pts;
+            try gops.append(gpa, .{ .kf_pts = pts, .min_pts = pts, .max_pts = pts, .reorder = pts - dts, .open = false });
+        } else {
+            const g = &gops.items[gops.items.len - 1];
+            if (pts < g.kf_pts) g.open = true;
+            g.min_pts = @min(g.min_pts, pts);
+            g.max_pts = @max(g.max_pts, pts);
+        }
+    }
+}
+
+test "cut: whole GOPs copied, cut GOPs re-encoded to the frame, timestamps continuous" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    var dev = try Device.init(&single.ctx);
+    defer dev.deinit();
+    var heap = try gpu.Heap.init(&single.ctx, gpa);
+    defer heap.deinit(&single.ctx, gpa);
+    const src = @import("test_media").h264_gops; // 30 frames at 30 fps, keyframe every 10
+    const ms = std.time.ns_per_ms;
+    // Frame k shows at k·33.3 ms. Span 1: frames 0–9 (GOP 1 whole: copied).
+    // Span 2: frames 15–26 (cuts inside GOPs 2 and 3: both re-encoded, 5 + 7 frames).
+    // Edges on the source's frame times (an editor snaps cuts to them): MKV
+    // stores ms, so frame k is at round(k·33.33) ms.
+    const spans = [_]Span{
+        .{ .path = src, .in = 0, .out = 333 * ms },
+        .{ .path = src, .in = 500 * ms, .out = 900 * ms },
+    };
+    var buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrintSentinel(&buf, "/tmp/nurnami-cut-test-{d}.mkv", .{std.os.linux.getpid()}, 0);
+    defer if (std.c.getenv("NURNAMI_KEEP") == null) {
+        _ = std.os.linux.unlink(out.ptr);
+    };
+    const st = try render(gpa, &dev, &heap, &spans, out, .{});
+    try std.testing.expectEqual(@as(u32, 3), st.gops);
+    try std.testing.expectEqual(@as(u32, 2), st.reencoded_gops);
+    try std.testing.expectEqual(@as(u64, 12), st.frames_encoded);
+
+    // The output decodes to 22 frames, evenly spaced from 0 (no gap at the cut).
+    const dec = try Decoder.open(gpa, &dev, out);
+    defer dec.close();
+    var n: usize = 0;
+    var prev: ?i64 = null;
+    while (try dec.next()) |f| {
+        defer dec.release(f);
+        if (prev) |p| try std.testing.expectApproxEqAbs(@as(f64, 33.33), @as(f64, @floatFromInt(f.pts_ns - p)) / ms, 1.5);
+        if (n == 0) try std.testing.expect(f.pts_ns < 2 * ms);
+        prev = f.pts_ns;
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 22), n);
+}

@@ -18,6 +18,7 @@ pub const Encoder = @import("Encoder.zig");
 pub const transcode = @import("transcode.zig").transcode;
 pub const TranscodeOptions = @import("transcode.zig").Options;
 pub const smart_render = @import("smart_render.zig");
+pub const cut = @import("cut.zig");
 pub const nal = @import("nal.zig");
 pub const Interpolator = @import("Interpolator.zig");
 pub const Eval = @import("Eval.zig");
