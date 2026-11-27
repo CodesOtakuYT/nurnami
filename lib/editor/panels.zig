@@ -756,7 +756,7 @@ fn panel(u: *Ui, a: *App) void {
         if (w.iconButton(u, icons.@"clipboard-copy", tip(o, "Cut (Ctrl+X)")).clicked) a.act(.{ .edit = .cut });
         if (w.iconButton(u, icons.@"clipboard-paste", tip(o, "Paste at the playhead (Ctrl+V)")).clicked) a.act(.{ .edit = .paste });
         if (w.iconButton(u, icons.@"copy-plus", tip(o, "Duplicate after itself (Ctrl+D)")).clicked) a.act(.{ .edit = .duplicate });
-        if (w.iconButton(u, icons.trash, tip(o, "Delete the selection (Delete; Shift+Delete closes the gap)")).clicked) a.act(.{ .edit = .{ .remove = .{} } });
+        if (w.iconButton(u, icons.trash, tip(o, "Delete the selection; what follows slides back (Delete; Shift+Delete leaves the gap)")).clicked) a.act(.{ .edit = .{ .remove = .{ .ripple = true } } });
         sep(u);
         if (w.iconButton(u, icons.undo, tip(o, "Undo (Ctrl+Z)")).clicked) a.act(.{ .edit = .undo });
         if (w.iconButton(u, icons.redo, tip(o, "Redo (Ctrl+Shift+Z)")).clicked) a.act(.{ .edit = .redo });
@@ -976,7 +976,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         'i' => if (rep) null else .{ .edit = .trim_in },
         'o' => if (rep) null else .{ .edit = .trim_out },
         's' => if (rep) null else .{ .edit = .toggle_snap },
-        0xffff => if (rep) null else .{ .edit = .{ .remove = .{ .ripple = k.shift } } }, // Delete
+        0xffff => if (rep) null else .{ .edit = .{ .remove = .{ .ripple = !k.shift } } }, // Delete: what follows slides back; Shift: leave the gap
         0xff08 => if (rep) null else .{ .edit = .{ .remove = .{ .ripple = true } } }, // BackSpace: close the gap
         0xff1b => .{ .edit = .{ .select = null } }, // Esc
         'q' => .quit,
@@ -995,7 +995,8 @@ test "keymap: modifiers pick the editing commands" {
     try std.testing.expectEqual(App.Action{ .edit = .redo }, keymap(key('Z', .{ .ctrl = true, .shift = true })).?);
     try std.testing.expectEqual(App.Action{ .edit = .{ .nudge = 1 } }, keymap(key(0xff53, .{ .alt = true })).?);
     try std.testing.expectEqual(App.Action{ .frame_step = 1 }, keymap(key(0xff53, .{})).?);
-    try std.testing.expectEqual(App.Action{ .edit = .{ .remove = .{ .ripple = true } } }, keymap(key(0xffff, .{ .shift = true })).?);
+    try std.testing.expectEqual(App.Action{ .edit = .{ .remove = .{ .ripple = false } } }, keymap(key(0xffff, .{ .shift = true })).?);
+    try std.testing.expectEqual(App.Action{ .edit = .{ .remove = .{ .ripple = true } } }, keymap(key(0xffff, .{})).?);
     try std.testing.expectEqual(@as(?App.Action, null), keymap(key('c', .{ .ctrl = true, .rep = true })));
 }
 

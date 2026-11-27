@@ -50,6 +50,10 @@ speed: f32 = 1,
 /// runs as fast as decoding; the audio follows the video's measured rate (pitch
 /// kept) and is re-synced when it drifts. See setUnclocked.
 unclocked: bool = false,
+/// When the current landing began (monotonic ns): a landing to play doesn't wait
+/// for its frame past `land_deadline_ns` — the clock starts at the target and
+/// frames show as they come (the playhead never waits on decoding).
+landing_since: i64 = 0,
 /// The video's measured rate (media s per wall s) in unclocked mode, smoothed.
 rate: f32 = 1,
 rate_probe: ?struct { at: i64, pos: i64 } = null,
@@ -394,7 +398,7 @@ pub fn update(p: *Player) !void {
     switch (p.state) {
         // Landed — or every lane ran out with nothing to show there (an empty
         // stretch): done landing all the same, else the next seek waits forever.
-        .landing => |l| if (p.landed() orelse (if (p.lanesEnded()) l.target else null)) |at| if (p.pending) |next| {
+        .landing => |l| if (p.landed() orelse (if (p.lanesEnded() or p.landingLate(l.then == .playing)) l.target else null)) |at| if (p.pending) |next| {
             p.pending = null;
             p.refining = false;
             try p.seekLanes(next.t, next.how);
@@ -415,7 +419,8 @@ pub fn update(p: *Player) !void {
                 .paused => p.to(.{ .paused = at }),
             }
         },
-        .playing => if ((p.sound == null or p.sound.?.done) and p.lanesFinished()) {
+        // Ended by the clock (the timeline's end) — or every source ran out.
+        .playing => if ((!p.looping and p.mediaPosition() >= p.duration()) or ((p.sound == null or p.sound.?.done) and p.lanesFinished())) {
             p.to(.ended);
         } else if (p.unclocked) try p.followVideo(),
         .paused, .ended => {},
@@ -423,7 +428,16 @@ pub fn update(p: *Player) !void {
     if (p.state != .landing) if (p.sound) |s| try s.fill();
 }
 
+const land_deadline_ns = 250 * std.time.ns_per_ms;
+
+/// Landing to play and no frame yet past the deadline (decoding behind, nothing
+/// to show there): go on without it.
+fn landingLate(p: *const Player, to_play: bool) bool {
+    return to_play and sys.time.monotonicNs() - p.landing_since > land_deadline_ns;
+}
+
 fn to(p: *Player, s: State) void {
+    if (s == .landing) p.landing_since = sys.time.monotonicNs();
     log.debug("{t} → {t} (position {d} ms)", .{ p.state, s, @divTrunc(p.position(), std.time.ns_per_ms) });
     p.state = s;
 }
