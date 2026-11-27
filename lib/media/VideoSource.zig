@@ -19,6 +19,12 @@
 //! again when looping) while the slots are full — seeks there and decodes up to the
 //! span's first frame, which it holds — so a join swaps decoders instead of seeking:
 //! no gap. If the preroll isn't ready in time, the join seeks (and waits like one).
+//!
+//! Spans may come from several files (`paths`; a lane reopens its decoder on the
+//! next span's file, during the preroll) and may be gaps: a transparent frame is
+//! delivered there. With a `canvas`, every frame is fitted into slots of that size
+//! (fit.comp: scaled, centred, transparent around) — files of any size play on
+//! one track of a project.
 const VideoSource = @This();
 const std = @import("std");
 const log = std.log.scoped(.video);
@@ -29,6 +35,7 @@ const Device = @import("Device.zig");
 const Converter = @import("Converter.zig");
 const Interpolator = @import("Interpolator.zig");
 const EditList = @import("EditList.zig");
+const spirv = @import("spirv");
 const vk = gpu.vk;
 const linux = std.os.linux;
 
@@ -69,10 +76,18 @@ gpa: std.mem.Allocator,
 ctx: *const gpu.Context,
 heap: *gpu.Heap,
 converter: *Converter,
-/// Metadata (duration) from any thread. The decode thread plays on it and on
-/// `second` in turn (prerolling on the other).
-decoder: *Decoder,
-second: *Decoder,
+device: *Device,
+/// The files spans refer to (owned).
+paths: [][]u8,
+/// The first file's duration (fixed after open; readable from any thread).
+duration_ns: i64,
+/// Two decoders the thread plays on in turn (prerolling on the other).
+lanes: [2]Lane,
+/// Slot size frames are fitted into (null: the frames' own size).
+canvas: ?[2]u32,
+fit: gpu.Shader.Ref,
+/// The frame converted at its own size before fitting (canvas mode; thread-owned).
+scratch: ?struct { id: gpu.ImageId, sampled: gpu.Heap.Index, storage: gpu.Heap.Index, size: [2]u32, format: vk.Format } = null,
 /// Consumer's timeline (waited on before overwriting a returned slot).
 consumer_timeline: *const gpu.Timeline,
 /// After the last span, the first again (timeline time keeps increasing);
@@ -118,6 +133,16 @@ pub const Options = struct {
     looping: bool = true,
     /// What plays (copied); null: the whole file.
     list: ?EditList = null,
+    /// The files the list's spans name (copied); null: just `path`.
+    paths: ?[]const []const u8 = null,
+    /// Fit every frame into slots of this size (null: the frames' own size).
+    canvas: ?[2]u32 = null,
+};
+
+/// A decoder and the file it has open.
+const Lane = struct {
+    dec: *Decoder,
+    source: u32,
 };
 
 /// Opens the stream on the calling thread (so errors surface here), then starts the
@@ -125,9 +150,25 @@ pub const Options = struct {
 pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converter: *Converter, consumer_timeline: *const gpu.Timeline, path: []const u8, o: Options) !*VideoSource {
     const s = try gpa.create(VideoSource);
     errdefer gpa.destroy(s);
-    const dec = try Decoder.open(gpa, device, path);
+    const srcs = o.paths orelse &.{path};
+    const paths = try gpa.alloc([]u8, srcs.len);
+    var made: usize = 0;
+    errdefer {
+        for (paths[0..made]) |x| gpa.free(x);
+        gpa.free(paths);
+    }
+    for (paths, srcs) |*d, x| {
+        d.* = try gpa.dupe(u8, x);
+        made += 1;
+    }
+    // Both lanes start on the first span's file.
+    const first: u32 = if (o.list) |l| blk: {
+        for (l.spans) |sp| if (!sp.isGap()) break :blk sp.source;
+        break :blk 0;
+    } else 0;
+    const dec = try Decoder.open(gpa, device, paths[first]);
     errdefer dec.close();
-    const second = try Decoder.open(gpa, device, path);
+    const second = try Decoder.open(gpa, device, paths[first]);
     errdefer second.close();
     const list = if (o.list) |l| try l.clone(gpa) else try EditList.whole(gpa, dec.durationNs());
     s.* = .{
@@ -135,8 +176,12 @@ pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converte
         .ctx = device.ctx,
         .heap = heap,
         .converter = converter,
-        .decoder = dec,
-        .second = second,
+        .device = device,
+        .paths = paths,
+        .duration_ns = dec.durationNs(),
+        .lanes = .{ .{ .dec = dec, .source = first }, .{ .dec = second, .source = first } },
+        .canvas = o.canvas,
+        .fit = try gpu.Shader.create(device.ctx, spirv.@"fit.comp"),
         .consumer_timeline = consumer_timeline,
         .looping = .init(o.looping),
         .next_list = list,
@@ -162,9 +207,16 @@ pub fn destroy(s: *VideoSource) void {
         s.ctx.resources.destroy(s.ctx, .image, p.image_id);
     };
     if (s.next_list) |l| l.deinit(s.gpa);
+    if (s.scratch) |sc| {
+        s.heap.release(sc.sampled);
+        s.heap.release(sc.storage);
+        s.ctx.resources.destroy(s.ctx, .image, sc.id);
+    }
+    gpu.Shader.destroy(s.ctx, s.fit);
     s.rec.deinit(s.ctx);
-    s.decoder.close();
-    s.second.close();
+    for (s.lanes) |l| l.dec.close();
+    for (s.paths) |x| s.gpa.free(x);
+    s.gpa.free(s.paths);
     s.ready_ev.deinit();
     s.wake_ev.deinit();
     s.gpa.destroy(s);
@@ -229,12 +281,14 @@ const Play = struct {
     /// The span being played, and the timeline time its pass begins at.
     span: usize = 0,
     pass: i64 = 0,
-    cur: *Decoder,
-    pre: *Decoder,
+    cur: *Lane,
+    pre: *Lane,
     /// Frames before this source time aren't delivered (an exact landing).
     drop_before: ?i64 = null,
     /// A frame to deliver before decoding more (a preroll's held frame after a swap).
     first: ?Decoder.Frame = null,
+    /// A gap starts at this timeline time: deliver a transparent frame there next.
+    blank_at: ?i64 = null,
     preroll: Preroll = .idle,
 
     const Target = struct { pass: i64, span: usize };
@@ -249,12 +303,12 @@ const Play = struct {
     };
 
     fn dropPreroll(p: *Play) void {
-        if (p.preroll == .ready) p.pre.release(p.preroll.ready.frame);
+        if (p.preroll == .ready) p.pre.dec.release(p.preroll.ready.frame);
         p.preroll = .idle;
     }
 
     fn dropFirst(p: *Play) void {
-        if (p.first) |f| p.cur.release(f);
+        if (p.first) |f| p.cur.dec.release(f);
         p.first = null;
     }
 };
@@ -263,7 +317,7 @@ fn loop(s: *VideoSource) !void {
     var ring = sys.Loop.init(4);
     defer ring.deinit();
     var seen_gen: u32 = 0;
-    var p: Play = .{ .list = undefined, .cur = s.decoder, .pre = s.second };
+    var p: Play = .{ .list = undefined, .cur = &s.lanes[0], .pre = &s.lanes[1] };
     {
         s.list_lock.lock();
         defer s.list_lock.unlock();
@@ -276,8 +330,7 @@ fn loop(s: *VideoSource) !void {
         p.list.deinit(s.gpa);
     }
     // Start at the timeline's beginning.
-    try p.cur.seek(p.list.spans[0].in);
-    p.drop_before = p.list.spans[0].in;
+    try s.enter(&p, 0, 0, null, true);
 
     while (!s.stop.load(.acquire)) {
         const gen = s.seek_gen.load(.acquire);
@@ -294,19 +347,10 @@ fn loop(s: *VideoSource) !void {
             }
             const target = s.seek_target.load(.acquire);
             const l = p.list.locate(target);
-            p.span = l.span;
-            p.pass = l.pass;
             p.dropFirst();
             p.dropPreroll();
-            try p.cur.seek(@max(0, l.source));
-            if (s.seek_exact.load(.acquire)) {
-                p.drop_before = l.source;
-                p.cur.skipNonRef(true);
-            } else {
-                p.drop_before = null;
-                p.cur.skipNonRef(false);
-            }
             s.flow_cut = true;
+            try s.enter(&p, l.pass, l.span, target, s.seek_exact.load(.acquire));
             while (!s.ready.push(.{ .pts = target, .slot = 0, .value = gen, .flush = true })) std.atomic.spinLoopHint();
             s.ready_ev.poke();
         }
@@ -316,38 +360,73 @@ fn loop(s: *VideoSource) !void {
             if (!try s.prerollStep(&p)) s.wake_ev.wait(&ring);
             continue;
         };
+        if (p.blank_at) |at| {
+            // A gap: nothing plays — a transparent frame, then on to what follows.
+            p.blank_at = null;
+            try s.deliverBlank(fr, at);
+            if (!try s.join(&p)) try s.ended(&ring, seen_gen);
+            continue;
+        }
         const f = if (p.first) |x| blk: {
             p.first = null;
             break :blk x;
-        } else try p.cur.next() orelse {
+        } else try p.cur.dec.next() orelse {
             std.debug.assert(s.free.push(fr));
             if (!try s.join(&p)) try s.ended(&ring, seen_gen);
             continue;
         };
         const sp = p.list.spans[p.span];
         if (f.pts_ns >= sp.out) {
-            p.cur.release(f);
+            p.cur.dec.release(f);
             std.debug.assert(s.free.push(fr));
             if (!try s.join(&p)) try s.ended(&ring, seen_gen);
             continue;
         }
-        defer p.cur.release(f);
+        defer p.cur.dec.release(f);
         if (p.drop_before) |t| {
             // Decode everything again for the last stretch so the target frame itself
             // (which may be a non-reference frame) is decoded.
-            if (f.pts_ns + 300 * std.time.ns_per_ms >= t) p.cur.skipNonRef(false);
+            if (f.pts_ns + 300 * std.time.ns_per_ms >= t) p.cur.dec.skipNonRef(false);
             if (f.pts_ns + 1_000_000 < t) {
                 std.debug.assert(s.free.push(fr)); // before the target: not delivered
                 continue;
             }
             p.drop_before = null;
-            p.cur.skipNonRef(false);
+            p.cur.dec.skipNonRef(false);
         }
         try s.deliver(f, fr, p.list.timelineOf(p.pass, p.span, f.pts_ns));
         // The preroll goes on alongside (a step per frame delivered; more while the
         // slots are full), so it's ready however the consumer paces us.
         _ = try s.prerollStep(&p);
     }
+}
+
+/// The decoder of `lane` on file `source` (reopened on a different file).
+fn ensure(s: *VideoSource, lane: *Lane, source: u32) !void {
+    if (lane.source == source) return;
+    lane.dec.close();
+    lane.dec = try Decoder.open(s.gpa, s.device, s.paths[source]);
+    lane.source = source;
+}
+
+/// Play span `span` of the pass at `pass` on the current lane: from timeline time
+/// `at` in it (null: its start), exactly or from the keyframe before. A gap
+/// delivers a transparent frame (at `at` or its start) and moves on.
+fn enter(s: *VideoSource, p: *Play, pass: i64, span: usize, at: ?i64, exact: bool) !void {
+    p.span = span;
+    p.pass = pass;
+    const sp = p.list.spans[span];
+    if (sp.isGap()) {
+        p.blank_at = at orelse p.list.timelineOf(pass, span, sp.in);
+        p.drop_before = null;
+        return;
+    }
+    p.blank_at = null;
+    const src = if (at) |t| p.list.locate(t).source else sp.in;
+    try s.ensure(p.cur, sp.source);
+    try p.cur.dec.seek(@max(0, src));
+    p.cur.dec.skipNonRef(exact);
+    p.drop_before = if (exact) src else null;
 }
 
 /// The span ended: on to the next — a swap to the ready preroll, else a seek.
@@ -357,25 +436,21 @@ fn join(s: *VideoSource, p: *Play) !bool {
     s.flow_cut = true;
     switch (p.preroll) {
         .ready => |r| if (r.at.pass == n.pass and r.at.span == n.span) {
-            std.mem.swap(*Decoder, &p.cur, &p.pre);
+            std.mem.swap(*Lane, &p.cur, &p.pre);
             p.first = r.frame;
             p.preroll = .idle;
             p.span = n.span;
             p.pass = n.pass;
             p.drop_before = null;
+            p.blank_at = null;
             _ = s.joins_prerolled.fetchAdd(1, .monotonic);
             return true;
         },
         else => {},
     }
     p.dropPreroll();
-    p.span = n.span;
-    p.pass = n.pass;
-    const in = p.list.spans[n.span].in;
-    try p.cur.seek(in);
-    p.cur.skipNonRef(true);
-    p.drop_before = in;
-    _ = s.joins_seeked.fetchAdd(1, .monotonic);
+    if (!p.list.spans[n.span].isGap()) _ = s.joins_seeked.fetchAdd(1, .monotonic);
+    try s.enter(p, n.pass, n.span, null, true);
     return true;
 }
 
@@ -386,12 +461,19 @@ fn prerollStep(s: *VideoSource, p: *Play) !bool {
         p.dropPreroll();
         return false;
     };
+    // A gap next: nothing to preroll (its transparent frame needs no decoding; the
+    // span after it is prerolled once the gap plays).
+    if (p.list.spans[n.span].isGap()) {
+        p.dropPreroll();
+        return false;
+    }
     const want: Play.Target = .{ .pass = n.pass, .span = n.span };
     const in = p.list.spans[n.span].in;
     switch (p.preroll) {
         .idle => {
-            try p.pre.seek(in);
-            p.pre.skipNonRef(true);
+            try s.ensure(p.pre, p.list.spans[n.span].source);
+            try p.pre.dec.seek(in);
+            p.pre.dec.skipNonRef(true);
             p.preroll = .{ .decoding = want };
             return true;
         },
@@ -400,16 +482,16 @@ fn prerollStep(s: *VideoSource, p: *Play) !bool {
                 p.preroll = .idle; // the list or looping changed: start over
                 return true;
             }
-            const f = try p.pre.next() orelse {
+            const f = try p.pre.dec.next() orelse {
                 p.preroll = .{ .failed = t };
                 return false;
             };
-            if (f.pts_ns + 300 * std.time.ns_per_ms >= in) p.pre.skipNonRef(false);
+            if (f.pts_ns + 300 * std.time.ns_per_ms >= in) p.pre.dec.skipNonRef(false);
             if (f.pts_ns + 1_000_000 < in) {
-                p.pre.release(f);
+                p.pre.dec.release(f);
                 return true;
             }
-            p.pre.skipNonRef(false);
+            p.pre.dec.skipNonRef(false);
             p.preroll = .{ .ready = .{ .at = t, .frame = f } };
             return false;
         },
@@ -437,7 +519,72 @@ fn ended(s: *VideoSource, ring: *sys.Loop, seen_gen: u32) !void {
     }
 }
 
-/// Convert `f` into slot `fr` and publish it at timeline time `pts`.
+/// A gap's transparent frame into slot `fr`, published at timeline time `pts`.
+fn deliverBlank(s: *VideoSource, fr: Free, pts: i64) !void {
+    if (s.extent.width == 0) {
+        // Nothing decoded yet: a canvas gives the size; else there's no frame to
+        // be transparent over — skip it (the next span's frames come).
+        const c = s.canvas orelse {
+            std.debug.assert(s.free.push(fr));
+            return;
+        };
+        try s.setupSize(.{ .width = c[0], .height = c[1] }, .r16g16b16a16_unorm);
+    }
+    const p = &s.pool[fr.slot];
+    p.space = .{};
+    const cmd = try s.rec.begin(s.ctx);
+    p.image.initBarrier(cmd, gpu.Scope.compute_write);
+    s.heap.bind(cmd);
+    s.recordFit(cmd, null, p.storage);
+    var waits: [1]vk.SemaphoreSubmitInfo = undefined;
+    var nw: usize = 0;
+    if (fr.after > 0) {
+        waits[0] = .{ .semaphore = s.consumer_timeline.semaphore, .value = fr.after, .stage_mask = gpu.Scope.compute_write.stage, .device_index = 0 };
+        nw = 1;
+    }
+    const value = try s.rec.submit(s.ctx, waits[0..nw], &.{});
+    if (s.interp) |*it| it.slot_flow[fr.slot] = .{};
+    s.flow_cut = true;
+    while (!s.ready.push(.{ .pts = pts, .slot = fr.slot, .value = value })) std.atomic.spinLoopHint();
+    s.ready_ev.poke();
+}
+
+/// Fit the scratch frame (null: clear) into the storage image `dst` (canvas size).
+fn recordFit(s: *VideoSource, cmd: vk.CommandBufferProxy, src: ?struct { sampled: gpu.Heap.Index, size: [2]u32 }, dst: gpu.Heap.Index) void {
+    gpu.Shader.bindCompute(cmd, s.fit);
+    const ext = s.extent;
+    gpu.Heap.push(cmd, &extern struct { size: [2]u32, src_size: [2]u32, src: u32, dst: u32, smp: u32, mode: u32 }{
+        .size = .{ ext.width, ext.height },
+        .src_size = if (src) |x| x.size else .{ 1, 1 },
+        .src = if (src) |x| x.sampled.slot() else 0,
+        .dst = dst.slot(),
+        .smp = s.heap.linear,
+        .mode = if (src == null) 1 else 0,
+    });
+    cmd.dispatch((ext.width + 15) / 16, (ext.height + 7) / 8, 1);
+}
+
+/// The scratch image for a frame of `f`'s size and depth (canvas mode).
+fn scratchFor(s: *VideoSource, cmd: vk.CommandBufferProxy, f: Decoder.Frame) !@TypeOf(s.scratch.?) {
+    const fmt = slotFormat(f);
+    if (s.scratch) |sc| {
+        if (sc.size[0] == f.width and sc.size[1] == f.height and sc.format == fmt) return sc;
+        // A different size: everything that read the old one is done first.
+        try s.rec.wait(s.ctx, s.rec.timeline.value);
+        s.heap.release(sc.sampled);
+        s.heap.release(sc.storage);
+        s.ctx.resources.destroy(s.ctx, .image, sc.id);
+        s.scratch = null;
+    }
+    const id = try s.ctx.resources.createImage(s.ctx, "media: frame before fitting", .{ .format = fmt, .extent = .{ .width = f.width, .height = f.height }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+    const img = s.ctx.resources.get(.image, id);
+    img.initBarrier(cmd, gpu.Scope.compute_write);
+    s.scratch = .{ .id = id, .sampled = try s.heap.image(s.ctx, .sampled, img.handle, fmt), .storage = try s.heap.image(s.ctx, .storage, img.handle, fmt), .size = .{ f.width, f.height }, .format = fmt };
+    return s.scratch.?;
+}
+
+/// Convert `f` into slot `fr` (fitted into the canvas if there is one) and publish
+/// it at timeline time `pts`.
 fn deliver(s: *VideoSource, f: Decoder.Frame, fr: Free, pts: i64) !void {
     if (s.extent.width == 0) try s.setup(f);
     const p = &s.pool[fr.slot];
@@ -445,7 +592,14 @@ fn deliver(s: *VideoSource, f: Decoder.Frame, fr: Free, pts: i64) !void {
     const cmd = try s.rec.begin(s.ctx);
     p.image.initBarrier(cmd, gpu.Scope.compute_write);
     s.heap.bind(cmd);
-    const sync = try s.converter.record(cmd, s.heap, f, p.storage);
+    const sync = if (s.canvas != null) blk: {
+        const sc = try s.scratchFor(cmd, f);
+        const sy = try s.converter.record(cmd, s.heap, f, sc.storage);
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
+        s.heap.bind(cmd);
+        s.recordFit(cmd, .{ .sampled = sc.sampled, .size = sc.size }, p.storage);
+        break :blk sy;
+    } else try s.converter.record(cmd, s.heap, f, p.storage);
     var waits: [2]vk.SemaphoreSubmitInfo = .{ sync.wait, undefined };
     var nw: usize = 1;
     if (fr.after > 0) {
@@ -474,9 +628,14 @@ fn slotFormat(f: Decoder.Frame) vk.Format {
 }
 
 fn setup(s: *VideoSource, f: Decoder.Frame) !void {
-    const ext: vk.Extent2D = .{ .width = f.width, .height = f.height };
+    // A canvas holds frames of any depth (several files): RGBA16.
+    if (s.canvas) |c| return s.setupSize(.{ .width = c[0], .height = c[1] }, .r16g16b16a16_unorm);
+    return s.setupSize(.{ .width = f.width, .height = f.height }, slotFormat(f));
+}
+
+fn setupSize(s: *VideoSource, ext: vk.Extent2D, format: vk.Format) !void {
     for (&s.pool) |*p| {
-        p.image_id = try s.ctx.resources.createImage(s.ctx, "media: decoded RGBA slot", .{ .format = slotFormat(f), .extent = ext, .usage = .{ .storage = true, .sampled = true, .transfer_src = true }, .tiling = .device }); // transfer_src: screenshots (Video.capture)
+        p.image_id = try s.ctx.resources.createImage(s.ctx, "media: decoded RGBA slot", .{ .format = format, .extent = ext, .usage = .{ .storage = true, .sampled = true, .transfer_src = true }, .tiling = .device }); // transfer_src: screenshots (Video.capture)
         p.image = s.ctx.resources.get(.image, p.image_id);
         p.sampled = try s.heap.image(s.ctx, .sampled, p.image.handle, p.image.format);
         p.storage = try s.heap.image(s.ctx, .storage, p.image.handle, p.image.format);
@@ -547,4 +706,52 @@ test "edit list playback: spans in order, joins prerolled, timeline continuous" 
     try std.testing.expect(got.items[0] < 2 * ms);
     // The joins: span 0 → 1 inside a pass; span 1 → span 0 of the next pass.
     try std.testing.expect(s.joins_prerolled.load(.acquire) >= 2);
+}
+
+test "a project track: two files, a gap between, fitted into one canvas" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    var dev = try Device.init(&single.ctx);
+    defer dev.deinit();
+    var heap = try gpu.Heap.init(&single.ctx, gpa);
+    defer heap.deinit(&single.ctx, gpa);
+    var conv = Converter.init(gpa, &single.ctx);
+    defer conv.deinit();
+    var consumer = try gpu.Recorder.init(&single.ctx, gpa, single.ctx.main);
+    defer consumer.deinit(&single.ctx);
+    const tm = @import("test_media");
+    const ms = std.time.ns_per_ms;
+    // File 0 (320×180, 30 fps): frames 3–7 → timeline 0–167 ms. A 100 ms gap. File 1
+    // (640×360, 60 fps): its first 6 frames → timeline 267–367 ms.
+    const list = try EditList.init(gpa, &.{
+        .{ .source = 0, .in = 100 * ms, .out = 267 * ms },
+        .{ .source = EditList.gap, .in = 0, .out = 100 * ms },
+        .{ .source = 1, .in = 0, .out = 100 * ms },
+    });
+    defer list.deinit(gpa);
+    const s = try create(gpa, &dev, &heap, &conv, &consumer.timeline, tm.h264_gops, .{ .looping = false, .list = list, .paths = &.{ tm.h264_gops, tm.motion60 }, .canvas = .{ 480, 270 } });
+    defer s.destroy();
+    var got: std.ArrayList(i64) = .empty;
+    defer got.deinit(gpa);
+    while (true) {
+        const r = s.poll() orelse {
+            try std.testing.expect(!s.failed.load(.acquire));
+            std.atomic.spinLoopHint();
+            continue;
+        };
+        if (r.flush) continue;
+        if (r.eof) break;
+        try got.append(gpa, @divTrunc(r.pts, ms));
+        s.recycle(r.slot, 0);
+    }
+    std.debug.print("project track frames (ms): {any}\n", .{got.items});
+    try std.testing.expectEqual(@as(u32, 480), s.extent.width); // the canvas, not either file
+    // 5 frames of file 0, the gap's transparent frame at 167, 6 frames of file 1 from 267.
+    try std.testing.expectEqual(@as(usize, 12), got.items.len);
+    try std.testing.expectEqual(@as(i64, 0), got.items[0]);
+    try std.testing.expectEqual(@as(i64, 167), got.items[5]);
+    try std.testing.expectEqual(@as(i64, 267), got.items[6]);
+    try std.testing.expectApproxEqAbs(@as(f64, 350), @as(f64, @floatFromInt(got.items[11])), 2);
 }

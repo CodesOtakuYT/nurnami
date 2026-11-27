@@ -1,5 +1,6 @@
-//! What plays: spans of one source file, end to end, on a timeline from 0. The
-//! whole file is one span [0, duration). Decoders (VideoSource, the runtime's
+//! What plays: spans of source files (or gaps), end to end, on a timeline from 0.
+//! The whole file is one span [0, duration) of source 0; a project's track is its
+//! clips with gaps between them. Decoders (VideoSource, the runtime's
 //! Sound) play spans in order; looping, the timeline continues past the end
 //! (pass n covers [n·total, (n+1)·total)), so clocks never jump back.
 //!
@@ -8,10 +9,19 @@
 const EditList = @This();
 const std = @import("std");
 
+/// A span's `source` for a gap: nothing plays (transparent video, silence).
+pub const gap: u32 = std.math.maxInt(u32);
+
 pub const Span = struct {
-    /// Source ns, [in, out).
+    /// Which file (the player's source list), or `gap`.
+    source: u32 = 0,
+    /// Source ns, [in, out) (for a gap: only its length counts).
     in: i64,
     out: i64,
+
+    pub fn isGap(s: Span) bool {
+        return s.source == gap;
+    }
 
     pub fn len(s: Span) i64 {
         return s.out - s.in;
@@ -115,4 +125,13 @@ test "edit list: timeline ↔ source across spans and passes" {
 test "edit list: refuses empty lists and spans" {
     try testing.expectError(error.EmptyEditList, init(testing.allocator, &.{}));
     try testing.expectError(error.EmptySpan, init(testing.allocator, &.{.{ .in = 5, .out = 5 }}));
+}
+
+test "edit list: sources and gaps" {
+    const gpa = testing.allocator;
+    const e = try init(gpa, &.{ .{ .source = 1, .in = 0, .out = 100 }, .{ .source = gap, .in = 0, .out = 50 }, .{ .source = 0, .in = 10, .out = 20 } });
+    defer e.deinit(gpa);
+    try testing.expectEqual(@as(i64, 160), e.total);
+    try testing.expect(e.spans[e.locate(120).span].isGap());
+    try testing.expectEqual(@as(u32, 0), e.spans[e.locate(155).span].source);
 }
