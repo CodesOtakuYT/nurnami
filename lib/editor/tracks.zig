@@ -399,6 +399,11 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         .clips = clips.items,
         .tiles = tiles.items,
         .lines = lines.items,
+        .camera_keys = blk: {
+            var xs: std.ArrayList(f32) = .empty;
+            for (s.project.camera.keys.slice()) |key| xs.append(fa, @floatCast(@as(f64, @floatFromInt(key.t - view.start)) / nspp)) catch {};
+            break :blk xs.items;
+        },
         .lanes = lanes.items,
         .ghost = ghost_draw,
         .ruler_h = o.ruler_h,
@@ -477,6 +482,8 @@ const Draw = struct {
     clips: []const Clip = &.{},
     tiles: []const Tile = &.{},
     lines: []const Line = &.{},
+    /// The camera's keyframes on the ruler (x).
+    camera_keys: []const f32 = &.{},
     lanes: []const Lane = &.{},
     ghost: ?struct { x0: f32, x1: f32, y: f32, h: f32 } = null,
     ruler_h: f32 = 0,
@@ -516,6 +523,14 @@ const Draw = struct {
             p.rect(cr, if (c.dim) .{ col[0], col[1], col[2], 0.35 } else col, 5);
         }
         for (d.tiles) |tl| p.image(.{ .x = r.x + tl.x, .y = r.y + tl.y, .w = tl.w, .h = tl.h }, tl.texture, .{ 0, 0, tl.u1, tl.v1 }, 0);
+        for (d.camera_keys) |kx| {
+            const cx = r.x + kx;
+            const cy = r.y + d.ruler_h - 6;
+            p.line(cx - 4, cy, cx, cy - 4, 2, .{ 0.4, 0.75, 1, 1 });
+            p.line(cx, cy - 4, cx + 4, cy, 2, .{ 0.4, 0.75, 1, 1 });
+            p.line(cx + 4, cy, cx, cy + 4, 2, .{ 0.4, 0.75, 1, 1 });
+            p.line(cx, cy + 4, cx - 4, cy, 2, .{ 0.4, 0.75, 1, 1 });
+        }
         for (d.lines) |l| p.line(r.x + l.a[0], r.y + l.a[1], r.x + l.b[0], r.y + l.b[1], if (l.key) 2.5 else 2, if (l.key) .{ 0.98, 0.75, 0.2, 1 } else .{ 1, 1, 1, 0.85 });
         if (d.ghost) |g| {
             const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 2, .w = @max(2, g.x1 - g.x0), .h = g.h - 5 };

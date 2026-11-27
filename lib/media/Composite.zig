@@ -56,12 +56,17 @@ pub const View = struct {
     centre: [2]f32,
     zoom: f32 = 1,
     outside: f32 = 0,
+    /// The virtual camera (in the frame: what it shows): where it looks (canvas
+    /// fractions from the centre), its zoom and roll (degrees).
+    camera: Camera = .{},
 
     /// The canvas exactly filling an output of its size (export, a held copy).
     pub fn identity(canvas: [2]u32) View {
         return .{ .canvas = canvas, .centre = .{ @as(f32, @floatFromInt(canvas[0])) / 2, @as(f32, @floatFromInt(canvas[1])) / 2 } };
     }
 };
+
+pub const Camera = struct { x: f32 = 0, y: f32 = 0, zoom: f32 = 1, roll: f32 = 0 };
 
 const L = extern struct { tex: u32, x: f32, y: f32, scale: f32, cos_r: f32, sin_r: f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32, blur: f32, fx: f32, fy: f32, fw: f32, fh: f32, feather: f32, round: f32, dim: f32, fblur: f32 };
 
@@ -95,13 +100,16 @@ pub fn record(c: *Composite, ctx: *const gpu.Context, cmd: vk.CommandBufferProxy
         recs[slot * max_layers + i] = .{ .tex = l.image.slot(), .x = l.xf.x, .y = l.xf.y, .scale = @max(0.001, l.xf.scale), .cos_r = @cos(r), .sin_r = @sin(r), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature, .blur = l.xf.blur, .fx = l.xf.focus_x, .fy = l.xf.focus_y, .fw = l.xf.focus_w, .fh = l.xf.focus_h, .feather = @max(0.001, l.xf.focus_feather), .round = l.xf.focus_round, .dim = l.xf.focus_dim, .fblur = l.xf.focus_blur };
     }
     gpu.Shader.bindCompute(cmd, c.shader);
-    gpu.Heap.push(cmd, &extern struct { layers: u64, size: [2]u32, canvas: [2]u32, centre: [2]f32, zoom: f32, outside: f32, dst: u32, smp: u32, count: u32 }{
+    const cr = view.camera.roll * std.math.pi / 180;
+    gpu.Heap.push(cmd, &extern struct { layers: u64, size: [2]u32, canvas: [2]u32, centre: [2]f32, zoom: f32, outside: f32, cam: [4]f32, cam_rot: [2]f32, dst: u32, smp: u32, count: u32 }{
+        .cam = .{ view.camera.x, view.camera.y, @max(0.01, view.camera.zoom), 0 },
         .layers = buf.address + slot * max_layers * @sizeOf(L),
         .size = size,
         .canvas = view.canvas,
         .centre = view.centre,
         .zoom = view.zoom,
         .outside = view.outside,
+        .cam_rot = .{ @cos(cr), @sin(cr) },
         .dst = dst.slot(),
         .smp = heap.linear,
         .count = @intCast(layers.len),
@@ -317,4 +325,50 @@ test "composite: blur spreads an edge; a focus region darkens outside it" {
     std.debug.print("focus: inside x=28 {d:.3}, outside x=4 {d:.3}\n", .{ px[row + 28][0], px[row + 4][0] });
     try std.testing.expectApproxEqAbs(@as(f32, 1), px[row + 28][0], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 0), px[row + 4][0], 0.01);
+}
+
+test "composite: the virtual camera zooms into where it looks" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var comp = try init(ctx);
+    defer comp.deinit(ctx);
+    const W = 32;
+    const H = 32;
+    const Img = struct { id: gpu.ImageId, img: *gpu.Image, sampled: gpu.Heap.Index, storage: gpu.Heap.Index };
+    var imgs: [2]Img = undefined;
+    for (&imgs) |*m| {
+        m.id = try ctx.resources.createImage(ctx, "test: camera", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = W, .height = H }, .usage = .{ .storage = true, .sampled = true }, .tiling = .host });
+        m.img = ctx.resources.get(.image, m.id);
+        m.sampled = try heap.image(ctx, .sampled, m.img.handle, m.img.format);
+        m.storage = try heap.image(ctx, .storage, m.img.handle, m.img.format);
+    }
+    defer for (imgs) |m| {
+        heap.release(m.sampled);
+        heap.release(m.storage);
+        ctx.resources.destroy(ctx, .image, m.id);
+    };
+    // A white quarter (top-left), the rest black.
+    var px: [W * H][4]f16 = undefined;
+    for (&px, 0..) |*q, i| {
+        const v: f16 = if (i % W < W / 2 and i / W < H / 2) 1 else 0;
+        q.* = .{ v, v, v, 1 };
+    }
+    try imgs[0].img.upload(ctx, std.mem.sliceAsBytes(&px));
+    // Looking at the top-left quarter's centre, zoomed ×2: it fills the frame.
+    var view = View.identity(.{ W, H });
+    view.camera = .{ .x = -0.25, .y = -0.25, .zoom = 2 };
+    const cmd = try rec.begin(ctx);
+    heap.bind(cmd);
+    comp.record(ctx, cmd, &heap, &.{.{ .image = imgs[0].sampled }}, imgs[1].storage, .{ W, H }, view);
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    try imgs[1].img.readback(ctx, std.mem.sliceAsBytes(&px));
+    std.debug.print("camera: corners {d:.2} {d:.2} {d:.2} {d:.2}\n", .{ @as(f32, px[1 * W + 1][0]), @as(f32, px[1 * W + 30][0]), @as(f32, px[30 * W + 1][0]), @as(f32, px[30 * W + 30][0]) });
+    for ([_]usize{ 1 * W + 1, 1 * W + 30, 30 * W + 1, 30 * W + 30 }) |i| try std.testing.expectApproxEqAbs(@as(f32, 1), px[i][0], 0.01);
 }

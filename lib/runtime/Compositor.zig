@@ -36,6 +36,8 @@ pub const Transforms = struct {
     /// Before compositing: the host records what it draws (its images readable by
     /// compute shaders after).
     prepare: ?*const fn (ctx: *anyopaque, p: Prepare) anyerror!void = null,
+    /// The virtual camera at media time `t`.
+    camera: ?*const fn (ctx: *anyopaque, t: i64) media.Composite.Camera = null,
 };
 
 pub const Prepare = struct { ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy };
@@ -259,7 +261,8 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         };
         // (The held image's previous reader — the last draw's copy — comes first.)
         gpu.barrier(d.cmd, gpu.Scope.compute_sample, gpu.Scope.compute_write);
-        c.composite.record(gctx, d.cmd, &d.device.heap, layers[0..n], held.storage, size, .{ .canvas = c.canvas, .centre = c.view_centre, .zoom = c.view_zoom, .outside = 0.35 });
+        const cam: media.Composite.Camera = if (c.transforms.camera) |f| (if (c.lanes.items.len > 0) (if (c.lanes.items[0].last_drawn) |t| f(c.transforms.ctx, t) else .{}) else .{}) else .{};
+        c.composite.record(gctx, d.cmd, &d.device.heap, layers[0..n], held.storage, size, .{ .canvas = c.canvas, .centre = c.view_centre, .zoom = c.view_zoom, .outside = 0.35, .camera = cam });
         gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
         c.dirty = false;
     }

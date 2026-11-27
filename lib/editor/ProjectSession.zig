@@ -60,6 +60,10 @@ pub const Op = union(enum) {
     toggle_mute: usize,
     undo,
     redo,
+    /// The virtual camera (with keys: the key at the playhead).
+    camera: Project.Transform,
+    /// The camera's keyframe at the playhead: added or removed.
+    toggle_camera_key,
     /// The clip's keyframe at the playhead: added (its transform there) or removed.
     toggle_key: ?Project.ClipId,
     /// How the clip's key `index` goes on to the next.
@@ -116,6 +120,8 @@ texts: TextLayers,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
+/// The camera being dragged (likewise).
+live_camera: ?Project.Transform = null,
 
 pub const Options = struct {
     /// Files placed one after another on V1 / A1.
@@ -157,7 +163,7 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     defer b.deinit(gpa);
     const files = try s.paths();
     defer gpa.free(files);
-    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = undefined, .at = transformAt, .image = imageAt, .prepare = prepareTexts } });
+    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = undefined, .at = transformAt, .image = imageAt, .prepare = prepareTexts, .camera = cameraAt } });
     for (p.sources.items) |src| {
         const th: ?*media.Thumbnails = if (src.has_video) media.Thumbnails.start(gpa, ctx, heap, src.path, .{}) catch null else null;
         try s.thumbs.append(gpa, th);
@@ -239,12 +245,18 @@ fn freeWave(s: *ProjectSession, w: WaveImage) void {
 /// Call once the session is at its final address (the compositor asks it for
 /// transforms).
 pub fn attach(s: *ProjectSession) void {
-    s.player.comp.?.transforms = .{ .ctx = s, .at = transformAt, .image = imageAt, .prepare = prepareTexts };
+    s.player.comp.?.transforms = .{ .ctx = s, .at = transformAt, .image = imageAt, .prepare = prepareTexts, .camera = cameraAt };
 }
 
 /// Show `xf` for `clip` now (a drag in progress), or stop (null).
 pub fn preview(s: *ProjectSession, clip: ?Project.ClipId, xf: Project.Transform) void {
     s.live = if (clip) |c| .{ .clip = c, .xf = xf } else null;
+    s.player.invalidate();
+}
+
+/// The camera shown live while dragged (null: as it is).
+pub fn previewCamera(s: *ProjectSession, xf: ?Project.Transform) void {
+    s.live_camera = xf;
     s.player.invalidate();
 }
 
@@ -300,6 +312,41 @@ fn transformAt(ctx: *anyopaque, lane: usize, t: i64) media.Composite.Transform {
     if (xf.fade_in > 0) op *= std.math.clamp(sec / xf.fade_in, 0, 1);
     if (xf.fade_out > 0) op *= std.math.clamp(left / xf.fade_out, 0, 1);
     return .{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation, .opacity = op, .brightness = xf.brightness, .contrast = xf.contrast, .saturation = xf.saturation, .temperature = xf.temperature, .blur = xf.blur, .focus_x = xf.focus_x, .focus_y = xf.focus_y, .focus_w = xf.focus_w, .focus_h = xf.focus_h, .focus_feather = xf.focus_feather, .focus_round = xf.focus_round, .focus_dim = xf.focus_dim, .focus_blur = xf.focus_blur };
+}
+
+/// The camera at timeline time `t` (the one being dragged, if it is).
+pub fn cameraXf(s: *const ProjectSession, t: i64) Project.Transform {
+    if (s.live_camera) |l| return l;
+    return s.project.camera.at(t);
+}
+
+fn cameraAt(ctx: *anyopaque, t: i64) media.Composite.Camera {
+    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    const total = s.player.duration();
+    const xf = s.cameraXf(if (total > 0) @mod(t, total) else t);
+    return .{ .x = xf.x, .y = xf.y, .zoom = xf.scale, .roll = xf.rotation };
+}
+
+/// A canvas point as the camera shows it: where scene point `q` lands in the frame.
+pub fn throughCamera(s: *const ProjectSession, q: [2]f32) [2]f32 {
+    const cam = s.cameraXf(s.playhead());
+    const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
+    const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
+    const r = cam.rotation * std.math.pi / 180;
+    // Inverse of the shader's frame → scene map.
+    const d: [2]f32 = .{ q[0] - c[0] - cam.x * cs[0], q[1] - c[1] - cam.y * cs[1] };
+    const u: [2]f32 = .{ @cos(r) * d[0] + @sin(r) * d[1], -@sin(r) * d[0] + @cos(r) * d[1] };
+    return .{ c[0] + u[0] * cam.scale, c[1] + u[1] * cam.scale };
+}
+
+/// The inverse: the scene point shown at frame point `q`.
+pub fn fromCamera(s: *const ProjectSession, q: [2]f32) [2]f32 {
+    const cam = s.cameraXf(s.playhead());
+    const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
+    const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
+    const r = cam.rotation * std.math.pi / 180;
+    const d: [2]f32 = .{ (q[0] - c[0]) / cam.scale, (q[1] - c[1]) / cam.scale };
+    return .{ c[0] + cam.x * cs[0] + @cos(r) * d[0] - @sin(r) * d[1], c[1] + cam.y * cs[1] + @sin(r) * d[0] + @cos(r) * d[1] };
 }
 
 fn isText(s: *const ProjectSession, src: Project.SourceId) bool {
@@ -769,6 +816,21 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         .set_text => |x| {
             const src = try s.textSource(x.words, x.style);
             p.apply(.{ .set_text = .{ .clip = x.clip, .source = src } }) catch |e| return s.refused(e);
+            s.player.invalidate();
+        },
+        .camera => |xf| {
+            s.live_camera = null;
+            var cam = p.camera;
+            if (cam.keys.n > 0) {
+                _ = cam.keys.put(.{ .t = head, .xf = xf }, key_tol);
+            } else cam.xf = xf;
+            p.apply(.{ .set_camera = cam }) catch |e| return s.refused(e);
+            s.player.invalidate();
+        },
+        .toggle_camera_key => {
+            var cam = p.camera;
+            if (cam.keys.find(head, key_tol)) |i| cam.keys.remove(i) else if (!cam.keys.put(.{ .t = head, .xf = cam.at(head) }, key_tol)) return s.sayf(.refused, "At most {d} keyframes", .{Project.Keys.max});
+            p.apply(.{ .set_camera = cam }) catch |e| return s.refused(e);
             s.player.invalidate();
         },
         .toggle_key => |which| {

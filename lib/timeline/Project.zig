@@ -174,6 +174,18 @@ pub const Keys = struct {
     }
 };
 
+/// The virtual camera over the whole picture: `xf`'s x, y (where it looks, canvas
+/// fractions from the centre), scale (zoom) and rotation (roll, degrees),
+/// animated by keys at timeline times.
+pub const Camera = struct {
+    xf: Transform = .{},
+    keys: Keys = .{},
+
+    pub fn at(c: Camera, t: i64) Transform {
+        return c.keys.eval(c.xf, t);
+    }
+};
+
 pub const Clip = struct {
     id: ClipId,
     xf: Transform = .{},
@@ -277,6 +289,8 @@ pub const Edit = union(enum) {
     set_muted: struct { track: usize, muted: bool },
     set_gain: struct { track: usize, gain: f32 },
     set_transform: struct { clip: ClipId, xf: Transform },
+    /// The virtual camera, all at once.
+    set_camera: Camera,
     /// A clip's keyframes, all at once.
     set_keys: struct { clip: ClipId, keys: Keys },
     /// A text clip shows another text (an edit of its words or style).
@@ -291,12 +305,14 @@ tracks: std.ArrayList(Track) = .empty,
 undo_stack: std.ArrayList(Snapshot) = .empty,
 redo_stack: std.ArrayList(Snapshot) = .empty,
 next_id: ClipId = 1,
+camera: Camera = .{},
 /// Bumped by every change (views and playback rebuild on it).
 version: u64 = 0,
 
 const Snapshot = struct {
     tracks: []Track,
     next_id: ClipId,
+    camera: Camera,
 
     fn free(s: Snapshot, gpa: std.mem.Allocator) void {
         for (s.tracks) |*t| t.clips.deinit(gpa);
@@ -396,6 +412,7 @@ fn restoreFrom(p: *Project, s: Snapshot) void {
     p.tracks.appendSliceAssumeCapacity(s.tracks);
     p.gpa.free(s.tracks);
     p.next_id = s.next_id;
+    p.camera = s.camera;
 }
 
 /// A clip and every clip linked to it.
@@ -445,7 +462,7 @@ fn snapshot(p: *const Project) !Snapshot {
         d.* = try t.clone(p.gpa);
         made += 1;
     }
-    return .{ .tracks = ts, .next_id = p.next_id };
+    return .{ .tracks = ts, .next_id = p.next_id, .camera = p.camera };
 }
 
 fn swap(p: *Project, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot), empty: Error) Error!void {
@@ -531,6 +548,13 @@ fn check(p: *const Project, e: Edit) Error!void {
             if (p.clip(x.clip) == null) return error.UnknownClip;
             if (!x.xf.valid()) return error.OutOfRange;
         },
+        .set_camera => |x| {
+            if (!x.xf.valid()) return error.OutOfRange;
+            for (x.keys.slice(), 0..) |k, i| {
+                if (!k.xf.valid()) return error.OutOfRange;
+                if (i > 0 and x.keys.items[i - 1].t >= k.t) return error.OutOfRange;
+            }
+        },
         .set_keys => |x| {
             if (p.clip(x.clip) == null) return error.UnknownClip;
             for (x.keys.slice(), 0..) |k, i| {
@@ -602,6 +626,7 @@ fn change(p: *Project, e: Edit) !void {
             const w = p.find(x.clip).?;
             p.tracks.items[w.track].clips.items[w.index].source = x.source;
         },
+        .set_camera => |x| p.camera = x,
         .set_keys => |x| {
             const w = p.find(x.clip).?;
             p.tracks.items[w.track].clips.items[w.index].keys = x.keys;

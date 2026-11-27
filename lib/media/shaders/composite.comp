@@ -20,7 +20,7 @@ struct Layer { uint tex; float x; float y; float scale; float cos_r; float sin_r
     float blur; float fx; float fy; float fw; float fh; float feather; float round; float dim; float fblur; };
 layout(buffer_reference, scalar) readonly buffer Layers { Layer l[]; };
 layout(push_constant, scalar) uniform Push {
-    uint64_t layers; uvec2 size; uvec2 canvas; vec2 centre; float zoom; float outside; uint dst; uint smp; uint count;
+    uint64_t layers; uvec2 size; uvec2 canvas; vec2 centre; float zoom; float outside; vec4 cam; vec2 cam_rot; uint dst; uint smp; uint count;
 } p;
 // The layer at uv, blurred over a disc of radius r (uv units): a Vogel spiral of
 // taps (premultiplied, so edges blur into transparency).
@@ -46,18 +46,22 @@ void main() {
     // This output pixel in canvas pixels.
     vec2 at = (vec2(id) + 0.5 - vec2(p.size) * 0.5) / p.zoom + p.centre;
     bool inside = all(greaterThanEqual(at, vec2(0.0))) && all(lessThan(at, cs));
+    // Through the virtual camera: the frame point `at` shows the scene point
+    // `scene` (it looks at its offset, zoomed, rolled).
+    vec2 d0 = (at - c) / p.cam.z;
+    vec2 scene = c + p.cam.xy * cs + vec2(p.cam_rot.x * d0.x - p.cam_rot.y * d0.y, p.cam_rot.y * d0.x + p.cam_rot.x * d0.y);
     vec4 acc = inside ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.012, 0.012, 0.016, 1.0);
     Layers ls = Layers(p.layers);
     for (uint i = 0u; i < p.count; i++) {
         Layer l = ls.l[i];
         // Where `at` comes from in the layer: undo offset, rotation, scale.
-        vec2 q = at - c - vec2(l.x, l.y) * cs;
+        vec2 q = scene - c - vec2(l.x, l.y) * cs;
         q = vec2(l.cos_r * q.x + l.sin_r * q.y, -l.sin_r * q.x + l.cos_r * q.y) / l.scale + c;
         vec2 uv = q / cs;
-        // Outside the focus region (canvas space): 0 inside, 1 outside.
+        // Outside the focus region (scene space): 0 inside, 1 outside.
         float out_f = 0.0;
         if (l.fw > 0.0) {
-            vec2 d = abs((at - c) / cs - vec2(l.fx, l.fy)) / (0.5 * vec2(l.fw, l.fh));
+            vec2 d = abs((scene - c) / cs - vec2(l.fx, l.fy)) / (0.5 * vec2(l.fw, l.fh));
             // Normalised distance: 1 on the edge (rectangle: max; ellipse: length).
             float e = mix(max(d.x, d.y), length(d), l.round);
             float fe = l.feather / max(0.001, 0.5 * min(l.fw, l.fh));

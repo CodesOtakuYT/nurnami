@@ -234,7 +234,8 @@ fn pictureArea(u: *Ui, a: *App) void {
     const s = &a.session;
     // Hoverable: the UI keeps an interactive element's rect (the handles are
     // placed relative to it).
-    const area = u.box(M.init().fillMaxWidth().weighted(1).hoverable(), .{});
+    // Clipped: the handles of a clip bigger than the monitor stay in it.
+    const area = u.box(M.init().fillMaxWidth().weighted(1).hoverable().clipped(), .{});
     defer area.end();
     // A press on the picture (not on the selected clip's handles): select the
     // topmost visible video clip there, as composited at the playhead — and
@@ -271,7 +272,10 @@ fn pictureArea(u: *Ui, a: *App) void {
     const xf = s.shownTransform(c);
     const k = pl[2] / @as(f32, @floatFromInt(s.canvas[0])); // screen px per canvas px
     var pts: [4][2]f32 = s.clipCorners(c.source, xf);
-    for (&pts) |*q| q.* = .{ pl[0] + q[0] * k, pl[1] + q[1] * k };
+    for (&pts) |*q| {
+        const f = s.throughCamera(q.*); // as the camera shows it
+        q.* = .{ pl[0] + f[0] * k, pl[1] + f[1] * k };
+    }
     const centre: [2]f32 = .{ (pts[0][0] + pts[2][0]) / 2, (pts[0][1] + pts[2][1]) / 2 };
     // The rotate knob: 28 px out from the top edge's middle, along the clip's up.
     const top_mid: [2]f32 = .{ (pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2 };
@@ -304,8 +308,11 @@ fn pictureArea(u: *Ui, a: *App) void {
         var n = h.start_xf;
         switch (h.mode) {
             .move => {
-                n.x = h.start_xf.x + (ptr[0] - h.start_ptr[0]) / pl[2];
-                n.y = h.start_xf.y + (ptr[1] - h.start_ptr[1]) / pl[3];
+                // The pointer's travel in the scene (back through the camera).
+                const a0 = s.fromCamera(.{ (h.start_ptr[0] - pl[0]) / k, (h.start_ptr[1] - pl[1]) / k });
+                const a1 = s.fromCamera(.{ (ptr[0] - pl[0]) / k, (ptr[1] - pl[1]) / k });
+                n.x = h.start_xf.x + (a1[0] - a0[0]) / @as(f32, @floatFromInt(s.canvas[0]));
+                n.y = h.start_xf.y + (a1[1] - a0[1]) / @as(f32, @floatFromInt(s.canvas[1]));
             },
             .scale => {
                 const d0 = @max(1, dist(h.start_ptr, centre));
@@ -365,7 +372,10 @@ fn clipUnder(s: *const editor.ProjectSession, place: [4]f32, at: [2]f32) ?u64 {
         const ci = tr.clipAt(head) orelse continue;
         const c = tr.clips.items[ci];
         var q = s.clipCorners(c.source, s.shownTransform(c));
-        for (&q) |*p| p.* = .{ place[0] + p[0] * k, place[1] + p[1] * k };
+        for (&q) |*p| {
+            const f = s.throughCamera(p.*);
+            p.* = .{ place[0] + f[0] * k, place[1] + f[1] * k };
+        }
         if (inQuad(q, at)) return c.id;
     }
     return null;
@@ -408,9 +418,12 @@ fn inspector(u: *Ui, a: *App) void {
     const col = u.scrollColumn(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(10, 10)), .{ .spacing = 10 });
     defer col.end();
     const id = s.selected orelse {
-        const msg = u.box(M.init().fillMaxWidth().height(120), .{ .content_align = .{ .center, .center } });
-        defer msg.end();
-        _ = u.text(.{}, "Select a clip", .{ .color = u.theme.colors.on_surface_dim });
+        {
+            const msg = u.box(M.init().fillMaxWidth().height(48), .{ .content_align = .{ .center, .center } });
+            defer msg.end();
+            _ = u.text(.{}, "Select a clip to edit it", .{ .color = u.theme.colors.on_surface_dim });
+        }
+        cameraCard(u, a);
         return;
     };
     const c = pr.clip(id) orelse return;
@@ -518,6 +531,46 @@ fn sliders(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip, title:
         inline for (list) |f| @field(r, f.field) = @field(@import("timeline").Project.Transform{}, f.field);
         a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = r } } });
     };
+}
+
+/// The virtual camera over the whole picture: where it looks, zoom, roll; keyed
+/// like a clip (with keys, changes set the key at the playhead).
+fn cameraCard(u: *Ui, a: *App) void {
+    const s = &a.session;
+    const card = section(u, "Camera");
+    defer card.end();
+    const head = s.playhead();
+    const xf = s.cameraXf(head);
+    const Sl = struct { label: []const u8, field: []const u8, lo: f32, hi: f32, fmt: []const u8 };
+    const list = [_]Sl{
+        .{ .label = "Look X", .field = "x", .lo = -1, .hi = 1, .fmt = "{d:.3}" },
+        .{ .label = "Look Y", .field = "y", .lo = -1, .hi = 1, .fmt = "{d:.3}" },
+        .{ .label = "Zoom", .field = "scale", .lo = 0.25, .hi = 4, .fmt = "{d:.2}×" },
+        .{ .label = "Roll", .field = "rotation", .lo = -180, .hi = 180, .fmt = "{d:.1}°" },
+    };
+    var n = xf;
+    var changed = false;
+    var done = false;
+    inline for (list, 0..) |f, i| {
+        u.key(600 + i);
+        const v = @field(xf, f.field);
+        field(u, f.label, f.fmt, .{v});
+        const sl = w.slider(u, M.init().fillMaxWidth(), (v - f.lo) / (f.hi - f.lo), .{ .thumb = 12 });
+        if (sl.dragged) |fr| {
+            @field(n, f.field) = f.lo + fr * (f.hi - f.lo);
+            changed = true;
+        }
+        if (sl.interaction.released) done = true;
+    }
+    if (changed) s.previewCamera(n);
+    if (done) if (s.live_camera) |l| a.act(.{ .edit = .{ .camera = l } });
+    const cam = s.project.camera;
+    const here = cam.keys.find(head, editor.ProjectSession.key_tol) != null;
+    field(u, "Keys", "{d}{s}", .{ cam.keys.n, if (here) " · one here" else "" });
+    const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 4 });
+    defer row.end();
+    if (w.textButton(u, if (here) "Remove key" else "Add key", .{ .icon = if (here) icons.minus else icons.plus, .tooltip = "Camera keyframe at the playhead" }).clicked) a.act(.{ .edit = .toggle_camera_key });
+    if (w.textButton(u, "Reset", .{ .icon = icons.@"rotate-ccw", .tooltip = "Looking at the whole frame" }).clicked) a.act(.{ .edit = .{ .camera = .{} } });
 }
 
 /// Keyframes: one at the playhead (add / remove), the previous / next, and how
