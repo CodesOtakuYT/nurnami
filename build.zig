@@ -41,6 +41,7 @@ const libs = [_]Lib{
     .{ .name = "flex", .deps = &.{"geom"}, .vendored = &.{"yoga"} },
     .{ .name = "dbus", .deps = &.{"sys"}, .c_libs = &.{"libsystemd"} },
     .{ .name = "portal", .deps = &.{ "sys", "dbus" } },
+    .{ .name = "store", .deps = &.{ "sys", "portal" } },
     .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample", "libavfilter", "libswscale" } },
     // L1 — device/platform libraries, independent of each other
     .{ .name = "gpu", .deps = &.{ "sys", "geom", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{ "test_gradient.comp", "quad.vert", "quad.frag", "yuv_to_rgba.comp", "rgb_to_yuv.comp" } },
@@ -87,7 +88,7 @@ const libs = [_]Lib{
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
     .{ .name = "scene", .deps = &.{ "flex", "gpu", "geom" } },
     // L4 — runtime: orchestrates everything
-    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal" } },
+    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" } },
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
     .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container" }, .c_from = "container" },
 };

@@ -35,6 +35,9 @@ pub const Compositor = @import("Compositor.zig");
 pub const audio = @import("audio");
 pub const dbus = @import("dbus");
 pub const portal = @import("portal");
+pub const store = @import("store");
+pub const Document = store.Document;
+pub const Files = store.Files;
 const vk = gpu.vk;
 const c = wl.c;
 
@@ -99,6 +102,9 @@ pub const Runtime = struct {
     /// The session D-Bus (desktop portals: file dialogs …), on this loop; opened
     /// on first use.
     bus: ?*dbus.Bus = null,
+    /// The process (set by the app: `setProcess`): file access, environment, and
+    /// the app's name (its state directory).
+    files: ?Files = null,
     /// SIGINT/SIGTERM (sys.Signals): apps leave their loop on `stopRequested`.
     signals: sys.Signals = undefined,
     /// Per-seat input focus (one entry per live wl seat).
@@ -198,6 +204,12 @@ pub const Runtime = struct {
         return rt.signals.stopRequested();
     }
 
+    /// What the process gives every app: file access, the environment, and the
+    /// app's name (its state lives in $XDG_STATE_HOME/nurnami/<name>/).
+    pub fn setProcess(rt: *Runtime, io: std.Io, env: *const std.process.Environ.Map, name: []const u8) void {
+        rt.files = .{ .io = io, .env = env, .app = name };
+    }
+
     /// The session bus (opened and attached to this loop on first use).
     pub fn sessionBus(rt: *Runtime) !*dbus.Bus {
         if (rt.bus) |b| return b;
@@ -207,6 +219,16 @@ pub const Runtime = struct {
         b.attach(&rt.loop);
         rt.bus = b;
         return b;
+    }
+
+    /// For documents: the desktop's dialogs through this runtime.
+    pub fn chooser(rt: *Runtime) store.Document.Chooser {
+        return .{ .ctx = rt, .start = struct {
+            fn f(ctx: *anyopaque, o: portal.FileChooser.Options) anyerror!*portal.FileChooser {
+                const r: *Runtime = @ptrCast(@alignCast(ctx));
+                return r.chooseFiles(o);
+            }
+        }.f };
     }
 
     /// The desktop's Open / Save dialog (xdg-desktop-portal). Poll the request's
