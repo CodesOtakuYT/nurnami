@@ -267,6 +267,13 @@ pub fn prepend(pkt: *c.AVPacket, head: []const u8) !void {
     try replaceData(pkt, both);
 }
 
+/// Draws a whole frame for a rendered run: at time `t_ns` into the storage image
+/// `target` (`size`); the semaphores the drawing's submit must wait on (its inputs).
+pub const Draw = struct {
+    ctx: *anyopaque,
+    record: *const fn (ctx: *anyopaque, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, target: gpu.Heap.Index, size: [2]u32, t_ns: i64) anyerror![]const vk.SemaphoreSubmitInfo,
+};
+
 /// One re-encoded run: its encoder and the RGBA frames in flight (shared with
 /// media.cut, which re-encodes the GOPs at its cuts).
 pub const Segment = struct {
@@ -276,7 +283,8 @@ pub const Segment = struct {
     heap: *gpu.Heap,
     conv: *Converter,
     rec: *gpu.Recorder,
-    dec: *Decoder,
+    /// The run's frames come decoded (cut, smart render) — or drawn (`rendered`).
+    dec: ?*Decoder,
     mux: *container.Mux,
     v_out: u32,
     params: *const c.AVCodecParameters,
@@ -306,7 +314,7 @@ pub const Segment = struct {
 
     pub fn start(s: *Segment, reorder: i64) !void {
         s.reorder = reorder;
-        s.dec.reset();
+        if (s.dec) |d| d.reset();
         s.enc = try Encoder.open(s.gpa, s.dev, .{
             .codec = s.codec,
             .width = @intCast(s.params.width),
@@ -327,24 +335,46 @@ pub const Segment = struct {
     }
 
     pub fn finish(s: *Segment) !void {
-        try s.dec.send(null);
-        try s.drain();
+        if (s.dec) |d| {
+            try d.send(null);
+            try s.drain();
+        }
         const enc = s.enc.?;
         try enc.flush();
         try s.writePackets();
         enc.close();
         s.enc = null;
-        s.dec.reset();
+        if (s.dec) |d| d.reset();
         s.restore_params = true;
     }
 
     /// Every frame the decoder has ready: convert, draw, encode.
     pub fn drain(s: *Segment) !void {
-        while (try s.dec.receive()) |f| {
-            defer s.dec.release(f);
+        const dec = s.dec.?;
+        while (try dec.receive()) |f| {
+            defer dec.release(f);
             try s.frame(f);
             try s.writePackets();
         }
+    }
+
+    /// A drawn frame (no decoder): `draw` records the whole picture (opaque
+    /// R'G'B' in the stream's encoding) into the run's image of the stream's size;
+    /// encoded at `pts` (stream time base, output place).
+    pub fn rendered(s: *Segment, draw: Draw, t_ns: i64, pts: i64) !void {
+        const enc = s.enc.?;
+        const size: [2]u32 = .{ @intCast(s.params.width), @intCast(s.params.height) };
+        const slot = try s.slotOf(size, if (Encoder.signalOf(s.params).yuv.depth > 8) .r16g16b16a16_unorm else .r8g8b8a8_unorm);
+        try enc.timeline().wait(s.ctx, slot.done);
+        const cmd = try s.rec.begin(s.ctx);
+        s.heap.bind(cmd);
+        gpu.barrier(cmd, gpu.Scope.compute_sample, gpu.Scope.compute_write);
+        const waits = try draw.record(draw.ctx, s.rec, cmd, slot.storage, size, t_ns);
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
+        const value = try s.rec.submit(s.ctx, waits, &.{});
+        slot.done = try enc.encodeImage(slot.image, .{ .semaphore = s.rec.timeline.semaphore, .value = value, .stage_mask = .{ .compute_shader = true }, .device_index = 0 }, pts);
+        s.stats.frames_encoded += 1;
+        try s.writePackets();
     }
 
     fn frame(s: *Segment, f: Decoder.Frame) !void {
@@ -395,17 +425,20 @@ pub const Segment = struct {
 
     /// The next ring image, (re)created at the frame's size and depth.
     fn slotFor(s: *Segment, f: Decoder.Frame) !*Slot {
+        return s.slotOf(.{ f.width, f.height }, if (f.color.bit_depth > 8) .r16g16b16a16_unorm else .r8g8b8a8_unorm);
+    }
+
+    fn slotOf(s: *Segment, size: [2]u32, fmt: vk.Format) !*Slot {
         const i = s.next;
         s.next = (s.next + 1) % ring;
-        const fmt: vk.Format = if (f.color.bit_depth > 8) .r16g16b16a16_unorm else .r8g8b8a8_unorm;
         if (s.images[i]) |*sl| {
-            if (sl.size[0] == f.width and sl.size[1] == f.height and sl.image.format == fmt) return sl;
+            if (sl.size[0] == size[0] and sl.size[1] == size[1] and sl.image.format == fmt) return sl;
             try s.enc.?.timeline().wait(s.ctx, sl.done);
             s.freeSlot(i);
         }
-        const id = try s.ctx.resources.createImage(s.ctx, "media: smart render frame", .{ .format = fmt, .extent = .{ .width = f.width, .height = f.height }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+        const id = try s.ctx.resources.createImage(s.ctx, "media: smart render frame", .{ .format = fmt, .extent = .{ .width = size[0], .height = size[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
         const img = s.ctx.resources.get(.image, id);
-        s.images[i] = .{ .id = id, .image = img, .storage = try s.heap.image(s.ctx, .storage, img.handle, img.format), .done = 0, .size = .{ f.width, f.height } };
+        s.images[i] = .{ .id = id, .image = img, .storage = try s.heap.image(s.ctx, .storage, img.handle, img.format), .done = 0, .size = size };
         const cmd = try s.rec.begin(s.ctx);
         img.initBarrier(cmd, gpu.Scope.compute_write);
         _ = try s.rec.submit(s.ctx, &.{}, &.{});

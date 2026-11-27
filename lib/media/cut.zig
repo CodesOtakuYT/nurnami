@@ -26,6 +26,7 @@ const Encoder = @import("Encoder.zig");
 const Converter = @import("Converter.zig");
 const nal = @import("nal.zig");
 const sr = @import("smart_render.zig");
+const vk = gpu.vk;
 
 pub const Span = struct {
     path: []const u8,
@@ -34,10 +35,19 @@ pub const Span = struct {
     out: i64,
 };
 
+/// A stretch of the output: a file's span (copied where it can be), or frames
+/// drawn for it (encoded in the files' format: closed GOPs, IDR first).
+pub const Piece = union(enum) {
+    file: Span,
+    rendered: struct { len: i64, draw: sr.Draw, t0: i64 = 0 },
+};
+
 pub const Options = struct {
-    /// Spans done of `total`.
+    /// Pieces done of `total`.
     progress: ?sr.Progress = null,
     qp: ?u8 = null,
+    /// Copy the files' audio (else the output has video only: the caller adds its own).
+    audio: bool = true,
 };
 
 pub const Stats = sr.Stats;
@@ -53,15 +63,28 @@ const Gop = struct {
 };
 
 pub fn render(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, spans: []const Span, out_path: []const u8, o: Options) !Stats {
-    if (spans.len == 0) return error.NothingToExport;
+    const pieces = try gpa.alloc(Piece, spans.len);
+    defer gpa.free(pieces);
+    for (pieces, spans) |*p, s| p.* = .{ .file = s };
+    return renderPieces(gpa, dev, heap, pieces, out_path, o);
+}
+
+/// Files' spans and drawn stretches end to end: the output takes the first file
+/// span's video format (every file span must match it; drawn frames are encoded
+/// in it).
+pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, pieces: []const Piece, out_path: []const u8, o: Options) !Stats {
+    if (pieces.len == 0) return error.NothingToExport;
     var stats: Stats = .{};
     const ctx = dev.ctx;
 
-    // The output's streams: the first source's video and best audio.
-    const first = try container.Demux.open(gpa, spans[0].path);
+    // The output's streams: the first file's video (and best audio).
+    const first_span = for (pieces) |p| {
+        if (p == .file) break p.file;
+    } else return error.NoFileSpan;
+    const first = try container.Demux.open(gpa, first_span.path);
     defer first.close();
     const vi0 = first.best(.video) orelse return error.NoVideo;
-    const ai0 = first.best(.audio);
+    const ai0 = if (o.audio) first.best(.audio) else null;
     const vst0 = first.stream(vi0);
     const codec: Encoder.Codec = switch (vst0.params.codec_id) {
         c.AV_CODEC_ID_H264 => .h264,
@@ -91,15 +114,22 @@ pub fn render(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, spans: []co
     defer gops.deinit(gpa);
     var gops_of: ?[]const u8 = null;
 
-    var at_ns: i64 = 0; // the span's start in the output
-    for (spans, 0..) |sp, n| {
+    var at_ns: i64 = 0; // the piece's start in the output
+    for (pieces, 0..) |piece, n| {
+        if (piece == .rendered) {
+            try renderedPiece(gpa, dev, heap, &conv, &rec, mux, v_out, vst0, codec, first.fmt.streams[vi0].*.avg_frame_rate, piece.rendered, at_ns, &last_v, o, &stats);
+            at_ns += piece.rendered.len;
+            if (o.progress) |pr| pr.f(pr.ctx, n + 1, pieces.len);
+            continue;
+        }
+        const sp = piece.file;
         if (sp.out <= sp.in) return error.EmptySpan;
         const src = try container.Demux.open(gpa, sp.path);
         defer src.close();
         const vi = src.best(.video) orelse return error.NoVideo;
         const vst = src.stream(vi);
         if (vst.params.codec_id != vst0.params.codec_id or vst.params.width != vst0.params.width or vst.params.height != vst0.params.height or c.av_cmp_q(vst.time_base, vst0.time_base) != 0) return error.IncompatibleSources;
-        const ai = src.best(.audio);
+        const ai = if (o.audio) src.best(.audio) else null;
         if ((ai == null) != (ai0 == null)) return error.IncompatibleSources;
         if (ai) |x| {
             const a = src.stream(x);
@@ -240,6 +270,12 @@ pub fn render(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, spans: []co
                     }
                     pkt.pts += v_shift;
                     if (pkt.dts != c.AV_NOPTS_VALUE) pkt.dts += v_shift;
+                    // No dts (MKV stores pts only) after packets we wrote: the
+                    // muxer's own guess would restart; the next free one keeps
+                    // decode order (and stays at or before the pts).
+                    if (pkt.dts == c.AV_NOPTS_VALUE) if (last_v) |l| {
+                        pkt.dts = l + 1;
+                    };
                     sr.monotonic(pkt, &last_v);
                     try mux.write(v_out, pkt);
                     stats.packets_copied += 1;
@@ -253,10 +289,51 @@ pub fn render(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, spans: []co
         }
         if (seg.enc != null) try seg.finish();
         at_ns += sp.out - sp.in;
-        if (o.progress) |pr| pr.f(pr.ctx, n + 1, spans.len);
+        if (o.progress) |pr| pr.f(pr.ctx, n + 1, pieces.len);
     }
     try mux.finish();
     return stats;
+}
+
+/// A drawn stretch: frames at the stream's rate from `at_ns`, drawn by the
+/// piece's `draw` (its times from `t0`), encoded as one closed run.
+fn renderedPiece(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, conv: *Converter, rec: *gpu.Recorder, mux: *container.Mux, v_out: u32, vst0: container.Demux.Stream, codec: Encoder.Codec, rate: c.AVRational, r: @FieldType(Piece, "rendered"), at_ns: i64, last_v: *?i64, o: Options, stats: *Stats) !void {
+    const ns = container.Demux.ns_base;
+    const fr = if (rate.num > 0 and rate.den > 0) rate else c.AVRational{ .num = 30, .den = 1 };
+    const frame_ns: i64 = @divTrunc(@as(i64, fr.den) * std.time.ns_per_s, fr.num);
+    const frames: i64 = @max(1, @divTrunc(r.len + @divTrunc(frame_ns, 2), frame_ns));
+    var frm = try nal.framing(gpa, if (codec == .h264) .h264 else .hevc, if (vst0.params.extradata) |e| e[0..@intCast(vst0.params.extradata_size)] else &.{});
+    defer frm.deinit(gpa);
+    var seg: sr.Segment = .{
+        .ctx = dev.ctx,
+        .gpa = gpa,
+        .dev = dev,
+        .heap = heap,
+        .conv = conv,
+        .rec = rec,
+        .dec = null,
+        .mux = mux,
+        .v_out = v_out,
+        .params = vst0.params,
+        .tb = vst0.time_base,
+        .framerate = fr,
+        .codec = codec,
+        .overlay = null,
+        .qp = o.qp,
+        .stats = stats,
+        .framing = &frm,
+        .last_dts = last_v,
+    };
+    defer seg.freeRing();
+    try seg.start(0);
+    var k: i64 = 0;
+    while (k < frames) : (k += 1) {
+        const t = k * frame_ns;
+        try seg.rendered(r.draw, r.t0 + t, c.av_rescale_q(at_ns + t, ns, vst0.time_base));
+    }
+    try seg.finish();
+    stats.gops += 1;
+    stats.reencoded_gops += 1;
 }
 
 /// `render` on its own thread (the spans and paths copied).
@@ -404,4 +481,59 @@ test "cut: whole GOPs copied, cut GOPs re-encoded to the frame, timestamps conti
         n += 1;
     }
     try std.testing.expectEqual(@as(usize, 22), n);
+}
+
+test "cut: a drawn stretch between file spans — encoded in the files' format, timestamps continuous" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    var dev = try Device.init(&single.ctx);
+    defer dev.deinit();
+    var heap = try gpu.Heap.init(&single.ctx, gpa);
+    defer heap.deinit(&single.ctx, gpa);
+    const src = @import("test_media").h264_gops; // 30 frames at 30 fps, keyframe every 10
+    const ms = std.time.ns_per_ms;
+    // Draws black frames (a composite of nothing) and counts them.
+    const Black = struct {
+        comp: @import("Composite.zig"),
+        ctx: *const gpu.Context,
+        heap: *gpu.Heap,
+        drawn: u32 = 0,
+        fn record(ctx: *anyopaque, _: *gpu.Recorder, cmd: vk.CommandBufferProxy, target: gpu.Heap.Index, size: [2]u32, _: i64) anyerror![]const vk.SemaphoreSubmitInfo {
+            const b: *@This() = @ptrCast(@alignCast(ctx));
+            b.comp.record(b.ctx, cmd, b.heap, &.{}, target, size, @import("Composite.zig").View.identity(size));
+            b.drawn += 1;
+            return &.{};
+        }
+    };
+    var black: Black = .{ .comp = try @import("Composite.zig").init(&single.ctx), .ctx = &single.ctx, .heap = &heap };
+    defer black.comp.deinit(&single.ctx);
+    const pieces = [_]Piece{
+        .{ .file = .{ .path = src, .in = 0, .out = 333 * ms } }, // GOP 1: copied
+        .{ .rendered = .{ .len = 300 * ms, .draw = .{ .ctx = &black, .record = Black.record } } }, // 9 frames
+        .{ .file = .{ .path = src, .in = 333 * ms, .out = 667 * ms } }, // GOP 2: copied
+    };
+    var buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrintSentinel(&buf, "/tmp/nurnami-cut-drawn-{d}.mkv", .{std.os.linux.getpid()}, 0);
+    defer if (std.c.getenv("NURNAMI_KEEP") == null) {
+        _ = std.os.linux.unlink(out.ptr);
+    };
+    const st = try renderPieces(gpa, &dev, &heap, &pieces, out, .{ .audio = false });
+    try std.testing.expectEqual(@as(u32, 9), black.drawn);
+    try std.testing.expectEqual(@as(u64, 9), st.frames_encoded);
+    try std.testing.expectEqual(@as(u32, 1), st.reencoded_gops);
+    // 10 copied + 9 drawn + 10 copied frames, evenly spaced, no gap.
+    const dec = try Decoder.open(gpa, &dev, out);
+    defer dec.close();
+    var n: usize = 0;
+    var prev: ?i64 = null;
+    while (try dec.next()) |f| {
+        defer dec.release(f);
+        if (prev) |p| try std.testing.expect(f.pts_ns - p > 25 * ms and f.pts_ns - p < 42 * ms);
+        prev = f.pts_ns;
+        n += 1;
+    }
+    std.debug.print("cut drawn: {d} frames, last at {d} ms\n", .{ n, @divTrunc(prev.?, ms) });
+    try std.testing.expectEqual(@as(usize, 29), n);
 }
