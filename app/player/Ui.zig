@@ -286,8 +286,12 @@ fn drawingLayer(u: *Ui, a: *App) void {
     const area = u.box(M.init().fillMaxSize(), .{});
     defer area.end();
     const over = M.init().size(r[2], r[3]).offsetBy(r[0], r[1]).floatingOver();
+    // Keyed: the picture appears once something is drawn on this frame, and the
+    // ink surface must keep its identity (and the press in progress) when it does.
+    u.key(1);
     if (shown) _ = u.vector(over, &a.drawing, .{});
     if (!a.draw.on) return;
+    u.key(2);
     const ink = w.ink(u, over);
     const t = a.frameTime();
     if (ink.eraser) {
