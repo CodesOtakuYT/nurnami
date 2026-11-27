@@ -7,11 +7,9 @@
 //!
 //! Stops at the stroke's end, the end of the video, or `max_ns` of tracking —
 //! and where the target is lost, which ends the stroke there (Track.lost_at): a
-//! scene cut, points tearing apart, or all of them pushed out of the frame. A cut
-//! is a pair whose forward and backward vectors stop agreeing (under 25 % of grid
-//! cells, codotaka2's reliability gate — on BBB normal pairs sit at a median of
-//! 0.999, p10 0.973) and the next pair agreeing again; a run of disagreeing pairs
-//! is hard motion (blur, whip pans), which tracking rides through.
+//! scene cut (few grid cells whose forward and backward vectors agree — as
+//! codotaka2's reliability gate; frames of different shots share no content),
+//! points tearing apart, or most of them pushed out of the frame.
 const Tracker = @This();
 const std = @import("std");
 const gpu = @import("gpu");
@@ -99,17 +97,6 @@ pub fn join(j: *Tracker) Result {
     return out;
 }
 
-/// Forget the last frame tracked (a cut was confirmed one frame late: the frame
-/// after it belongs to the other shot).
-fn dropLast(j: *Tracker) void {
-    j.lock.lock();
-    defer j.lock.unlock();
-    if (j.frames.items.len == 0) return;
-    j.frames.items.len -= 1;
-    j.at.items.len -= j.points.len;
-    j.count.store(j.frames.items.len, .release);
-}
-
 fn run(j: *Tracker) void {
     j.result = j.work();
     j.finished.store(true, .release);
@@ -146,8 +133,6 @@ fn work(j: *Tracker) !root.Track {
     defer gpa.free(fwd);
 
     var k: u32 = 0;
-    // A pair that disagreed, awaiting the next to tell a cut from hard motion.
-    var suspect: ?i64 = null;
     // The stroke was drawn on the frame shown at t0 (a half frame early: spans
     // start half a frame before their frame).
     while (try dec.next()) |f| {
@@ -186,18 +171,11 @@ fn work(j: *Tracker) !root.Track {
             const est = it.est;
             const g = it.of.grid_size;
             // A cut: frames of different shots share no content, so the forward
-            // and backward vectors stop agreeing almost everywhere — for one pair.
-            // Decide a pair later: agreeing again after a single drop = that drop
-            // was a cut; still disagreeing = hard motion, keep going.
-            const ok = consistent(grid, fwd, g) >= 0.25;
-            if (suspect) |cut_pts| {
-                if (ok) {
-                    j.lost_at = cut_pts;
-                    j.dropLast(); // the frame after the cut belongs to the other shot
-                    break;
-                }
+            // and backward vectors stop agreeing almost everywhere.
+            if (consistent(grid, fwd, g) < 0.25) {
+                j.lost_at = f.pts_ns;
+                break;
             }
-            suspect = if (ok) null else f.pts_ns;
             var moved: f32 = 0;
             var spread: f32 = 0;
             const before = try gpa.dupe([2]f32, cur);
@@ -220,7 +198,7 @@ fn work(j: *Tracker) !root.Track {
             }
             var at_edge: usize = 0;
             for (cur) |p| at_edge += @intFromBool(p[0] <= 0.001 or p[0] >= 0.999 or p[1] <= 0.001 or p[1] >= 0.999);
-            if ((spread > 48 and spread > 4 * moved) or at_edge == cur.len) {
+            if ((spread > 48 and spread > 4 * moved) or at_edge * 2 > cur.len) {
                 j.lost_at = f.pts_ns;
                 break;
             }
