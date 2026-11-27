@@ -166,6 +166,8 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     var sb: [24]u8 = undefined;
     const speed: []const u8 = (if (p.unclocked) std.fmt.bufPrint(&sb, "max {d:.1}×", .{p.rate}) else std.fmt.bufPrint(&sb, "{d}×", .{p.speed})) catch "";
     if (w.textButton(u, speed, .{ .min_width = 64, .icon = if (p.unclocked) icons.zap else icons.gauge, .tooltip = "Speed ([ ])", .color = if (p.speed == 1 and !p.unclocked) null else u.theme.colors.primary }).clicked) a.act(.{ .toggle_menu = .speed });
+    if (w.iconButton(u, icons.sparkles, .{ .tint = if (a.interpolate) u.theme.colors.primary else null, .tooltip = if (a.interpolate) "Motion interpolation: on (I)" else "Motion interpolation: off (I)" }).clicked) a.act(.toggle_interpolate);
+    if (w.iconButton(u, icons.@"pen-line", .{ .tint = if (a.draw.on) u.theme.colors.primary else null, .tooltip = "Draw on frames (E)" }).clicked) a.act(.toggle_draw);
     if (w.iconButton(u, icons.captions, .{ .tint = if (a.sub_choice == .off) u.theme.colors.on_surface_dim else null, .tooltip = "Subtitles (C)" }).clicked) a.act(.{ .toggle_menu = .subtitles });
     if (w.iconButton(u, icons.@"audio-lines", .{ .tooltip = "Audio track (A)" }).clicked) a.act(.{ .toggle_menu = .audio });
     if (w.iconButton(u, icons.camera, .{ .tooltip = "Screenshot (S)" }).clicked) a.act(.screenshot);
