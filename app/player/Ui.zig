@@ -26,6 +26,8 @@ pub const State = struct {
     osd_until: i64 = 0,
     /// The seek bar is being dragged (scrubbing).
     seeking: bool = false,
+    /// The pointer is over the control bar (keeps it up).
+    over_controls: bool = false,
 
     /// Show the controls for a while (any interaction).
     pub fn poke(s: *State) void {
@@ -83,7 +85,7 @@ pub fn update(a: *App) void {
 
 fn controlsShown(a: *const App) bool {
     const p = a.player;
-    return a.ui_state.seeking or a.menu != null or p.paused() or p.finished() or a.ui.hovering() or sys.time.monotonicNs() < a.ui_state.osd_until;
+    return a.ui_state.seeking or a.menu != null or p.paused() or p.finished() or a.ui_state.over_controls or sys.time.monotonicNs() < a.ui_state.osd_until;
 }
 
 // ── composition ───────────────────────────────────────────────────────────
@@ -91,6 +93,7 @@ fn controlsShown(a: *const App) bool {
 fn content(u: *Ui, a: *App) void {
     const shown = controlsShown(a);
     const fade = u.animate(if (shown) 1 else 0, 180);
+    a.ui_state.over_controls = false; // set again if the bar is composed
 
     // The whole window: click to pause, double-click for fullscreen, wheel = volume.
     const root = u.box(M.init().fillMaxSize().hoverable(), .{});
@@ -127,6 +130,7 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     defer dock.end();
     const bar = u.column(M.init().fillMaxWidth().verticalGradient(.{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0.62 }).padding(.{ .left = 12, .right = 12, .top = 60, .bottom = 8 }).alphaOf(fade).hoverable(), .{ .spacing = 2 });
     defer bar.end();
+    a.ui_state.over_controls = u.pointerIn(bar.interaction.rect);
 
     seekBar(u, a);
 
@@ -173,7 +177,7 @@ fn seekBar(u: *Ui, a: *App) void {
         var buf: [24]u8 = undefined;
         const label: []const u8 = std.fmt.bufPrint(&buf, "{f}", .{Time{ .ns = @intFromFloat(s.interaction.fraction[0] * fd) }}) catch "";
         const x = s.interaction.fraction[0] * s.interaction.rect.w - 30;
-        const bubble = u.box(M.init().height(28).padding(.xy(10, 0)).background(u.theme.colors.surface).rounded(6).offsetBy(std.math.clamp(x, 0, s.interaction.rect.w - 60), -34), .{ .content_align = .{ .center, .center } });
+        const bubble = u.box(M.init().height(28).padding(.xy(10, 0)).background(u.theme.colors.surface).rounded(6).floatingOver().offsetBy(std.math.clamp(x, 0, s.interaction.rect.w - 60), -34), .{ .content_align = .{ .center, .center } });
         defer bubble.end();
         _ = u.text(.{}, label, .{});
     }

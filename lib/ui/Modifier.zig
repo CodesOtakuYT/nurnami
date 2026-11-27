@@ -68,6 +68,10 @@ interactive: bool = false,
 cursor: Cursor = .default,
 /// Drawn and hit-tested with this translation (layout is unaffected).
 offset: [2]f32 = .{ 0, 0 },
+/// Takes no space in its parent (tooltips, bubbles, popups): laid out at the
+/// parent's content origin (then `offset`), never changing the parent's size —
+/// so it can't move what's under the pointer that made it appear.
+floating: bool = false,
 
 pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize };
 
@@ -182,6 +186,11 @@ pub fn hoverable(m: Modifier) Modifier {
 pub fn withCursor(m: Modifier, c: Cursor) Modifier {
     var r = m;
     r.cursor = c;
+    return r;
+}
+pub fn floatingOver(m: Modifier) Modifier {
+    var r = m;
+    r.floating = true;
     return r;
 }
 pub fn offsetBy(m: Modifier, x: f32, y: f32) Modifier {

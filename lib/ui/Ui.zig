@@ -301,9 +301,11 @@ pub fn cursor(u: *const Ui) Modifier.Cursor {
     return .default;
 }
 
-/// Something is interactive under the pointer.
-pub fn hovering(u: *const Ui) bool {
-    return u.hover != null;
+/// The pointer is inside `r` (e.g. an Interaction's rect: "over this area,
+/// including its children").
+pub fn pointerIn(u: *const Ui, r: Rect) bool {
+    const p = u.pointer orelse return false;
+    return r.contains(p[0], p[1]);
 }
 
 fn collectTargets(u: *Ui, i: u32, origin: [2]f32) void {
@@ -568,6 +570,7 @@ fn measureContent(u: *Ui, i: u32, c: Constraints) [2]f32 {
             var ch = n.first;
             while (ch != none) : (ch = u.nodes.items[ch].next) {
                 const s = u.measure(ch, c);
+                if (u.nodes.items[ch].m.floating) continue;
                 w = @max(w, s[0]);
                 h = @max(h, s[1]);
             }
@@ -581,12 +584,17 @@ fn measureContent(u: *Ui, i: u32, c: Constraints) [2]f32 {
 fn measureLinear(u: *Ui, i: u32, c: Constraints, horizontal: bool) [2]f32 {
     const main_max = if (horizontal) c.max_w else c.max_h;
     const n0 = u.nodes.items[i];
-    var used: f32 = n0.spacing * @as(f32, @floatFromInt(@max(1, n0.count) - 1));
+    const flow = u.flowCount(i);
+    var used: f32 = n0.spacing * @as(f32, @floatFromInt(@max(1, flow) - 1));
     var cross: f32 = 0;
     var total_weight: f32 = 0;
     var ch = n0.first;
     while (ch != none) : (ch = u.nodes.items[ch].next) {
         const m = u.nodes.items[ch].m;
+        if (m.floating) {
+            _ = u.measure(ch, c);
+            continue;
+        }
         if (m.weight > 0) {
             total_weight += m.weight;
             continue;
@@ -601,7 +609,7 @@ fn measureLinear(u: *Ui, i: u32, c: Constraints, horizontal: bool) [2]f32 {
         ch = n0.first;
         while (ch != none) : (ch = u.nodes.items[ch].next) {
             const node = &u.nodes.items[ch];
-            if (node.m.weight == 0) continue;
+            if (node.m.weight == 0 or node.m.floating) continue;
             const share = leftover * node.m.weight / total_weight;
             // A weighted child gets exactly its share along the main axis.
             var m = node.m;
@@ -615,6 +623,14 @@ fn measureLinear(u: *Ui, i: u32, c: Constraints, horizontal: bool) [2]f32 {
     return if (horizontal) .{ used, cross } else .{ cross, used };
 }
 
+/// Children that take space (not floating).
+fn flowCount(u: *const Ui, i: u32) u32 {
+    var k: u32 = 0;
+    var ch = u.nodes.items[i].first;
+    while (ch != none) : (ch = u.nodes.items[ch].next) k += @intFromBool(!u.nodes.items[ch].m.floating);
+    return k;
+}
+
 /// Positions: `x`,`y` is where the node's margin box starts.
 fn place(u: *Ui, i: u32, x: f32, y: f32) void {
     const n = &u.nodes.items[i];
@@ -625,6 +641,10 @@ fn place(u: *Ui, i: u32, x: f32, y: f32) void {
             var ch = n.first;
             while (ch != none) : (ch = u.nodes.items[ch].next) {
                 const c = u.nodes.items[ch];
+                if (c.m.floating) {
+                    u.place(ch, inner.x, inner.y);
+                    continue;
+                }
                 const ow = c.size[0] + c.m.outer.horizontal();
                 const oh = c.size[1] + c.m.outer.vertical();
                 u.place(ch, inner.x + alignOffset(n.content_align[0], inner.w - ow), inner.y + alignOffset(n.content_align[1], inner.h - oh));
@@ -649,9 +669,10 @@ fn placeLinear(u: *Ui, i: u32, inner: Rect, horizontal: bool) void {
     var ch = n.first;
     while (ch != none) : (ch = u.nodes.items[ch].next) {
         const c = u.nodes.items[ch];
+        if (c.m.floating) continue;
         total += if (horizontal) c.size[0] + c.m.outer.horizontal() else c.size[1] + c.m.outer.vertical();
     }
-    const count: f32 = @floatFromInt(n.count);
+    const count: f32 = @floatFromInt(u.flowCount(i));
     const main = if (horizontal) inner.w else inner.h;
     const free = @max(0, main - total - n.spacing * @max(0, count - 1));
     var pos: f32 = 0;
@@ -669,6 +690,10 @@ fn placeLinear(u: *Ui, i: u32, inner: Rect, horizontal: bool) void {
     ch = n.first;
     while (ch != none) : (ch = u.nodes.items[ch].next) {
         const c = u.nodes.items[ch];
+        if (c.m.floating) {
+            u.place(ch, inner.x, inner.y);
+            continue;
+        }
         const ow = c.size[0] + c.m.outer.horizontal();
         const oh = c.size[1] + c.m.outer.vertical();
         if (horizontal) {
@@ -901,6 +926,27 @@ test "interaction: hover, press, click from last frame's layout; drag fraction" 
     try testing.expect(last.hovered and last.released);
     try testing.expectEqual(@as(f32, 0.75), last.fraction[0]);
     try testing.expectEqual(Modifier.Cursor.pointer, u.cursor());
+}
+
+test "floating children take no space (a bubble can't move what's under it)" {
+    var u = testUi();
+    defer u.deinit();
+    for (0..2) |frame| {
+        u.begin(.{ 200, 200 }, 1, 0);
+        {
+            const col = u.column(.{}, .{});
+            defer col.end();
+            const holder = u.box(Modifier.init().fillMaxWidth(), .{});
+            u.spacer(Modifier.init().height(20).fillMaxWidth());
+            if (frame == 1) u.spacer(Modifier.init().size(60, 28).floatingOver().offsetBy(10, -34));
+            holder.end();
+            u.spacer(Modifier.init().size(10, 10));
+        }
+        u.end();
+        const n = u.nodes.items;
+        try testing.expectEqual(@as(f32, 20), n[2].rect.h); // holder unchanged by the bubble
+        try testing.expectEqual(@as(f32, 20), n[n.len - 1].rect.y); // the next sibling didn't move
+    }
 }
 
 test "animate eases toward a target and reports it is moving" {
