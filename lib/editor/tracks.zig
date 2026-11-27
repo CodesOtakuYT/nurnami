@@ -160,7 +160,8 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     const head = s.playhead();
     // Wheel: zoom keeping the time under the mouse where it is (the playhead if
     // the pointer isn't known).
-    if (it.scroll != 0) {
+    // Ctrl+wheel zooms (a plain wheel scrolls the tracks).
+    if (it.scroll != 0 and u.wheel_mods.ctrl) {
         view.fit = false;
         const k: f64 = if (it.scroll > 0) 1.25 else 0.8;
         const mx: f64 = if (u.pointer) |pp| @max(0, pp[0] - it.rect.x) else @as(f64, @floatFromInt(head - view.start)) / view.ns_per_px;

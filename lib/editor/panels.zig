@@ -169,7 +169,7 @@ fn programBar(u: *Ui, a: *App) void {
     u.textf(.{}, .{ .face = .title }, "{f}", .{Time{ .ns = head }});
     u.textf(M.init().margin(.{ .left = 8 }), .{ .color = u.theme.colors.on_surface_dim }, "/ {f}", .{Time{ .ns = s.project.duration() }});
     u.spacer(M.init().weighted(1));
-    if (w.iconButton(u, icons.maximize, tip(o, "Fit the frame (Shift+F) · wheel zooms, middle-drag pans")).clicked) p.fitView();
+    if (w.iconButton(u, icons.maximize, tip(o, "Fit the frame (Shift+F) · Ctrl+wheel zooms; wheel, Shift+wheel or middle-drag pans")).clicked) p.fitView();
     if (w.iconButton(u, if (a.loop) icons.repeat else icons.@"repeat-off", .{ .size = 30, .icon_size = 16, .tint = if (a.loop) u.theme.colors.primary else null, .tooltip = "Loop (Shift+L)" }).clicked) a.act(.toggle_loop);
 }
 
@@ -191,7 +191,9 @@ fn pictureArea(u: *Ui, a: *App) void {
     // sit on it) zooms; the middle button drags the view. The left button is for
     // the content.
     const over = if (u.pointer) |ptr| area.interaction.rect.contains(ptr[0], ptr[1]) else false;
-    if (over and u.scroll != 0) if (u.pointer) |ptr| a.player().zoomAt(ptr, if (u.scroll < 0) 1.2 else 1.0 / 1.2);
+    // Ctrl+wheel zooms toward the pointer; the wheel pans (Shift: sideways).
+    if (over and u.scroll != 0 and u.wheel_mods.ctrl) if (u.pointer) |ptr| a.player().zoomAt(ptr, if (u.scroll < 0) 1.2 else 1.0 / 1.2);
+    if (over and !u.wheel_mods.ctrl and (u.scroll != 0 or u.scroll_x != 0)) a.player().pan(.{ -u.scroll_x * 4, -u.scroll * 4 });
     const panning = u.remember(?[2]f32, null);
     // A pan starts with a middle press over the picture and follows the pointer
     // until the button goes up (wherever the pointer goes meanwhile).

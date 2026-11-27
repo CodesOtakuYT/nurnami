@@ -200,7 +200,10 @@ pub fn Shell(comptime Panel: type) type {
                 // BTN_LEFT presses; BTN_MIDDLE pans views (it presses nothing).
                 .pointer_button => |b| if (b.button == 274) s.ui.feed(.{ .middle = b.pressed }) else if (b.button == 272) s.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
                 // Shift turns the wheel sideways.
-                .pointer_axis => |ax| s.ui.feed(if (ax.axis == 0 and !ax.mods.shift) .{ .scroll = ax.value } else .{ .scroll_x = ax.value }),
+                .pointer_axis => |ax| {
+                    s.ui.feed(.{ .wheel_mods = .{ .ctrl = ax.mods.ctrl, .shift = ax.mods.shift, .alt = ax.mods.alt } });
+                    s.ui.feed(if (ax.axis == 0 and !ax.mods.shift) .{ .scroll = ax.value } else .{ .scroll_x = ax.value });
+                },
                 .key => |k| if (k.pressed) s.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
                 else => {},
             }

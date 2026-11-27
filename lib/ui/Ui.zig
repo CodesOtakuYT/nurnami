@@ -72,6 +72,9 @@ pub const Input = union(enum) {
     button: struct { pressed: bool, ctrl: bool = false, shift: bool = false, alt: bool = false },
     /// The middle button (panning views): it presses nothing.
     middle: bool,
+    /// The keyboard's modifiers with the wheel events that follow (Ctrl+wheel
+    /// zooms where plain wheel scrolls).
+    wheel_mods: struct { ctrl: bool = false, shift: bool = false, alt: bool = false },
     scroll: f32,
     scroll_x: f32,
     key: Key,
@@ -209,6 +212,8 @@ keys_now: std.ArrayList(Key) = .empty,
 pointer: ?[2]f32 = null,
 /// The next text input made takes the keyboard (`focusNextInput`).
 focus_next_input: bool = false,
+/// The modifiers held with the latest wheel events (see Input.wheel_mods).
+wheel_mods: struct { ctrl: bool = false, shift: bool = false, alt: bool = false } = .{},
 /// The middle button is held (views pan with the pointer while it is).
 middle: bool = false,
 down: bool = false,
@@ -364,6 +369,7 @@ fn processInput(u: *Ui) void {
             u.press();
         } else u.release(),
         .middle => |down| u.middle = down,
+        .wheel_mods => |m| u.wheel_mods = .{ .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt },
         .scroll => |s| u.scroll += s,
         .scroll_x => |s| u.scroll_x += s,
         .key => |k| u.routeKey(k),
@@ -624,7 +630,11 @@ fn scrollable(u: *Ui, kind: Kind, m: Modifier, o: ScrollOptions) ScrollScope {
     const st = u.remember(ScrollState, .{ .horizontal = kind == .row });
     u.nodes.items[s.node].scroll = st;
     const it = s.interaction;
-    st.offset += it.scroll * o.step;
+    // The wheel anywhere over it scrolls it (whatever's under the pointer inside)
+    // — but Ctrl+wheel is for zooming.
+    const over = if (u.pointer) |p| it.rect.contains(p[0], p[1]) else false;
+    const wheel = if (st.horizontal) u.scroll_x else u.scroll;
+    if (over and !u.wheel_mods.ctrl) st.offset += wheel * o.step;
     // Scrollbar drag: press within the bar's strip, then the thumb follows.
     const along = if (st.horizontal) it.pointer[0] else it.pointer[1];
     const across = if (st.horizontal) it.rect.h - it.pointer[1] else it.rect.w - it.pointer[0];
@@ -1543,4 +1553,33 @@ test "a floating child near the window's edge is kept inside it" {
     const y = tip.rect.y + tip.m.offset[1];
     try testing.expect(x >= 4 and x + 100 <= 196);
     try testing.expect(y >= 4);
+}
+
+test "the wheel over anything inside a scroll area scrolls it; Ctrl+wheel doesn't" {
+    var u = testUi();
+    defer u.deinit();
+    var offsets: [3]f32 = undefined;
+    for (0..3) |frame| {
+        if (frame == 1) {
+            u.feed(.{ .motion = .{ 50, 50 } });
+            u.feed(.{ .wheel_mods = .{} });
+            u.feed(.{ .scroll = 1 });
+        }
+        if (frame == 2) {
+            u.feed(.{ .wheel_mods = .{ .ctrl = true } });
+            u.feed(.{ .scroll = 1 });
+        }
+        u.begin(.{ 200, 100 }, 1, 0);
+        {
+            const sc = u.scrollColumn(Modifier.init().size(200, 100), .{});
+            // A hoverable child covering it (like the timeline's tracks).
+            const child = u.box(Modifier.init().size(200, 400).hoverable(), .{});
+            child.end();
+            offsets[frame] = sc.state.offset;
+            sc.end();
+        }
+        u.end();
+    }
+    try testing.expect(offsets[1] > offsets[0]); // the plain wheel scrolled it
+    try testing.expectEqual(offsets[1], offsets[2]); // Ctrl+wheel didn't
 }
