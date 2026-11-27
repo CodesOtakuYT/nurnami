@@ -163,6 +163,9 @@ const Slot = struct { bytes: []align(16) u8, frame: u64, kind: [*:0]const u8 };
 const Target = struct { id: u64, rect: Rect, cursor: Modifier.Cursor, focusable: bool, text_input: bool };
 
 /// A scroll container's state (remembered at its identity).
+/// Wheel units per notch (Wayland reports axis motion in surface pixels).
+pub const wheel_notch: f32 = 15;
+
 pub const ScrollState = struct {
     /// Content scrolled out of view at the start (logical units, ≥ 0).
     offset: f32 = 0,
@@ -644,7 +647,9 @@ fn scrollable(u: *Ui, kind: Kind, m: Modifier, o: ScrollOptions) ScrollScope {
     // — but Ctrl+wheel is for zooming.
     const over = if (u.pointer) |p| it.rect.contains(p[0], p[1]) else false;
     const wheel = if (st.horizontal) u.scroll_x else u.scroll;
-    if (over and !u.wheel_mods.ctrl) st.offset += wheel * o.step;
+    // Wheel values are surface pixels (Wayland: ~15 per notch): a notch is one
+    // step; a touchpad's small deltas scroll smoothly by fractions of one.
+    if (over and !u.wheel_mods.ctrl) st.offset += wheel / wheel_notch * o.step;
     // Scrollbar drag: press within the bar's strip, then the thumb follows.
     const along = if (st.horizontal) it.pointer[0] else it.pointer[1];
     const across = if (st.horizontal) it.rect.h - it.pointer[1] else it.rect.w - it.pointer[0];

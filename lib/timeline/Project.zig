@@ -26,6 +26,8 @@ pub const Source = struct {
     has_audio: bool,
     text: ?TextStyle = null,
     shape: ?ShapeStyle = null,
+    /// Taken out of the media bin (with its clips; undoable): kept so ids stay.
+    removed: bool = false,
 
     /// A picture drawn by the editor (a title, a shape), not a file.
     pub fn drawn(s: Source) bool {
@@ -481,6 +483,8 @@ pub const Edit = union(enum) {
     set_text: struct { clip: ClipId, source: SourceId },
     /// The markers, all at once.
     set_markers: Markers,
+    /// A file out of the media bin (and every clip of it), or back in.
+    set_removed: struct { source: SourceId, removed: bool },
 };
 
 pub const Error = error{ OutOfRange, TooShort, UnknownSource, UnknownClip, Overlap, WrongKind, TrackNotEmpty, NothingToUndo, NothingToRedo } || std.mem.Allocator.Error;
@@ -513,10 +517,13 @@ const Snapshot = struct {
     camera: Camera,
     settings: Settings,
     markers: Markers,
+    /// Per source: out of the bin (sources only grow; this is what changes).
+    removed: []bool,
 
     fn free(s: Snapshot, gpa: std.mem.Allocator) void {
         for (s.tracks) |*t| t.clips.deinit(gpa);
         gpa.free(s.tracks);
+        gpa.free(s.removed);
     }
 };
 
@@ -663,6 +670,11 @@ fn restoreFrom(p: *Project, s: Snapshot) void {
     p.camera = s.camera;
     p.settings = s.settings;
     p.markers = s.markers;
+    // (Sources added since the snapshot: as they are.)
+    for (s.removed, 0..) |r, i| if (i < p.sources.items.len) {
+        p.sources.items[i].removed = r;
+    };
+    p.gpa.free(s.removed);
 }
 
 /// A clip and every clip linked to it.
@@ -712,7 +724,9 @@ fn snapshot(p: *const Project) !Snapshot {
         d.* = try t.clone(p.gpa);
         made += 1;
     }
-    return .{ .tracks = ts, .next_id = p.next_id, .camera = p.camera, .settings = p.settings, .markers = p.markers };
+    const rm = try p.gpa.alloc(bool, p.sources.items.len);
+    for (rm, p.sources.items) |*r, x| r.* = x.removed;
+    return .{ .tracks = ts, .next_id = p.next_id, .camera = p.camera, .settings = p.settings, .markers = p.markers, .removed = rm };
 }
 
 fn swap(p: *Project, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot), empty: Error) Error!void {
@@ -795,6 +809,7 @@ fn check(p: *const Project, e: Edit) Error!void {
             if (!x.xf.valid()) return error.OutOfRange;
         },
         .set_settings => |x| if (!x.valid()) return error.OutOfRange,
+        .set_removed => |x| if (x.source >= p.sources.items.len) return error.UnknownSource,
         .set_markers => |x| for (x.slice(), 0..) |m, i| {
             if (m.t < 0) return error.OutOfRange;
             if (i > 0 and x.items[i - 1].t > m.t) return error.OutOfRange;
@@ -886,6 +901,16 @@ fn change(p: *Project, e: Edit) !void {
         .set_camera => |x| p.camera = x,
         .set_settings => |x| p.settings = x,
         .set_markers => |x| p.markers = x,
+        .set_removed => |x| {
+            p.sources.items[x.source].removed = x.removed;
+            // Out of the bin: its clips go too.
+            if (x.removed) for (p.tracks.items) |*t| {
+                var i: usize = 0;
+                while (i < t.clips.items.len) {
+                    if (t.clips.items[i].source == x.source) _ = t.clips.orderedRemove(i) else i += 1;
+                }
+            };
+        },
         .set_keys => |x| {
             const w = p.find(x.clip).?;
             p.tracks.items[w.track].clips.items[w.index].keys = x.keys;

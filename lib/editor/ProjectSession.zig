@@ -94,6 +94,8 @@ pub const Op = union(enum) {
     cancel_export,
     /// A title (5 s) at the playhead, on top of every picture.
     add_text: []const u8,
+    /// A file out of the media bin, with every clip of it (one undo step).
+    remove_source: Project.SourceId,
     /// A shape (5 s) at the playhead, on top of every picture.
     add_shape: Project.ShapeKind,
     /// A shape clip's look.
@@ -303,7 +305,19 @@ fn followSettings(s: *ProjectSession, at: i64) !void {
 
 /// The project as a document (store.Document): saved as ZON, loaded in its place.
 pub fn codec(s: *ProjectSession) rtm.store.Document.Codec {
-    return .{ .ctx = s, .save = docSave, .load = docLoad, .version = docVersion };
+    return .{ .ctx = s, .save = docSave, .load = docLoad, .version = docVersion, .reset = docReset };
+}
+
+/// A new, empty project (its settings as the one it replaces).
+fn docReset(ctx: *anyopaque) anyerror!void {
+    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    var p = Project.init(s.gpa);
+    errdefer p.deinit();
+    p.settings = s.project.settings;
+    try p.apply(.{ .add_track = .video });
+    try p.apply(.{ .add_track = .audio });
+    p.clearHistory();
+    try s.replace(p);
 }
 
 fn docSave(ctx: *anyopaque, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8 {
@@ -1210,6 +1224,18 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.setSelection(&.{p.tracks.items[track].clips.items[p.tracks.items[track].clipAt(head).?].id});
             try s.sync(head);
             s.sayf(.moved, "Added a title", .{});
+        },
+        .remove_source => |src| {
+            if (src >= p.sources.items.len) return;
+            var n: usize = 0;
+            for (p.tracks.items) |*t| for (t.clips.items) |c| {
+                n += @intFromBool(c.source == src);
+            };
+            p.apply(.{ .set_removed = .{ .source = src, .removed = true } }) catch |e| return s.refused(e);
+            s.setSelection(&.{});
+            try s.sync(head);
+            const name = std.fs.path.basename(p.sources.items[src].path);
+            if (n > 0) s.sayf(.removed, "Removed {s} and its {d} clip(s) (Ctrl+Z brings them back)", .{ name, n }) else s.sayf(.removed, "Removed {s}", .{name});
         },
         .add_shape => |kind| {
             var style: Project.ShapeStyle = .{ .kind = kind };

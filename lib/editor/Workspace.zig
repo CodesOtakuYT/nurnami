@@ -64,6 +64,10 @@ pub const Action = union(enum) {
     doc_save,
     doc_save_as,
     doc_open,
+    /// A new, empty project (asked first when there are unsaved changes).
+    doc_new,
+    /// The unsaved-changes question's answer.
+    doc_answer: store.Document.Answer,
     /// Recovered work from a run that didn't end cleanly: in place of what's open,
     /// or dropped.
     doc_restore,
@@ -111,6 +115,8 @@ dialog: Dialog = .none,
 export_settings: editor.Export.Settings = .{},
 settings_draft: @import("timeline").Project.Settings = .{},
 quit: bool = false,
+/// The window's close request was taken (once).
+close_seen: bool = false,
 /// The bin's selected file.
 bin_selected: ?u32 = null,
 /// The preview handles' drag: what it grabbed, where it started (the grab area
@@ -328,7 +334,15 @@ fn actOrFail(a: *Workspace, action: Action) !void {
         },
         .doc_save => try a.doc.save(),
         .doc_save_as => try a.doc.saveAs(),
-        .doc_open => try a.doc.open(),
+        .doc_open => try a.doc.request(.open),
+        .doc_new => {
+            try a.doc.request(.new);
+            a.retitle();
+        },
+        .doc_answer => |ans| {
+            try a.doc.answer(ans);
+            a.retitle();
+        },
         .doc_restore => {
             try a.doc.restoreRecovered();
             a.retitle();
@@ -348,7 +362,7 @@ fn actOrFail(a: *Workspace, action: Action) !void {
             a.dialog = d;
             if (d == .project_settings) a.settings_draft = a.session.project.settings;
         },
-        .quit => a.quit = true,
+        .quit => try a.doc.request(.quit),
     }
 }
 
@@ -396,11 +410,23 @@ fn noTransform(_: *anyopaque, _: usize, _: i64) media.Composite.Transform {
 /// Per frame, before the runtime ticks: the monitors follow their panels; files
 /// dropped on the window go into the bin.
 pub fn update(a: *Workspace) !void {
+    // The window's close button: like Quit (asked first when unsaved).
+    if (a.shell.shouldClose() and !a.close_seen) {
+        a.close_seen = true;
+        a.act(.quit);
+    }
+    if (a.doc.quit_ok) a.quit = true;
     a.session.poll();
     if (a.camera) |c| _ = c.update() catch |e| {
         a.toastf(icons.@"circle-alert", "Camera: {t}", .{e});
         c.destroy();
         a.camera = null;
+    };
+    // A file taken out of the bin leaves the source monitor (outside the UI's
+    // frame: destroying a player destroys its layer).
+    if (a.source) |src| if (a.session.project.sources.items[src.file].removed) {
+        src.player.destroy();
+        a.source = null;
     };
     if (a.source_pending) |i| {
         a.source_pending = null;

@@ -674,8 +674,9 @@ const Draw = struct {
         if (d.hover) |hv| {
             const hr: Ui.Rect = .{ .x = r.x + hv.x0, .y = r.y + hv.y + 2, .w = @max(2, hv.x1 - hv.x0), .h = hv.h - 5 };
             switch (hv.zone) {
-                // The clip: a light outline.
-                .body => p.rect(.{ .x = hr.x - 1, .y = hr.y - 1, .w = hr.w + 2, .h = hr.h + 2 }, .{ 1, 1, 1, 0.35 }, 7),
+                // The clip itself: nothing drawn (a track, not a button) —
+                // the cursor says it can be grabbed.
+                .body => {},
                 // A trim edge: a bright bar where it'd be dragged.
                 .trim_in => p.rect(.{ .x = hr.x - 1, .y = hr.y, .w = 4, .h = hr.h }, .{ 1, 1, 1, 0.9 }, 2),
                 .trim_out => p.rect(.{ .x = hr.x + hr.w - 3, .y = hr.y, .w = 4, .h = hr.h }, .{ 1, 1, 1, 0.9 }, 2),

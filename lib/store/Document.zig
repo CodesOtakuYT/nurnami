@@ -28,7 +28,14 @@ pub const Codec = struct {
     load: *const fn (ctx: *anyopaque, bytes: []const u8, path: []const u8) anyerror!void,
     /// A counter that changes with every edit (undo included): dirty = it moved.
     version: *const fn (ctx: *anyopaque) u64,
+    /// Become a new, empty document.
+    reset: *const fn (ctx: *anyopaque) anyerror!void,
 };
+
+/// What would discard the document as it is: done at once when it's saved, else
+/// asked about first (`asking`; the app shows it, `answer` decides).
+pub const Action = enum { new, open, quit };
+pub const Answer = enum { save, discard, cancel };
 
 pub const Kind = struct {
     /// "Project", "Drawing" (dialog titles).
@@ -59,6 +66,12 @@ last_autosave: i64 = 0,
 autosaved_version: u64,
 dialog: ?*portal.FileChooser = null,
 pending: Pending = .none,
+/// An action waiting for the user's answer (the document has unsaved changes).
+asking: ?Action = null,
+/// An action to do once the save under way completes.
+after_save: ?Action = null,
+/// Quitting is allowed now (the app leaves its loop).
+quit_ok: bool = false,
 recent: std.ArrayList([]u8) = .empty,
 /// A recovery file from a previous run that didn't exit cleanly (owned path).
 recovered: ?[]u8 = null,
@@ -135,6 +148,49 @@ pub fn open(d: *Document) !void {
     d.pending = .open;
 }
 
+/// New / open / quit: at once if nothing is unsaved, else ask first.
+pub fn request(d: *Document, a: Action) !void {
+    if (d.dirty()) {
+        d.asking = a;
+        return;
+    }
+    try d.perform(a);
+}
+
+/// The user's answer to `asking`.
+pub fn answer(d: *Document, ans: Answer) !void {
+    const a = d.asking orelse return;
+    d.asking = null;
+    switch (ans) {
+        .cancel => {},
+        .discard => try d.perform(a),
+        .save => {
+            d.after_save = a;
+            // Saved where it lives right away; else once the dialog chose where.
+            if (d.path != null) {
+                try d.save();
+                d.after_save = null;
+                try d.perform(a);
+            } else try d.saveAs();
+        },
+    }
+}
+
+fn perform(d: *Document, a: Action) !void {
+    switch (a) {
+        .new => {
+            try d.codec.reset(d.codec.ctx);
+            if (d.path) |p| d.gpa.free(p);
+            d.path = null;
+            d.saved_version = d.codec.version(d.codec.ctx);
+            d.autosaved_version = d.saved_version;
+            d.dropRecovery();
+        },
+        .open => try d.open(),
+        .quit => d.quit_ok = true,
+    }
+}
+
 /// Load the document at `path` (it becomes where it lives).
 pub fn openPath(d: *Document, path: []const u8) !void {
     const bytes = try d.files.read(d.gpa, path, 512 << 20);
@@ -183,6 +239,11 @@ pub fn tick(d: *Document) void {
                         defer d.gpa.free(w);
                         d.writeTo(w) catch |e| d.event(.{ .failed = e });
                     } else |e| d.event(.{ .failed = e });
+                    // Saved for an action waiting on it: do it now.
+                    if (d.after_save) |a| if (!d.dirty()) {
+                        d.after_save = null;
+                        d.perform(a) catch |e| d.event(.{ .failed = e });
+                    };
                 },
                 .none => {},
             }
@@ -294,8 +355,13 @@ test "document: save, dirty, reopen, recent, autosave recovery" {
             const m: *@This() = @ptrCast(@alignCast(ctx));
             return m.version;
         }
+        fn resetFn(ctx: *anyopaque) anyerror!void {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            m.text.clearRetainingCapacity();
+            m.version += 1;
+        }
         fn codec(m: *@This()) Codec {
-            return .{ .ctx = m, .save = saveFn, .load = loadFn, .version = ver };
+            return .{ .ctx = m, .save = saveFn, .load = loadFn, .version = ver, .reset = resetFn };
         }
     };
     var m: Model = .{};

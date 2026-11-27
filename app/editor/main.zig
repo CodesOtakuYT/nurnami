@@ -23,7 +23,9 @@ pub fn main(init: std.process.Init) !u8 {
     var ws: editor.Workspace = undefined;
     try ws.init(rt, .{ .files = @ptrCast(args.files) });
     defer ws.deinit();
-    while (!ws.shell.shouldClose() and !ws.quit and !rt.stopRequested()) {
+    // The window's close goes through the workspace (unsaved changes are asked
+    // about first).
+    while (!ws.quit and !rt.stopRequested()) {
         try ws.update();
         try rt.tick();
     }

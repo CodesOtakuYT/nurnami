@@ -28,6 +28,7 @@ const SavedSource = struct {
     has_audio: bool,
     text: ?Project.TextStyle = null,
     shape: ?Project.ShapeStyle = null,
+    removed: bool = false,
 };
 const Saved = struct {
     nurnami_project: u32 = format_version,
@@ -68,6 +69,8 @@ pub fn save(gpa: std.mem.Allocator, p: *const Project, path: []const u8) ![]u8 {
         .has_video = s.has_video,
         .has_audio = s.has_audio,
         .text = s.text,
+        .shape = s.shape,
+        .removed = s.removed,
     };
     const tracks = try a.alloc(SavedTrack, p.tracks.items.len);
     for (tracks, p.tracks.items) |*o, t| {
@@ -138,7 +141,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, path: []const u8, locate:
             };
             if (found) |q| where = q else try missing.append(gpa, @intCast(i));
         }
-        try p.sources.append(gpa, .{ .path = try gpa.dupe(u8, where), .duration = s.duration, .has_video = s.has_video, .has_audio = s.has_audio, .text = s.text, .shape = s.shape });
+        try p.sources.append(gpa, .{ .path = try gpa.dupe(u8, where), .duration = s.duration, .has_video = s.has_video, .has_audio = s.has_audio, .text = s.text, .shape = s.shape, .removed = s.removed });
     }
     for (saved.tracks) |t| {
         var tr: Project.Track = .{ .kind = t.kind, .muted = t.muted, .gain = t.gain };

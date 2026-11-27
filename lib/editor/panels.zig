@@ -68,7 +68,7 @@ fn bin(u: *Ui, a: *App) void {
     const list = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 2 });
     defer list.end();
     for (pr.sources.items, 0..) |src, i| {
-        if (src.drawn()) continue; // titles and shapes live on the timeline
+        if (src.drawn() or src.removed) continue; // titles and shapes live on the timeline
         u.key(i + 1);
         const on = if (a.bin_selected) |b| b == i else false;
         const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 6)).rounded(8).background(if (on) .{ 1, 1, 1, 0.03 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 10, .cross = .center });
@@ -110,6 +110,10 @@ fn bin(u: *Ui, a: *App) void {
             if (src.has_audio) _ = u.icon(.{}, icons.@"audio-lines", 14, u.theme.colors.on_surface_dim);
         }
         if (w.iconButton(u, icons.plus, .{ .size = 28, .icon_size = 16, .tooltip = "Place at the playhead (double-click)" }).clicked) a.act(.{ .edit = .{ .place = .{ .source = @intCast(i), .at = s.playhead() } } });
+        if (w.iconButton(u, icons.trash, .{ .size = 28, .icon_size = 15, .tooltip = "Remove from the project, with its clips (Ctrl+Z undoes)" }).clicked) {
+            if (a.bin_selected == @as(?u32, @intCast(i))) a.bin_selected = null;
+            a.act(.{ .edit = .{ .remove_source = @intCast(i) } });
+        }
         if (item.interaction.clicked) {
             a.bin_selected = @intCast(i);
             a.act(.{ .source_open = @intCast(i) }); // shown in the source monitor
@@ -994,6 +998,7 @@ fn panel(u: *Ui, a: *App) void {
     {
         const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 2, .cross = .center });
         defer row.end();
+        if (w.iconButton(u, icons.@"file-plus", tip(o, "New project (Ctrl+N)")).clicked) a.act(.doc_new);
         if (w.iconButton(u, icons.@"folder-open", tip(o, "Open a project (Ctrl+O)")).clicked) a.act(.doc_open);
         if (w.iconButton(u, icons.save, .{ .size = 32, .icon_size = 17, .tint = if (a.doc.dirty()) u.theme.colors.primary else null, .tooltip = "Save the project (Ctrl+S; Ctrl+Shift+S: elsewhere)" }).clicked) a.act(.doc_save);
         if (w.iconButton(u, icons.settings, tip(o, "Project settings: canvas, frame rate")).clicked) a.act(.{ .show = .project_settings });
@@ -1200,6 +1205,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         's' => if (rep) null else .doc_save,
         'S' => if (rep) null else .doc_save_as, // Ctrl+Shift+S
         'o', 'O' => if (rep) null else .doc_open,
+        'n', 'N' => if (rep) null else .doc_new,
         'i', 'I' => if (rep) null else .import,
         'x', 'X' => if (rep) null else .{ .edit = .cut },
         'v', 'V' => if (rep) null else .{ .edit = .paste },
@@ -1287,11 +1293,31 @@ pub fn overlay(ctx: *anyopaque, u: *Ui) void {
     const a: *App = @ptrCast(@alignCast(ctx));
     recoveryBanner(u, a);
     exportCard(u, a);
+    if (a.doc.asking) |act| return unsavedDialog(u, a, act);
     switch (a.dialog) {
         .none => {},
         .export_project => exportDialog(u, a),
         .project_settings => settingsDialog(u, a),
     }
+}
+
+/// Unsaved changes, before a new project, another one, or quitting: save them,
+/// drop them, or stay.
+fn unsavedDialog(u: *Ui, a: *App, act: @import("runtime").store.Document.Action) void {
+    const d = w.dialog(u, "Unsaved changes", 440);
+    defer d.end();
+    if (d.closed) return a.act(.{ .doc_answer = .cancel });
+    _ = u.text(M.init().fillMaxWidth(), switch (act) {
+        .new => "Save the changes to this project before starting a new one?",
+        .open => "Save the changes to this project before opening another?",
+        .quit => "Save the changes to this project before quitting?",
+    }, .{ .wrap = true });
+    const row = u.row(M.init().fillMaxWidth().margin(.{ .top = 12 }), .{ .spacing = 8 });
+    defer row.end();
+    if (w.textButton(u, "Don't save", .{}).clicked) a.act(.{ .doc_answer = .discard });
+    u.spacer(M.init().weighted(1));
+    if (w.textButton(u, "Cancel", .{}).clicked) a.act(.{ .doc_answer = .cancel });
+    if (w.textButton(u, "Save", .{ .icon = icons.save }).clicked) a.act(.{ .doc_answer = .save });
 }
 
 const sizes = [_]struct { label: []const u8, size: ?[2]u32 }{
