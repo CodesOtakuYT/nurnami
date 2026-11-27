@@ -300,7 +300,10 @@ pub const Runtime = struct {
             .pointer_axis => |a| if (s.pointer) |l| l.routerFor(s.input).axis(l.views.items, a.axis, a.value),
             .key => |k| if (s.keyboard) |l| l.routerFor(s.input).key(l.views.items, .{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .pressed = k.pressed, .repeat = k.repeat } }),
             .pointer_relative => {},
-            .pen => |p| if (rt.layerFor(p.surface)) |l| l.routerFor(s.input).pen(l.views.items, l.scale120, .{
+            .pen => |p| if (rt.layerFor(p.surface)) |l| {
+                // Touching down moves this seat's keyboard focus here, like a click.
+                if (p.down and s.keyboard != null) rt.setKeyboardLayer(s, l);
+                l.routerFor(s.input).pen(l.views.items, l.scale120, .{
                 .x = p.x,
                 .y = p.y,
                 .pressure = p.pressure,
@@ -310,7 +313,8 @@ pub const Runtime = struct {
                 .near = p.near,
                 .eraser = p.eraser,
                 .buttons = p.buttons,
-            }),
+            });
+            },
             // Files dropped on a window: queued on it for the app (Window.takeDrops).
             .drop => |d| {
                 const w = if (rt.layerFor(d.surface)) |l| rt.windowOf(l) else null;

@@ -292,6 +292,12 @@ pub const Router = struct {
             deliver(views[old], .{ .pen = local(views[old], scale120, gone) });
         };
         r.pen_view = if (p.near) target else null;
+        // Touching down focuses like a click (keyboard goes to that view).
+        if (p.down and p.near and !r.pen_down) if (target) |i| if (r.focus != i) {
+            if (r.focus) |old| if (old < views.len) deliver(views[old], .keyboard_leave);
+            deliver(views[i], .keyboard_enter);
+            r.focus = i;
+        };
         r.pen_down = p.down and p.near;
         if (target) |i| deliver(views[i], .{ .pen = local(views[i], scale120, p) });
     }
@@ -399,6 +405,12 @@ test "pen: a touching stroke stays on its view; lifting lets it move on (with a 
     var r: Router = .{};
     const p: Pen = .{ .x = 50, .y = 50, .pressure = 0.5, .down = true, .near = true, .eraser = false };
     r.pen(&views, 120, p);
+    // Touching down focused the first view (like a click): keyboard_enter, then the pen.
+    try std.testing.expectEqual(@as(?usize, 0), r.focus);
+    try std.testing.expect(a.events[0] == .keyboard_enter);
+    a.n = 0;
+    r.pen(&views, 120, p); // still down: no second enter
+    a.n = 1;
     var q = p;
     q.x = 150; // dragged over the second view while touching
     r.pen(&views, 120, q);
