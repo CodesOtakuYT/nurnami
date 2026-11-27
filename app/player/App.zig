@@ -108,7 +108,7 @@ sub_file: ?[:0]const u8 = null,
 /// A dropped subtitle file's path (owned; `sub_choice.file` may point at it).
 dropped_sub: ?[:0]u8 = null,
 menu: ?Menu = null,
-toast: struct { buf: [96]u8 = undefined, len: usize = 0, until: i64 = 0 } = .{},
+toast: struct { buf: [96]u8 = undefined, len: usize = 0, until: i64 = 0, icon: []const u8 = icons.info } = .{},
 ui: lui.Ui,
 ui_state: Ui.State = .{},
 /// Vector graphics: the renderer and the pictures the interface shows.
@@ -205,7 +205,7 @@ fn openPlayer(a: *App, path: [:0]const u8) !*rtm.Player {
     // Resume where this file was left (unless near its start or end).
     if (a.resume_store.get(path)) |at| {
         p.seek(at, .exact) catch |e| log.err("resume: {t}", .{e});
-        a.say("Resumed at {f}", .{Ui.Time{ .ns = at }});
+        a.say(icons.history, "Resumed at {f}", .{Ui.Time{ .ns = at }});
     }
     // Subtitles: the command-line file for the first entry, else the default stream.
     a.closeSubs();
@@ -235,7 +235,7 @@ fn openSubs(a: *App, p: *rtm.Player, choice: SubChoice) void {
         .stream => |i| media.Subtitles.open(a.rt.gpa, p.path, i),
         .file => |f| media.Subtitles.open(a.rt.gpa, f, null),
     } catch |e| {
-        a.say("Subtitles unavailable ({t})", .{e});
+        a.say(icons.@"triangle-alert", "Subtitles unavailable ({t})", .{e});
         return;
     };
     a.subs = s;
@@ -269,13 +269,13 @@ fn takeDrops(a: *App) !void {
         a.openSubs(a.player, .{ .file = drops[0] });
         if (a.dropped_sub) |old| a.rt.gpa.free(old);
         a.dropped_sub = drops[0];
-        if (a.subs != null) a.say("Subtitles: {s}", .{std.fs.path.basename(drops[0])});
+        if (a.subs != null) a.say(icons.captions, "Subtitles: {s}", .{std.fs.path.basename(drops[0])});
         return;
     }
     const first = a.playlist.items.len;
     for (drops) |d| try a.playlist.append(a.rt.gpa, d);
     try a.play(first);
-    a.say("Added {d} file{s}", .{ drops.len, if (drops.len == 1) "" else "s" });
+    a.say(icons.@"list-plus", "Added {d} file{s}", .{ drops.len, if (drops.len == 1) "" else "s" });
 }
 
 fn isSubtitleFile(path: []const u8) bool {
@@ -284,8 +284,9 @@ fn isSubtitleFile(path: []const u8) bool {
     return false;
 }
 
-/// A short message on screen.
-pub fn say(a: *App, comptime f: []const u8, args: anytype) void {
+/// A short message on screen, with an icon saying what it's about.
+pub fn say(a: *App, icon: []const u8, comptime f: []const u8, args: anytype) void {
+    a.toast.icon = icon;
     const s = std.fmt.bufPrint(&a.toast.buf, f, args) catch a.toast.buf[0..0];
     a.toast.len = s.len;
     a.toast.until = sys.time.monotonicNs() + 1500 * std.time.ns_per_ms;
@@ -293,7 +294,7 @@ pub fn say(a: *App, comptime f: []const u8, args: anytype) void {
 
 fn setSpeed(a: *App, s: f32) !void {
     try a.player.setSpeed(s);
-    a.say("Speed {d}×", .{a.player.speed});
+    a.say(icons.gauge, "Speed {d}×", .{a.player.speed});
 }
 
 fn applyVolume(a: *App) void {
@@ -302,7 +303,7 @@ fn applyVolume(a: *App) void {
 
 /// The one place commands change state.
 pub fn act(a: *App, action: Action) void {
-    a.actOrFail(action) catch |e| a.say("Failed: {t}", .{e});
+    a.actOrFail(action) catch |e| a.say(icons.@"circle-alert", "Failed: {t}", .{e});
     a.ui_state.poke();
 }
 
@@ -312,27 +313,27 @@ fn actOrFail(a: *App, action: Action) !void {
         .toggle_pause => {
             if (p.finished()) {
                 try p.seek(0, .exact); // play again from the start
-                return a.say("Playing", .{});
+                return a.say(icons.play, "Playing", .{});
             }
             p.setPaused(!p.paused());
-            a.say("{s}", .{if (p.paused()) "Paused" else "Playing"});
+            a.say(if (p.paused()) icons.pause else icons.play, "{s}", .{if (p.paused()) "Paused" else "Playing"});
         },
         .seek_by => |s| {
             try p.seek(p.position() + @as(i64, @intFromFloat(s.s * std.time.ns_per_s)), if (s.scrub) .scrub else .auto);
-            if (!s.scrub) a.say("{s}{d} s", .{ if (s.s > 0) "+" else "", s.s });
+            if (!s.scrub) a.say(if (s.s > 0) icons.@"fast-forward" else icons.rewind, "{s}{d} s", .{ if (s.s > 0) "+" else "", s.s });
         },
         .seek_to => |t| try p.seek(@intFromFloat(std.math.clamp(t.frac, 0, 1) * @as(f32, @floatFromInt(p.duration()))), if (t.scrub) .scrub else .exact),
         .frame_step => |d| {
             p.setPaused(true);
             const frame: i64 = if (p.view.queue.fps_ns > 0) p.view.queue.fps_ns else std.time.ns_per_s / 30;
             try p.seek(p.position() + d * frame, .exact);
-            a.say("Frame {s}", .{if (d > 0) "→" else "←"});
+            a.say(icons.@"step-forward", "Frame {s}", .{if (d > 0) "→" else "←"});
         },
         .volume_by => |d| {
             a.volume = std.math.clamp(a.volume + d, 0, 2);
             a.muted = false;
             a.applyVolume();
-            a.say("Volume {d}%", .{@as(u32, @intFromFloat(@round(a.volume * 100)))});
+            a.say(icons.@"volume-2", "Volume {d}%", .{@as(u32, @intFromFloat(@round(a.volume * 100)))});
         },
         .set_volume => |v| {
             a.volume = std.math.clamp(v, 0, 2);
@@ -342,7 +343,7 @@ fn actOrFail(a: *App, action: Action) !void {
         .toggle_mute => {
             a.muted = !a.muted;
             a.applyVolume();
-            a.say("{s}", .{if (a.muted) "Muted" else "Unmuted"});
+            a.say(if (a.muted) icons.@"volume-x" else icons.@"volume-2", "{s}", .{if (a.muted) "Muted" else "Unmuted"});
         },
         .toggle_fullscreen => {
             a.fullscreen = !a.fullscreen;
@@ -366,12 +367,12 @@ fn actOrFail(a: *App, action: Action) !void {
         },
         .toggle_unclocked => {
             try p.setUnclocked(!p.unclocked);
-            a.say("{s}", .{if (p.unclocked) "Max speed (unclocked): as fast as decoding" else "Clocked playback"});
+            a.say(icons.zap, "{s}", .{if (p.unclocked) "Max speed (unclocked): as fast as decoding" else "Clocked playback"});
         },
         .cycle_audio => {
             var buf: [32]media.tracks.Track = undefined;
             const list = p.tracks.of(.audio, &buf);
-            if (list.len < 2) return a.say("No other audio track", .{});
+            if (list.len < 2) return a.say(icons.@"audio-lines", "No other audio track", .{});
             const cur = p.audioTrack() orelse list[0].index;
             const i = for (list, 0..) |t, i| {
                 if (t.index == cur) break i;
@@ -381,13 +382,13 @@ fn actOrFail(a: *App, action: Action) !void {
         .set_audio => |i| {
             try p.setAudioTrack(i);
             var buf: [32]media.tracks.Track = undefined;
-            for (p.tracks.of(.audio, &buf)) |t| if (t.index == i) a.say("Audio: {f}", .{Ui.TrackName{ .t = t }});
+            for (p.tracks.of(.audio, &buf)) |t| if (t.index == i) a.say(icons.@"audio-lines", "Audio: {f}", .{Ui.TrackName{ .t = t }});
         },
         .cycle_subs => {
             var buf: [32]media.tracks.Track = undefined;
             const list = p.tracks.of(.subtitle, &buf);
             const next: SubChoice = switch (a.sub_choice) {
-                .off => if (list.len > 0) .{ .stream = list[0].index } else return a.say("No subtitles", .{}),
+                .off => if (list.len > 0) .{ .stream = list[0].index } else return a.say(icons.captions, "No subtitles", .{}),
                 .stream => |cur| blk: {
                     for (list, 0..) |t, i| if (t.index == cur and i + 1 < list.len) break :blk .{ .stream = list[i + 1].index };
                     break :blk .off;
@@ -399,15 +400,15 @@ fn actOrFail(a: *App, action: Action) !void {
         .set_subs => |choice| {
             a.openSubs(p, choice);
             switch (a.sub_choice) {
-                .off => a.say("Subtitles off", .{}),
-                .file => |f| a.say("Subtitles: {s}", .{std.fs.path.basename(f)}),
+                .off => a.say(icons.@"captions-off", "Subtitles off", .{}),
+                .file => |f| a.say(icons.captions, "Subtitles: {s}", .{std.fs.path.basename(f)}),
                 .stream => |i| {
                     var buf: [32]media.tracks.Track = undefined;
-                    for (p.tracks.of(.subtitle, &buf)) |t| if (t.index == i) a.say("Subtitles: {f}", .{Ui.TrackName{ .t = t }});
+                    for (p.tracks.of(.subtitle, &buf)) |t| if (t.index == i) a.say(icons.captions, "Subtitles: {f}", .{Ui.TrackName{ .t = t }});
                 },
             }
         },
-        .next => if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1) else a.say("Last in playlist", .{}),
+        .next => if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1) else a.say(icons.@"list-end", "Last in playlist", .{}),
         .prev => if (a.index > 0) try a.play(a.index - 1) else try p.seek(0, .exact),
         .play_index => |i| try a.play(i),
         .screenshot => try a.screenshot(),
@@ -432,7 +433,7 @@ fn actOrFail(a: *App, action: Action) !void {
 /// for deep sources).
 fn screenshot(a: *App) !void {
     const gpa = a.rt.gpa;
-    const px = try a.player.view.capture(gpa) orelse return a.say("No frame yet", .{});
+    const px = try a.player.view.capture(gpa) orelse return a.say(icons.camera, "No frame yet", .{});
     defer gpa.free(px.data);
     const png = try media.still.encode(gpa, px, .png);
     defer gpa.free(png);
@@ -445,7 +446,7 @@ fn screenshot(a: *App) !void {
     const path = try std.fmt.allocPrint(gpa, "{s}/{s}-{d}m{d:0>2}s.png", .{ dir, stem, secs / 60, secs % 60 });
     defer gpa.free(path);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
-    a.say("Saved {s}", .{std.fs.path.basename(path)});
+    a.say(icons.camera, "Saved {s}", .{std.fs.path.basename(path)});
 }
 
 /// Per frame, before the runtime ticks: playlist advance, drops, overlay sizing.

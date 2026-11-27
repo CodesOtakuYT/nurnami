@@ -34,16 +34,21 @@ pub fn iconButton(u: *Ui, icon: Ui.Icon, o: IconButtonOptions) Ui.Interaction {
 
 pub const TextButtonOptions = struct {
     color: ?[4]f32 = null,
+    /// Shown before the label, in the label's color.
+    icon: ?Ui.Icon = null,
+    tooltip: ?[]const u8 = null,
     min_width: f32 = 0,
 };
 
 /// A pill-shaped text button.
 pub fn textButton(u: *Ui, label: []const u8, o: TextButtonOptions) Ui.Interaction {
-    const s = u.box(Modifier.init().height(40).widthIn(o.min_width, std.math.inf(f32)).padding(.xy(12, 0)).rounded(20).clickable(), .{ .content_align = .{ .center, .center } });
+    const s = u.row(Modifier.init().height(40).widthIn(o.min_width, std.math.inf(f32)).padding(.xy(12, 0)).rounded(20).clickable(), .{ .spacing = 6, .arrangement = .center });
     defer s.end();
     const t = u.animate(if (s.interaction.hovered) 1 else 0, 120);
     s.background(withAlpha(u.theme.colors.state, t));
+    if (o.icon) |ic| _ = u.icon(.{}, ic, 18, o.color);
     _ = u.text(.{}, label, .{ .color = o.color });
+    if (o.tooltip) |tip| tooltip(u, s.interaction, tip, 600);
     return s.interaction;
 }
 
@@ -101,13 +106,76 @@ pub fn surface(u: *Ui, m: Modifier) Ui.Scope {
     return u.column(m.background(u.theme.colors.surface).rounded(u.theme.corner), .{});
 }
 
+/// A section: a raised rounded panel headed by an icon and a title (and optional
+/// trailing text, e.g. a summary). Returns the open body column — `end` it.
+pub fn card(u: *Ui, m: Modifier, icon: Ui.Icon, title: []const u8, trailing: ?[]const u8) Ui.Scope {
+    const c = u.column(m.background(withAlpha(u.theme.colors.on_surface, 0.045)).rounded(8).padding(.all(10)), .{ .spacing = 8 });
+    const h = u.row(Modifier.init().fillMaxWidth(), .{ .spacing = 8 });
+    _ = u.icon(.{}, icon, 16, u.theme.colors.primary);
+    _ = u.text(Modifier.init().weighted(1), title, .{ .face = .label, .color = u.theme.colors.on_surface });
+    if (trailing) |t| _ = u.text(.{}, t, .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    h.end();
+    return c;
+}
+
+pub const Tab = struct { icon: Ui.Icon, label: []const u8 };
+
+/// A row of icon + label tabs; the selected one is highlighted (animated).
+/// Returns the index clicked this frame.
+pub fn tabBar(u: *Ui, m: Modifier, tabs: []const Tab, selected: usize) ?usize {
+    const r = u.row(m.background(withAlpha(u.theme.colors.on_surface, 0.05)).rounded(8).padding(.all(3)), .{ .spacing = 2 });
+    defer r.end();
+    var clicked: ?usize = null;
+    for (tabs, 0..) |t, i| {
+        u.key(i + 1);
+        const on = i == selected;
+        const b = u.row(Modifier.init().height(30).padding(.xy(10, 0)).rounded(6).clickable(), .{ .spacing = 6 });
+        const k = u.animate(if (on) 1 else 0, 140);
+        const hv = u.animate(if (b.interaction.hovered and !on) 1 else 0, 120);
+        b.background(geom.lerpN(4, withAlpha(u.theme.colors.state, hv * 0.8), u.theme.colors.primary, k));
+        const fg = geom.lerpN(4, u.theme.colors.on_surface_dim, u.theme.colors.on_primary, k);
+        _ = u.icon(.{}, t.icon, 16, fg);
+        _ = u.text(.{}, t.label, .{ .face = .label, .color = fg });
+        if (b.interaction.clicked) clicked = i;
+        b.end();
+    }
+    return clicked;
+}
+
+/// A summary number: icon, big value, caption under it.
+pub fn statTile(u: *Ui, m: Modifier, icon: Ui.Icon, value: []const u8, caption: []const u8, accent: [4]f32) void {
+    const c = u.row(m.background(withAlpha(u.theme.colors.on_surface, 0.045)).rounded(8).padding(.xy(10, 8)), .{ .spacing = 10 });
+    defer c.end();
+    const ib = u.box(Modifier.init().size(30, 30).rounded(8).background(withAlpha(accent, 0.18)), .{ .content_align = .{ .center, .center } });
+    _ = u.icon(.{}, icon, 16, accent);
+    ib.end();
+    const col = u.column(.{}, .{ .spacing = 0 });
+    defer col.end();
+    _ = u.text(.{}, value, .{ .color = u.theme.colors.on_surface });
+    _ = u.text(.{}, caption, .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+}
+
+/// A chip with an icon (states, tags).
+pub fn iconChip(u: *Ui, m: Modifier, icon: Ui.Icon, label: []const u8, bg: [4]f32, fg: [4]f32) Ui.Interaction {
+    const s = u.row(m.height(24).padding(.xy(8, 0)).background(bg).rounded(6), .{ .spacing = 6 });
+    defer s.end();
+    _ = u.icon(.{}, icon, 14, fg);
+    _ = u.text(.{}, label, .{ .color = fg, .face = .label });
+    return s.interaction;
+}
+
 pub const MenuItem = struct { label: []const u8, selected: bool = false };
 
 /// A titled list of choices (checked = selected); returns the index clicked.
-pub fn menu(u: *Ui, m: Modifier, title: []const u8, items: []const MenuItem, check_icon: Ui.Icon) ?usize {
+pub fn menu(u: *Ui, m: Modifier, title: []const u8, title_icon: ?Ui.Icon, items: []const MenuItem, check_icon: Ui.Icon) ?usize {
     const s = surface(u, m.padding(.xy(6, 8)));
     defer s.end();
-    _ = u.text(Modifier.init().padding(.xy(10, 4)), title, .{ .color = u.theme.colors.on_surface_dim, .face = .label });
+    {
+        const h = u.row(Modifier.init().padding(.xy(10, 4)), .{ .spacing = 8 });
+        defer h.end();
+        if (title_icon) |ic| _ = u.icon(.{}, ic, 16, u.theme.colors.on_surface_dim);
+        _ = u.text(.{}, title, .{ .color = u.theme.colors.on_surface_dim, .face = .label });
+    }
     var picked: ?usize = null;
     for (items, 0..) |it, i| {
         u.key(i + 1);

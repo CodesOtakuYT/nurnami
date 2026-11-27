@@ -125,8 +125,12 @@ fn title(u: *Ui, a: *App, fade: f32) void {
     defer top.end();
     const r = u.row(.{}, .{ .spacing = 14, .cross = .center });
     defer r.end();
+    _ = u.icon(.{}, icons.film, 22, u.theme.colors.on_surface_dim);
     _ = u.text(.{}, std.fs.path.basename(a.player.path), .{ .face = .title });
-    if (a.playlist.items.len > 1) u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} / {d}", .{ a.index + 1, a.playlist.items.len });
+    if (a.playlist.items.len > 1) {
+        _ = u.icon(.{}, icons.@"list-video", 18, u.theme.colors.on_surface_dim);
+        u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} / {d}", .{ a.index + 1, a.playlist.items.len });
+    }
 }
 
 fn controls(u: *Ui, a: *App, fade: f32) void {
@@ -153,7 +157,7 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
 
     var sb: [24]u8 = undefined;
     const speed: []const u8 = (if (p.unclocked) std.fmt.bufPrint(&sb, "max {d:.1}×", .{p.rate}) else std.fmt.bufPrint(&sb, "{d}×", .{p.speed})) catch "";
-    if (w.textButton(u, speed, .{ .min_width = 64, .color = if (p.speed == 1 and !p.unclocked) null else u.theme.colors.primary }).clicked) a.act(.{ .toggle_menu = .speed });
+    if (w.textButton(u, speed, .{ .min_width = 64, .icon = if (p.unclocked) icons.zap else icons.gauge, .tooltip = "Speed ([ ])", .color = if (p.speed == 1 and !p.unclocked) null else u.theme.colors.primary }).clicked) a.act(.{ .toggle_menu = .speed });
     if (w.iconButton(u, icons.captions, .{ .tint = if (a.sub_choice == .off) u.theme.colors.on_surface_dim else null, .tooltip = "Subtitles (C)" }).clicked) a.act(.{ .toggle_menu = .subtitles });
     if (w.iconButton(u, icons.@"audio-lines", .{ .tooltip = "Audio track (A)" }).clicked) a.act(.{ .toggle_menu = .audio });
     if (w.iconButton(u, icons.camera, .{ .tooltip = "Screenshot (S)" }).clicked) a.act(.screenshot);
@@ -241,7 +245,12 @@ fn menu(u: *Ui, a: *App, which: App.Menu) void {
         .audio => "Audio track",
         .subtitles => "Subtitles",
     };
-    if (w.menu(u, M.init().widthIn(220, 360), heading, items[0..n], icons.check)) |i| {
+    const heading_icon = switch (which) {
+        .speed => icons.gauge,
+        .audio => icons.@"audio-lines",
+        .subtitles => icons.captions,
+    };
+    if (w.menu(u, M.init().widthIn(220, 360), heading, heading_icon, items[0..n], icons.check)) |i| {
         a.act(actions[i]);
         a.act(.close_menu);
     }
@@ -285,8 +294,9 @@ fn toast(u: *Ui, a: *App) void {
     if (t < 0.01 or a.toast.len == 0) return;
     const dock = u.box(M.init().fillMaxSize().padding(.{ .top = 60 }), .{ .content_align = .{ .center, .start } });
     defer dock.end();
-    const pill = u.box(M.init().height(36).padding(.xy(18, 0)).background(u.theme.colors.surface).rounded(18).alphaOf(t).offsetBy(0, (1 - t) * -8), .{ .content_align = .{ .center, .center } });
+    const pill = u.row(M.init().height(38).padding(.{ .left = 14, .right = 18 }).background(u.theme.colors.surface).rounded(19).alphaOf(t).offsetBy(0, (1 - t) * -8), .{ .spacing = 10 });
     defer pill.end();
+    _ = u.icon(.{}, a.toast.icon, 18, u.theme.colors.primary);
     _ = u.text(.{}, a.toast.buf[0..a.toast.len], .{});
 }
 

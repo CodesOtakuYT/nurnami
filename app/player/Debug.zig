@@ -15,6 +15,7 @@ const w = lui.widgets;
 const sys = rtm.sys;
 const vk = G.vk;
 const App = @import("App.zig");
+const icons = @import("icons");
 
 pub const Page = enum { hidden, playback, gpu, shaders, frame };
 pub const panel_width: f32 = 560;
@@ -247,27 +248,123 @@ pub fn content(u: *Ui, a: *App) void {
     const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 8, .top = 64, .right = 8, .bottom = 8 }), .{});
     defer dock.end();
     // Scrolls (wheel / its bar) when taller than the window; clipped to its corners.
-    const panel = u.scrollColumn(M.init().width(panel_width).background(.{ 0.11, 0.115, 0.13, 0.94 }).rounded(10).padding(.all(10)).shadow(8), .{ .spacing = 8 });
+    const panel = u.scrollColumn(M.init().width(panel_width).background(.{ 0.09, 0.095, 0.11, 0.95 }).rounded(12).padding(.all(10)).shadow(10), .{ .spacing = 10 });
     defer panel.end();
-    tabs(u, a);
+    header(u, a);
+    const fa = u.frameAllocator();
     switch (a.page) {
         .hidden => {},
         .playback => {
-            stateRow(u, a);
-            pipeRow(u, a);
-            vsyncRow(u, a);
-            timeline(u, a);
-            graphs(u, a, &playback_graphs);
-            eventList(u, a);
+            playbackTiles(u, a);
+            {
+                const c = w.card(u, M.init().fillMaxWidth(), icons.workflow, "Pipeline", "throughput vs the source rate");
+                defer c.end();
+                stateRow(u, a);
+                pipeRow(u, a);
+                vsyncRow(u, a);
+            }
+            {
+                const c = w.card(u, M.init().fillMaxWidth(), icons.@"audio-waveform", "A/V sync", "video frames vs the audio you hear");
+                defer c.end();
+                timeline(u, a);
+            }
+            {
+                const c = w.card(u, M.init().fillMaxWidth(), icons.@"chart-line", "Last 15 s", "band min…max · line mean");
+                defer c.end();
+                graphs(u, a, &playback_graphs);
+            }
+            {
+                const c = w.card(u, M.init().fillMaxWidth(), icons.@"scroll-text", "Events", null);
+                defer c.end();
+                eventList(u, a);
+            }
         },
         .gpu => {
-            graphs(u, a, &gpu_graphs);
-            commandTable(u, a);
-            gpuRows(u, a);
+            gpuTiles(u, a);
+            {
+                const c = w.card(u, M.init().fillMaxWidth(), icons.timer, "GPU time per submission", "timestamp queries");
+                defer c.end();
+                graphs(u, a, &gpu_graphs);
+            }
+            {
+                const c = w.card(u, M.init().fillMaxWidth(), icons.@"chart-no-axes-column", "Commands", "gpu.Trace");
+                defer c.end();
+                commandTable(u, a);
+            }
+            {
+                const c = w.card(u, M.init().fillMaxWidth(), icons.@"memory-stick", "Memory & resources", null);
+                defer c.end();
+                gpuRows(u, a);
+            }
         },
-        .shaders => shaderTable(u, a),
-        .frame => frameView(u, a),
+        .shaders => {
+            const n = if (a.dbg.gpu) |g| g.n_shaders else 0;
+            const c = w.card(u, M.init().fillMaxWidth(), icons.code, "Shaders", std.fmt.allocPrint(fa, "{d} live · driver statistics", .{n}) catch null);
+            defer c.end();
+            shaderTable(u, a);
+        },
+        .frame => {
+            const c = w.card(u, M.init().fillMaxWidth(), icons.scan, "Frame capture", "every command of one frame, GPU-timed");
+            defer c.end();
+            frameView(u, a);
+        },
     }
+}
+
+const pages = [_]Page{ .playback, .gpu, .shaders, .frame };
+const page_tabs = [_]w.Tab{
+    .{ .icon = icons.activity, .label = "Playback" },
+    .{ .icon = icons.cpu, .label = "GPU" },
+    .{ .icon = icons.code, .label = "Shaders" },
+    .{ .icon = icons.scan, .label = "Frame" },
+};
+
+fn header(u: *Ui, a: *App) void {
+    const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 10 });
+    defer r.end();
+    const ib = u.box(M.init().size(32, 32).rounded(8).background(.{ 0.98, 0.56, 0.12, 0.18 }), .{ .content_align = .{ .center, .center } });
+    _ = u.icon(.{}, icons.bug, 18, u.theme.colors.primary);
+    ib.end();
+    {
+        const t = u.column(M.init().weighted(1), .{});
+        defer t.end();
+        _ = u.text(.{}, "Debug", .{ .color = white });
+        _ = u.text(.{}, "D next page · G capture a frame", .{ .color = dim, .face = .label });
+    }
+    const cur = std.mem.indexOfScalar(Page, &pages, a.page) orelse 0;
+    if (w.tabBar(u, .{}, &page_tabs, cur)) |i| a.page = pages[i];
+}
+
+fn fmt(u: *Ui, comptime f: []const u8, args: anytype) []const u8 {
+    return std.fmt.allocPrint(u.frameAllocator(), f, args) catch "?";
+}
+
+fn playbackTiles(u: *Ui, a: *App) void {
+    const db = &a.dbg;
+    const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 8 });
+    defer r.end();
+    const T = M.init().weighted(1);
+    const sync = db.recent(0);
+    w.statTile(u, T, icons.film, fmt(u, "{d:.0} fps", .{db.rates[0]}), "decoded", blue);
+    w.statTile(u, T, icons.monitor, fmt(u, "{d:.0} fps", .{db.rates[2]}), "presented", green);
+    w.statTile(u, T, icons.@"audio-waveform", if (sync) |v| fmt(u, "{s}{d:.1} ms", .{ if (v >= 0) "+" else "−", @abs(v) }) else "–", "video − audio", if (sync) |v| (if (@abs(v) > 17) amber else green) else dim);
+    w.statTile(u, T, icons.layers, fmt(u, "{d}/{d}", .{ a.player.view.queue.len, media_slots }), "frames queued", purple);
+}
+
+fn gpuTiles(u: *Ui, a: *App) void {
+    const db = &a.dbg;
+    const r = u.row(M.init().fillMaxWidth(), .{ .spacing = 8 });
+    defer r.end();
+    const T = M.init().weighted(1);
+    const fps = @max(1, db.rates[2]);
+    const draw_ms = db.recent(4);
+    w.statTile(u, T, icons.paintbrush, if (draw_ms) |v| fmt(u, "{d:.2} ms", .{v}) else "–", "GPU draw", if (draw_ms) |v| (if (v > 8) amber else green) else dim);
+    w.statTile(u, T, icons.film, if (db.recent(5)) |v| fmt(u, "{d:.2} ms", .{v}) else "–", "GPU decode", blue);
+    w.statTile(u, T, icons.layers, fmt(u, "{d:.0}", .{db.cmd_rates.get(G.Trace.Kind.draws) / fps}), "draws / frame", purple);
+    if (db.gpu) |gs| {
+        const vf = @as(f32, @floatFromInt(gs.ctx.vram_usage)) / @as(f32, @floatFromInt(@max(1, gs.ctx.vram_budget)));
+        w.statTile(u, T, icons.@"memory-stick", fmt(u, "{d:.0}%", .{vf * 100}), "VRAM budget", usage(vf));
+    } else w.statTile(u, T, icons.@"memory-stick", "–", "VRAM budget", dim);
 }
 
 const white = [4]f32{ 0.92, 0.92, 0.95, 1 };
@@ -284,25 +381,16 @@ fn label(u: *Ui, s: []const u8) void {
     _ = u.text(M.init().width(label_w), s, .{ .color = dim, .face = .label });
 }
 
-fn tabs(u: *Ui, a: *App) void {
-    const r = u.row(.{}, .{ .spacing = 6 });
-    defer r.end();
-    inline for (.{ Page.playback, Page.gpu, Page.shaders, Page.frame }) |pg| {
-        const on = a.page == pg;
-        if (w.chip(u, @tagName(pg), if (on) blue else off, if (on) dark else dim, M.init().clickable()).clicked) a.page = pg;
-    }
-    _ = u.text(M.init().margin(.{ .left = 6 }), "D: next page", .{ .color = dim, .face = .label });
-}
-
 fn stateRow(u: *Ui, a: *App) void {
     const r = u.row(.{}, .{ .spacing = 8 });
     defer r.end();
     label(u, "player");
     const cur = std.meta.activeTag(a.player.state);
-    inline for (.{ "landing", "playing", "paused", "ended" }, 0..) |name, i| {
+    const states = .{ .{ "landing", icons.loader }, .{ "playing", icons.play }, .{ "paused", icons.pause }, .{ "ended", icons.square } };
+    inline for (states, 0..) |st, i| {
         const on = @intFromEnum(cur) == i;
         const col = if (!on) off else if (i == 0) amber else if (i == 1) green else blue;
-        _ = w.chip(u, name, col, if (on) dark else dim, M.init().width(108));
+        _ = w.iconChip(u, M.init().width(104), st[1], st[0], col, if (on) dark else dim);
     }
 }
 
@@ -318,6 +406,7 @@ fn pipeRow(u: *Ui, a: *App) void {
     const fps: f32 = if (v.queue.fps_ns > 0) 1e9 / @as(f32, @floatFromInt(v.queue.fps_ns)) else 60;
     const stalled = [_]bool{ now < db.decode_red_until, false, false, now < db.present_red_until };
     const rates = [_]f32{ db.rates[0], 0, db.rates[1], db.rates[2] };
+    const stage_icons = [_]Ui.Icon{ icons.film, icons.layers, icons.paintbrush, icons.monitor };
     inline for (.{ "decode", "queue", "draw", "present" }, 0..) |name, i| {
         const col = u.column(M.init().width(108), .{ .spacing = 2 });
         defer col.end();
@@ -334,7 +423,12 @@ fn pipeRow(u: *Ui, a: *App) void {
                 const frac = std.math.clamp(rates[i] / fps, 0, 1);
                 u.spacer(M.init().fillWidth(frac).fillMaxHeight().background(if (frac > 0.95) .{ 0.2, 0.5, 0.3, 1 } else if (frac > 0.7) amber else red).rounded(5).floatingOver());
             }
-            _ = u.text(M.init().margin(.{ .left = 6 }), name, .{ .color = white, .face = .label });
+            {
+                const nm = u.row(M.init().margin(.{ .left = 6 }), .{ .spacing = 5 });
+                defer nm.end();
+                _ = u.icon(.{}, stage_icons[i], 14, white);
+                _ = u.text(.{}, name, .{ .color = white, .face = .label });
+            }
             b.end();
             u.textf(.{}, .{ .color = dim, .face = .label }, "{d:.0} / {d:.0} fps", .{ rates[i], fps });
         }
@@ -369,7 +463,6 @@ fn timeline(u: *Ui, a: *App) void {
     const now = sys.time.monotonicNs();
     const clock_now = if (vs.clock) |c| c.at(c.ctx, now) else null;
     const frame_ns: i64 = if (v.queue.fps_ns > 0) v.queue.fps_ns else std.time.ns_per_s / 30;
-    _ = u.text(.{}, "A/V sync — video frames vs the audio you hear (centre line)", .{ .color = dim, .face = .label });
 
     const d = u.frameAllocator().create(TimelineDraw) catch @panic("oom");
     d.* = .{ .clock = clock_now, .drawn = v.last_drawn, .frame_ns = frame_ns };
@@ -511,14 +604,20 @@ const GraphDraw = struct {
 fn eventList(u: *Ui, a: *App) void {
     const db = &a.dbg;
     const now = sys.time.monotonicNs();
-    _ = u.text(.{}, "events", .{ .color = dim, .face = .label });
     const ne = @min(db.n_events, db.events.len);
+    if (ne == 0) {
+        const r = u.row(.{}, .{ .spacing = 8 });
+        defer r.end();
+        _ = u.icon(.{}, icons.@"circle-check", 14, green);
+        _ = u.text(.{}, "nothing happened yet", .{ .color = dim, .face = .label });
+    }
     for (0..ne) |i| {
         const e = &db.events[(db.n_events - 1 - i) % db.events.len];
         u.key(db.n_events - i); // identity follows the event, not its row
         const r = u.row(.{}, .{ .spacing = 10 });
         defer r.end();
         const ago = @as(f32, @floatFromInt(now - e.at)) / 1e9;
+        _ = u.icon(.{}, if (ago < 3) icons.@"circle-alert" else icons.clock, 14, if (ago < 3) amber else dim);
         u.textf(M.init().width(80), .{ .color = dim, .face = .label }, "{d:>5.1} s ago", .{ago});
         _ = u.text(.{}, e.text[0..e.len], .{ .color = if (ago < 3) white else dim, .face = .label });
     }
