@@ -750,8 +750,10 @@ fn animRow(u: *Ui, a: *App, clip: ?u64, keys: @import("timeline").Project.Keys, 
 fn shapeCard(u: *Ui, a: *App, id: u64, sh: @import("timeline").Project.ShapeStyle) void {
     const card = section(u, "Shape");
     defer card.end();
-    var n = sh;
+    // As shown (live while a slider is dragged); `sh` is as saved.
+    var n = a.session.shownStyle(id, sh);
     var apply = false;
+    var dragging = false;
     const closed = sh.kind == .rect or sh.kind == .ellipse;
     const Row = struct { label: []const u8, ptr: *f32, lo: f32, hi: f32, fmt: []const u8 };
     var rows: [4]Row = undefined;
@@ -772,14 +774,12 @@ fn shapeCard(u: *Ui, a: *App, id: u64, sh: @import("timeline").Project.ShapeStyl
         u.key(700 + i);
         field(u, r.label, "{d:.3}", .{r.ptr.*});
         const sl = w.slider(u, M.init().fillMaxWidth(), (r.ptr.* - r.lo) / (r.hi - r.lo), .{ .thumb = 12 });
-        if (sl.dragged) |fr| r.ptr.* = r.lo + fr * (r.hi - r.lo);
-        const live = u.remember(?f32, null);
-        if (sl.dragged) |fr| live.* = r.lo + fr * (r.hi - r.lo);
-        if (sl.interaction.released) if (live.*) |v| {
-            r.ptr.* = v;
-            live.* = null;
-            apply = true;
-        };
+        // Live while dragged (drawn as it goes); one edit on release.
+        if (sl.dragged) |fr| {
+            r.ptr.* = r.lo + fr * (r.hi - r.lo);
+            dragging = true;
+        }
+        if (sl.interaction.released) apply = true;
     }
     // Colours: the fill (closed shapes) and the outline / line.
     const palette = [_][4]f32{ .{ 1, 1, 1, 1 }, .{ 0.05, 0.05, 0.06, 1 }, .{ 0.98, 0.56, 0.12, 1 }, .{ 0.40, 0.75, 1, 1 }, .{ 0.45, 0.85, 0.45, 1 }, .{ 0.95, 0.40, 0.55, 1 }, .{ 0.95, 0.85, 0.30, 1 }, .{ 0, 0, 0, 0 } };
@@ -806,7 +806,10 @@ fn shapeCard(u: *Ui, a: *App, id: u64, sh: @import("timeline").Project.ShapeStyl
             row.end();
         }
     }
-    if (apply and !std.meta.eql(n, sh)) a.act(.{ .edit = .{ .set_shape = .{ .clip = id, .style = n } } });
+    if (dragging) a.session.previewStyle(id, n);
+    if (apply) {
+        if (!std.meta.eql(n, sh)) a.act(.{ .edit = .{ .set_shape = .{ .clip = id, .style = n } } }) else a.session.previewStyle(null, n);
+    }
 }
 
 /// The marker the playhead is on: its name, its colour, removing it.

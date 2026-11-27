@@ -166,6 +166,8 @@ export_path: ?[]u8 = null,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
+/// A shape's look while a slider is dragged (drawn so until committed).
+live_style: ?struct { clip: Project.ClipId, style: Project.ShapeStyle } = null,
 /// The camera being dragged (likewise).
 live_camera: ?Project.Transform = null,
 /// Camera mode: the monitor shows the whole scene (no camera), the camera's
@@ -424,6 +426,18 @@ pub fn attach(s: *ProjectSession) void {
 }
 
 /// Show `xf` for `clip` now (a drag in progress), or stop (null).
+/// A shape shown with `style` while it's being adjusted (null: as it is).
+pub fn previewStyle(s: *ProjectSession, clip: ?Project.ClipId, style: Project.ShapeStyle) void {
+    s.live_style = if (clip) |c| .{ .clip = c, .style = style } else null;
+    s.player.invalidate();
+}
+
+/// A shape clip's look as shown (live while adjusted).
+pub fn shownStyle(s: *const ProjectSession, clip: Project.ClipId, style: Project.ShapeStyle) Project.ShapeStyle {
+    if (s.live_style) |l| if (l.clip == clip) return l.style;
+    return style;
+}
+
 pub fn preview(s: *ProjectSession, clip: ?Project.ClipId, xf: Project.Transform) void {
     s.live = if (clip) |c| .{ .clip = c, .xf = xf } else null;
     s.player.invalidate();
@@ -596,7 +610,8 @@ fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
     for (s.lanes.items, 0..) |ln, i| {
         if (ln.aux) continue;
         const on = sc.clipOn(i, t) orelse continue;
-        const shape = s.project.sources.items[on.clip.source].shape orelse continue;
+        const shape0 = s.project.sources.items[on.clip.source].shape orelse continue;
+        const shape = s.shownStyle(on.clip.id, shape0);
         try s.vectors.draw(p.ctx, p.heap, p.rec, p.cmd, i, shape, sc.xfAt(on.clip, t), p.view, p.size);
     }
 }
@@ -1293,6 +1308,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.sayf(.moved, "Added a {s}", .{@tagName(kind)});
         },
         .set_shape => |x| {
+            s.live_style = null;
             if (!x.style.valid()) return s.sayf(.refused, "Not a shape that can be drawn", .{});
             const src = try s.shapeSource(x.style);
             p.apply(.{ .set_text = .{ .clip = x.clip, .source = src } }) catch |e| return s.refused(e);
