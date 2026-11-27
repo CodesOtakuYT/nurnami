@@ -70,6 +70,8 @@ pub const Input = union(enum) {
     motion: [2]f32,
     leave,
     button: struct { pressed: bool, ctrl: bool = false, shift: bool = false, alt: bool = false },
+    /// The middle button (panning views): it presses nothing.
+    middle: bool,
     scroll: f32,
     scroll_x: f32,
     key: Key,
@@ -205,6 +207,8 @@ slots: std.AutoHashMapUnmanaged(u64, Slot) = .empty,
 queued: std.ArrayList(Input) = .empty,
 keys_now: std.ArrayList(Key) = .empty,
 pointer: ?[2]f32 = null,
+/// The middle button is held (views pan with the pointer while it is).
+middle: bool = false,
 down: bool = false,
 /// Last frame's interactive elements, in draw order (later = on top).
 targets: std.ArrayList(Target) = .empty,
@@ -351,6 +355,7 @@ fn processInput(u: *Ui) void {
             u.mods = .{ .ctrl = b.ctrl, .shift = b.shift, .alt = b.alt };
             u.press();
         } else u.release(),
+        .middle => |down| u.middle = down,
         .scroll => |s| u.scroll += s,
         .scroll_x => |s| u.scroll_x += s,
         .key => |k| u.routeKey(k),

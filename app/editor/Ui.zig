@@ -47,7 +47,7 @@ pub fn input(ctx: *anyopaque, e: scene.Event) void {
     switch (e) {
         .pointer_motion => |m| a.ui.feed(.{ .motion = .{ m.tx, m.ty } }),
         .pointer_leave => a.ui.feed(.leave),
-        .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
+        .pointer_button => |b| if (b.button == 274) a.ui.feed(.{ .middle = b.pressed }) else if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
         // Shift turns the wheel sideways (the timeline pans).
         .pointer_axis => |ax| a.ui.feed(if (ax.axis == 0 and !ax.mods.shift) .{ .scroll = ax.value } else .{ .scroll_x = ax.value }),
         .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
@@ -225,7 +225,7 @@ fn programBar(u: *Ui, a: *App) void {
     u.textf(.{}, .{ .face = .title }, "{f}", .{Time{ .ns = head }});
     u.textf(M.init().margin(.{ .left = 8 }), .{ .color = u.theme.colors.on_surface_dim }, "/ {f}", .{Time{ .ns = s.project.duration() }});
     u.spacer(M.init().weighted(1));
-    if (w.iconButton(u, icons.maximize, tip(o, "Fit the frame (Shift+F)")).clicked) p.fitView();
+    if (w.iconButton(u, icons.maximize, tip(o, "Fit the frame (Shift+F) · wheel zooms, middle-drag pans")).clicked) p.fitView();
     if (w.iconButton(u, if (a.loop) icons.repeat else icons.@"repeat-off", .{ .size = 30, .icon_size = 16, .tint = if (a.loop) u.theme.colors.primary else null, .tooltip = "Loop (Shift+L)" }).clicked) a.act(.toggle_loop);
 }
 
@@ -243,17 +243,26 @@ fn pictureArea(u: *Ui, a: *App) void {
     const area_ptr: [2]f32 = .{ area.interaction.rect.x + area.interaction.pointer[0], area.interaction.rect.y + area.interaction.pointer[1] };
     // The infinite canvas: the wheel zooms toward the pointer; dragging where no
     // clip is pans the view.
-    if (area.interaction.scroll != 0) if (u.pointer) |ptr| a.player().zoomAt(ptr, if (area.interaction.scroll < 0) 1.2 else 1.0 / 1.2);
+    // The wheel anywhere over the picture (the selected clip's handles too: they
+    // sit on it) zooms; the middle button drags the view. The left button is for
+    // the content.
+    const over = if (u.pointer) |ptr| area.interaction.rect.contains(ptr[0], ptr[1]) else false;
+    if (over and u.scroll != 0) if (u.pointer) |ptr| a.player().zoomAt(ptr, if (u.scroll < 0) 1.2 else 1.0 / 1.2);
     const panning = u.remember(?[2]f32, null);
-    if (panning.*) |last| {
-        if (area.interaction.pressed) {
-            a.player().pan(.{ area_ptr[0] - last[0], area_ptr[1] - last[1] });
-            panning.* = area_ptr;
-        } else panning.* = null;
+    // A pan starts with a middle press over the picture and follows the pointer
+    // until the button goes up (wherever the pointer goes meanwhile).
+    const was_down = u.remember(bool, false);
+    defer was_down.* = u.middle;
+    if (!u.middle) {
+        panning.* = null;
+    } else if (u.pointer) |ptr| {
+        if (panning.*) |last| {
+            a.player().pan(.{ ptr[0] - last[0], ptr[1] - last[1] });
+            panning.* = ptr;
+        } else if (over and !was_down.*) panning.* = ptr; // pressed here, just now
     }
     if (area.interaction.began) if (a.player().placement()) |place| {
         const hit = clipUnder(s, place, area_ptr);
-        if (hit == null and !u.mods.shift) panning.* = area_ptr;
         if (u.mods.shift) {
             if (hit) |h| a.act(.{ .edit = .{ .toggle_select = h } });
         } else {
