@@ -147,7 +147,9 @@ void piece(vec4 sg, Meta mt, float r0, float r1) {
     float t0 = clamp((r0 - at) / max(len, 1e-6), 0.0, 1.0), t1 = clamp((r1 - at) / max(len, 1e-6), 0.0, 1.0);
     if (t1 < t0) return;
     vec2 p0 = mix(sg.xy, sg.zw, t0), p1 = mix(sg.xy, sg.zw, t1);
-    vec2 u = len > 1e-6 ? (sg.zw - sg.xy) / len : mt.prev_dir;
+    // A zero-length segment (a dot) has no direction: the previous segment's, or
+    // any (its caps make it a disc / square either way).
+    vec2 u = len > 1e-6 ? (sg.zw - sg.xy) / len : (dot(mt.prev_dir, mt.prev_dir) > 0.5 ? mt.prev_dir : vec2(1, 0));
     vec2 n = vec2(-u.y, u.x) * hw_;
     float plen = distance(p0, p1);
     bool from_start = r0 <= at + 1e-3;

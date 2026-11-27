@@ -9,5 +9,7 @@
     <line x1="70" y1="86" x2="118" y2="86" stroke="#ffffff" stroke-linecap="round"/>
     <path d="M8 112 C 30 88, 50 128, 70 104 S 110 92, 120 118" stroke="#c060e0" stroke-width="4" stroke-dasharray="10 6" stroke-linecap="round"/>
     <polygon points="20,82 46,82 33,100" stroke="#20c0c0" stroke-width="4" stroke-linejoin="miter"/>
+    <path d="M100 20 L100 20" stroke="#40e0ff" stroke-width="10" stroke-linecap="round"/>
+    <path d="M118 20 L118 20" stroke="#40e0ff" stroke-width="10" stroke-linecap="square"/>
   </g>
 </svg>

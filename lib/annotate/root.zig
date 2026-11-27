@@ -178,32 +178,103 @@ pub const Annotations = struct {
     }
 };
 
-/// A stroke as vector shapes in pixels. With pressure, width varies along it:
-/// consecutive samples become round-capped segments of their mean width (the caps
-/// join them smoothly); without, one polyline.
+/// A stroke as filled outlines in pixels: its width follows pressure continuously
+/// (each sample offset by its own half width, round caps of the local width). Samples
+/// closer than ¾ px merge (a resting pen piles them up); pressure is smoothed. At
+/// sharp turns the inner side of one outline would fold over itself (nonzero
+/// fill would notch it), so the stroke splits there into pieces meeting on round
+/// ends. Without pressure the width is constant.
 fn addStroke(sc: *vector.Scene, gpa: std.mem.Allocator, b: Brush, pts: []const Point, size: [2]f32) !void {
     if (pts.len == 0) return;
     const full = b.width * size[1];
-    const px = struct {
-        fn f(p: Point, sz: [2]f32) [2]f32 {
-            return .{ p.at[0] * sz[0], p.at[1] * sz[1] };
+    const Sample = struct { p: [2]f32, r: f32 };
+    var s: std.ArrayList(Sample) = .empty;
+    defer s.deinit(gpa);
+    var pr: f32 = pts[0].pressure;
+    for (pts) |q| {
+        pr = if (b.pressure) pr + 0.5 * (q.pressure - pr) else 1;
+        const r = 0.5 * full * (if (b.pressure) 0.25 + 0.75 * std.math.clamp(pr, 0, 1) else 1);
+        const p: [2]f32 = .{ q.at[0] * size[0], q.at[1] * size[1] };
+        if (s.items.len > 0) {
+            const l = &s.items[s.items.len - 1];
+            if (dist(l.p, p) < 0.75) {
+                l.r = @max(l.r, r);
+                continue;
+            }
         }
-    }.f;
-    if (!b.pressure) {
-        const line = try gpa.alloc([2]f32, pts.len);
-        defer gpa.free(line);
-        for (pts, line) |p, *q| q.* = px(p, size);
-        return sc.stroke(line, .{ .width = full, .color = b.color });
+        try s.append(gpa, .{ .p = p, .r = r });
     }
-    const widthAt = struct {
-        fn f(fw: f32, pr: f32) f32 {
-            return fw * (0.25 + 0.75 * std.math.clamp(pr, 0, 1));
+    // Pieces: split where the direction turns by more than ~50°.
+    var start: usize = 0;
+    var i: usize = 1;
+    while (i + 1 < s.items.len) : (i += 1) {
+        const d0 = norm(sub(s.items[i].p, s.items[i - 1].p));
+        const d1 = norm(sub(s.items[i + 1].p, s.items[i].p));
+        if (d0[0] * d1[0] + d0[1] * d1[1] < 0.64) {
+            try outline(sc, gpa, s.items[start .. i + 1], b.color);
+            start = i;
         }
-    }.f;
-    if (pts.len == 1) return sc.stroke(&.{px(pts[0], size)}, .{ .width = widthAt(full, pts[0].pressure), .color = b.color });
-    for (pts[0 .. pts.len - 1], pts[1..]) |p, q| {
-        try sc.stroke(&.{ px(p, size), px(q, size) }, .{ .width = widthAt(full, 0.5 * (p.pressure + q.pressure)), .color = b.color });
     }
+    try outline(sc, gpa, s.items[start..], b.color);
+}
+
+fn outline(sc: *vector.Scene, gpa: std.mem.Allocator, s: anytype, color: [4]f32) !void {
+    var poly: std.ArrayList([2]f32) = .empty;
+    defer poly.deinit(gpa);
+    if (s.len == 1) {
+        try arc(&poly, gpa, s[0].p, s[0].r, .{ 1, 0 }, 2 * std.math.pi);
+        return sc.fill(poly.items, color);
+    }
+    const n = s.len;
+    // Per-sample normals from the neighbours (central differences).
+    const normals = try gpa.alloc([2]f32, n);
+    defer gpa.free(normals);
+    for (0..n) |k| {
+        const t = norm(sub(s[@min(k + 1, n - 1)].p, s[k -| 1].p));
+        normals[k] = .{ -t[1], t[0] };
+    }
+    for (0..n) |k| try poly.append(gpa, add(s[k].p, scale(normals[k], s[k].r)));
+    // End cap: from +n around the front to −n.
+    try arc(&poly, gpa, s[n - 1].p, s[n - 1].r, normals[n - 1], -std.math.pi);
+    var k = n;
+    while (k > 0) {
+        k -= 1;
+        try poly.append(gpa, sub(s[k].p, scale(normals[k], s[k].r)));
+    }
+    // Start cap: from −n around the back to +n.
+    try arc(&poly, gpa, s[0].p, s[0].r, scale(normals[0], -1), -std.math.pi);
+    try sc.fill(poly.items, color);
+}
+
+/// Points along an arc around `c` of radius `r`, starting at direction `from`
+/// (unit), sweeping `sweep` radians (the start point excluded), within ~¼ px.
+fn arc(poly: *std.ArrayList([2]f32), gpa: std.mem.Allocator, c: [2]f32, r: f32, from: [2]f32, sweep: f32) !void {
+    const step = 2 * std.math.acos(std.math.clamp(1 - 0.25 / @max(r, 0.3), -1, 1));
+    const steps: usize = @intFromFloat(@min(64, @max(2, @ceil(@abs(sweep) / @max(step, 1e-3)))));
+    for (1..steps + 1) |j| {
+        const a = sweep * @as(f32, @floatFromInt(j)) / @as(f32, @floatFromInt(steps));
+        const co = @cos(a);
+        const si = @sin(a);
+        try poly.append(gpa, .{ c[0] + r * (from[0] * co - from[1] * si), c[1] + r * (from[0] * si + from[1] * co) });
+    }
+}
+
+fn sub(a: [2]f32, b: [2]f32) [2]f32 {
+    return .{ a[0] - b[0], a[1] - b[1] };
+}
+fn add(a: [2]f32, b: [2]f32) [2]f32 {
+    return .{ a[0] + b[0], a[1] + b[1] };
+}
+fn scale(a: [2]f32, k: f32) [2]f32 {
+    return .{ a[0] * k, a[1] * k };
+}
+fn dist(a: [2]f32, b: [2]f32) f32 {
+    const d = sub(a, b);
+    return @sqrt(d[0] * d[0] + d[1] * d[1]);
+}
+fn norm(a: [2]f32) [2]f32 {
+    const l = @sqrt(a[0] * a[0] + a[1] * a[1]);
+    return if (l > 1e-6) .{ a[0] / l, a[1] / l } else .{ 1, 0 };
 }
 
 /// Burns annotations into frames for media.smart_render (the vector renderer
@@ -327,12 +398,21 @@ test "strokes: per-frame spans, undo/redo, clear, erase" {
     try std.testing.expectEqual(@as(usize, 1), a.eraseNear(350, .{ 0.51, 0.5 }, 0.02, 1));
     try std.testing.expectEqual(@as(usize, 1), a.clearAt(150));
     try std.testing.expect(!a.drawnIn(0, 1000));
-    // Pressure: one round-capped segment per sample pair.
+    // Pressure: one filled outline for a smooth stroke, whatever the sample count;
+    // a pen resting in place (repeated samples) adds nothing.
     a.begin(0, 10, red);
-    try a.add(&.{ .{ .at = .{ 0, 0 }, .pressure = 0.2 }, .{ .at = .{ 0.5, 0 }, .pressure = 1 }, .{ .at = .{ 1, 0 }, .pressure = 1 } });
+    try a.add(&.{ .{ .at = .{ 0, 0 }, .pressure = 0.2 }, .{ .at = .{ 0.5, 0 }, .pressure = 1 }, .{ .at = .{ 0.5, 0 }, .pressure = 1 }, .{ .at = .{ 0.5, 0 }, .pressure = 0.9 }, .{ .at = .{ 1, 0.01 }, .pressure = 1 } });
     var sc = try a.sceneAt(gpa, 5, .{ 100, 100 });
     defer sc.deinit();
-    try std.testing.expectEqual(@as(usize, 2), sc.shapes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), sc.shapes.items.len);
+    try std.testing.expect(sc.shapes.items[0].fill_paint != vector.none and sc.shapes.items[0].stroke_paint == vector.none);
+    // A sharp turn splits it.
+    a.cancel();
+    a.begin(0, 10, red);
+    try a.add(&.{ .{ .at = .{ 0, 0 } }, .{ .at = .{ 0.5, 0 } }, .{ .at = .{ 0, 0.1 } } });
+    var sc2 = try a.sceneAt(gpa, 5, .{ 100, 100 });
+    defer sc2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), sc2.shapes.items.len);
 }
 
 test "export: a red stroke burned into the frames it spans, nowhere else" {
@@ -402,4 +482,59 @@ test "export: a red stroke burned into the frames it spans, nowhere else" {
     }
     try std.testing.expectEqual(@as(u32, 30), n);
     try std.testing.expectEqual(@as(u32, 3), red_frames);
+}
+
+test "a pressure ramp renders as a smoothly widening stroke (no beads)" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var rd = try vector.Renderer.init(ctx);
+    defer rd.deinit(ctx);
+    // 60 samples left to right, pressure 0 → 1, some repeated (a resting pen).
+    var a = Annotations.init(gpa);
+    defer a.deinit();
+    a.begin(0, 10, .{ .color = .{ 1, 1, 1, 1 }, .width = 0.25 });
+    var pts: [80]Point = undefined;
+    var n: usize = 0;
+    for (0..60) |k| {
+        const f = @as(f32, @floatFromInt(k)) / 59;
+        pts[n] = .{ .at = .{ 0.1 + 0.8 * f, 0.5 }, .pressure = f };
+        n += 1;
+        if (k % 3 == 0) {
+            pts[n] = pts[n - 1];
+            n += 1;
+        }
+    }
+    try a.add(pts[0..n]);
+    const W = 128;
+    var sc = try a.sceneAt(gpa, 5, .{ W, W });
+    defer sc.deinit();
+    const img_id = try ctx.resources.createImage(ctx, "test: ink", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = W, .height = W }, .usage = .{ .storage = true } });
+    defer ctx.resources.destroy(ctx, .image, img_id);
+    const img = ctx.resources.get(.image, img_id);
+    const slot = try heap.image(ctx, .storage, img.handle, img.format);
+    defer heap.release(slot);
+    const cmd = try rec.begin(ctx);
+    img.initBarrier(cmd, gpu.Scope.compute_write);
+    heap.bind(cmd);
+    try rd.record(ctx, &rec, cmd, &sc, slot, .{ W, W }, .{ .scale = .{ 1, 1 } }, null);
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    var half: [W * W * 4]f16 = undefined;
+    try img.readback(ctx, std.mem.sliceAsBytes(&half));
+    // Thickness (summed coverage) per column across the body of the stroke.
+    var prev: f32 = 0;
+    for (24..104) |x| {
+        var t: f32 = 0;
+        for (0..W) |y| t += @floatCast(half[(y * W + x) * 4 + 3]);
+        try std.testing.expect(t > 0);
+        try std.testing.expect(t >= prev - 0.05); // never thinner further along
+        try std.testing.expect(t <= prev + 1.0 or x == 24); // no sudden bulge
+        prev = t;
+    }
 }
