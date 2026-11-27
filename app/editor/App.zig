@@ -67,6 +67,9 @@ source_cell: flex.Node = undefined,
 /// frame (replacing a player destroys its layer, which can't happen while the
 /// frame is being prepared).
 source_pending: ?u32 = null,
+/// A title's words being edited in place (double-click on it in the program
+/// monitor): applied on Enter or when the field loses focus, dropped on Esc.
+title_edit: ?struct { clip: u64, buf: lui.widgets.TextBuffer = .{}, frames: u32 = 0 } = null,
 source_at: [4]f32 = .{ 0, 0, 0, 0 },
 /// The panel keys go to (the last one pressed in).
 focus: Panel = .preview,

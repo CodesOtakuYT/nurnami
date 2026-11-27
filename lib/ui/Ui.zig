@@ -207,6 +207,8 @@ slots: std.AutoHashMapUnmanaged(u64, Slot) = .empty,
 queued: std.ArrayList(Input) = .empty,
 keys_now: std.ArrayList(Key) = .empty,
 pointer: ?[2]f32 = null,
+/// The next text input made takes the keyboard (`focusNextInput`).
+focus_next_input: bool = false,
 /// The middle button is held (views pan with the pointer while it is).
 middle: bool = false,
 down: bool = false,
@@ -295,6 +297,12 @@ pub fn begin(u: *Ui, size: [2]f32, scale: f32, now: i64) void {
     // The root: a box filling the target.
     u.nodes.append(u.gpa, .{ .id = 0x9e3779b97f4a7c15, .kind = .box, .m = Modifier.init().fillMaxSize(), .parent = none }) catch @panic("oom");
     u.stack.append(u.gpa, 0) catch @panic("oom");
+}
+
+/// The next text input described gets the keyboard focus (e.g. a field that
+/// opens on a double-click, ready to type in).
+pub fn focusNextInput(u: *Ui) void {
+    u.focus_next_input = true;
 }
 
 fn movePointer(u: *Ui, p: [2]f32) void {
@@ -519,6 +527,10 @@ fn add(u: *Ui, kind: Kind, m: Modifier) u32 {
     parent.count += 1;
     const i: u32 = @intCast(u.nodes.items.len);
     u.nodes.append(u.gpa, .{ .id = id, .kind = kind, .m = m, .parent = pi }) catch @panic("oom");
+    if (m.text_input and u.focus_next_input) {
+        u.focus = id;
+        u.focus_next_input = false;
+    }
     const p = &u.nodes.items[pi];
     if (p.last == none) p.first = i else u.nodes.items[p.last].next = i;
     p.last = i;

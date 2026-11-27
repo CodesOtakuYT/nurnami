@@ -343,7 +343,44 @@ fn pictureArea(u: *Ui, a: *App) void {
         if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
         a.handle = null;
     }
+    // Double-click a title: edit its words right there.
+    if ((it.double_clicked or area.interaction.double_clicked) and a.title_edit == null) {
+        const src = s.project.sources.items[c.source];
+        if (src.text != null) {
+            a.title_edit = .{ .clip = id };
+            a.title_edit.?.buf.set(src.path);
+            a.title_edit.?.buf.cursor = a.title_edit.?.buf.len;
+            u.focusNextInput();
+        }
+    }
     hb.end();
+    if (a.title_edit) |*te| if (te.clip == id) {
+        // Over the title's box (at least wide enough to type in).
+        var lo: [2]f32 = .{ pts[0][0], pts[0][1] };
+        var hi = lo;
+        for (pts) |q| {
+            lo = .{ @min(lo[0], q[0]), @min(lo[1], q[1]) };
+            hi = .{ @max(hi[0], q[0]), @max(hi[1], q[1]) };
+        }
+        const fw = @max(240, hi[0] - lo[0]);
+        const cx = (lo[0] + hi[0]) / 2;
+        const cy = (lo[1] + hi[1]) / 2;
+        const box = u.box(M.init().floatingOver().offsetBy(cx - fw / 2 - origin.x, cy - 18 - origin.y).width(fw).rounded(8).background(.{ 0.1, 0.1, 0.11, 1 }).shadow(6), .{});
+        const r = w.textField(u, M.init().fillMaxWidth(), &te.buf, "Words");
+        box.end();
+        te.frames += 1;
+        const esc = for (u.keys()) |key| {
+            if (key.keysym == 0xff1b) break true;
+        } else false;
+        const src = s.project.sources.items[c.source];
+        if (esc) {
+            a.title_edit = null;
+        } else if (r.submitted or (te.frames > 2 and !r.interaction.focused)) {
+            if (te.buf.len > 0 and !std.mem.eql(u8, te.buf.text(), src.path))
+                a.act(.{ .edit = .{ .set_text = .{ .clip = id, .words = te.buf.text(), .style = src.text.? } } });
+            a.title_edit = null;
+        }
+    };
     const Outline = struct {
         pts: [4][2]f32,
         knob: [2]f32,
