@@ -35,6 +35,9 @@ pub const Loop = struct {
     drives_clock: bool = false,
     /// Virtual time: the earliest deadline asked for (instead of a timeout).
     virtual_deadline: ?i64 = null,
+    /// Work this loop can't see as a completion but virtual time must wait for
+    /// (a GPU queue's submissions): while any returns true, time holds.
+    holds: [4]?Hold = @splat(null),
     /// A short real timeout while workers are busy (virtual time).
     glance: Op = .{ .callback = onGlance },
     glance_pending: bool = false,
@@ -111,7 +114,7 @@ pub const Loop = struct {
                 self.virtual_deadline = null;
                 return;
             };
-            if (time.anyBusy() or self.virtual_deadline == null) {
+            if (time.anyBusy() or self.held() or self.virtual_deadline == null) {
                 // Real work in flight (or nothing to jump to): wait for it, briefly.
                 if (!self.glance_pending) {
                     self.glance_pending = true;
@@ -129,6 +132,28 @@ pub const Loop = struct {
             self.virtual_deadline = null;
             return;
         }
+    }
+
+    pub const Hold = struct { ctx: *anyopaque, busy: *const fn (*anyopaque) bool };
+
+    /// Register work virtual time waits for (removed with `unhold`).
+    pub fn hold(self: *Loop, h: Hold) void {
+        for (&self.holds) |*x| if (x.* == null) {
+            x.* = h;
+            return;
+        };
+        std.debug.panic("sys.Loop: more than {d} holds", .{self.holds.len});
+    }
+
+    pub fn unhold(self: *Loop, ctx: *anyopaque) void {
+        for (&self.holds) |*x| if (x.*) |h| if (h.ctx == ctx) {
+            x.* = null;
+        };
+    }
+
+    fn held(self: *const Loop) bool {
+        for (self.holds) |x| if (x) |h| if (h.busy(h.ctx)) return true;
+        return false;
     }
 
     /// Dispatch every ready completion; how many, and how many weren't the

@@ -110,6 +110,16 @@ pub const History = struct {
 /// What this machine has (what runs can reserve): cores, memory, GPU memory.
 pub const Capacity = struct { cpus: f64, mem: f64, gpu_mem: f64 };
 
+/// GPU memory free on the devices now (NVML; 0 without it).
+pub fn gpuFree() f64 {
+    var free: f64 = 0;
+    if (Nvml.get()) |nv| for (nv.devices[0..nv.count]) |d| {
+        var m: NvmlMemory = undefined;
+        if (nv.memory(d, &m) == 0) free += @floatFromInt(m.free);
+    };
+    return free;
+}
+
 pub fn capacity() Capacity {
     var c: Capacity = .{ .cpus = @floatFromInt(std.Thread.getCpuCount() catch 1), .mem = 0, .gpu_mem = 0 };
     var b: [4096]u8 = undefined;

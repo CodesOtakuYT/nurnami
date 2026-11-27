@@ -44,13 +44,29 @@ pub fn create(gpa: std.mem.Allocator, loop: *sys.Loop, o: Options) !*Headless {
         loop.drives_clock = true;
     }
     h.* = .{ .gpa = gpa, .loop = loop, .o = o, .epoch = sys.time.monotonicNs() };
+    // Frames presented but not rendered yet: virtual time waits for the GPU
+    // (else a loaded GPU falls behind a clock that never waits for it).
+    if (o.clock == .virtual) loop.hold(.{ .ctx = h, .busy = gpuBusy });
     const seat = try gpa.create(Seat);
     seat.* = .{};
     try h.seats.append(gpa, seat);
     return h;
 }
 
+fn gpuBusy(ctx: *anyopaque) bool {
+    const h: *Headless = @ptrCast(@alignCast(ctx));
+    for (h.surfaces.items) |s| {
+        const im = switch (s.content) {
+            .image => |x| x,
+            else => continue,
+        };
+        if (!im.swapchain.done(im.slot)) return true;
+    }
+    return false;
+}
+
 pub fn destroy(h: *Headless) void {
+    if (h.o.clock == .virtual) h.loop.unhold(h);
     std.debug.assert(h.surfaces.items.len == 0);
     h.surfaces.deinit(h.gpa);
     for (h.seats.items) |s| {

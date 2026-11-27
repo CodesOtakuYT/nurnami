@@ -35,7 +35,8 @@ pub const Kind = enum {
     held,
 };
 
-pub const State = enum { queued, running, passed, failed, stalled, timed_out };
+/// lost: its supervisor is gone without an end (killed, crashed).
+pub const State = enum { queued, running, passed, failed, stalled, timed_out, lost };
 
 /// What a run reserved (nurnami-run --needs): GPU memory and memory in MB,
 /// CPU in cores. Runs start only while the reservations fit the machine.
@@ -59,6 +60,10 @@ pub const Needs = struct {
 
     pub fn add(a: Needs, b: Needs) Needs {
         return .{ .gpu_mb = a.gpu_mb + b.gpu_mb, .cpu = a.cpu + b.cpu, .mem_mb = a.mem_mb + b.mem_mb };
+    }
+
+    pub fn max(a: Needs, b: Needs) Needs {
+        return .{ .gpu_mb = @max(a.gpu_mb, b.gpu_mb), .cpu = @max(a.cpu, b.cpu), .mem_mb = @max(a.mem_mb, b.mem_mb) };
     }
 
     pub fn any(n: Needs) bool {
@@ -101,9 +106,13 @@ pub const Run = struct {
     cgroup: ?[]const u8 = null,
     /// What it reserved, and whether it has been let in (else waiting for room).
     needs: Needs = .{},
+    /// What it used at most (measured by its supervisor; set at the end).
+    peak: ?Needs = null,
     admitted: bool = true,
     /// A pipeline's stage commands (empty: a single command).
     stages: std.ArrayList([]const u8) = .empty,
+    /// The nurnami-run process supervising it (from "== supervisor: N").
+    supervisor: ?i32 = null,
     /// The command's process (and group), from "== pid: N".
     pid: ?i32 = null,
     /// When the log last grew (monotonic ns, as seen by `update`).
@@ -125,8 +134,22 @@ pub const Run = struct {
         r.gpa.free(r.path);
     }
 
-    /// Read what was appended since the last call; true if anything was.
+    /// Read what was appended since the last call; true if anything was. A run
+    /// whose supervisor is gone without an end becomes `lost`.
     pub fn update(r: *Run) !bool {
+        const any = try r.read_();
+        if (r.running()) {
+            // Its supervisor (or, in logs without one, its process group).
+            const who: ?i32 = if (r.supervisor) |sp| sp else if (r.pid) |pg| -pg else null;
+            if (who) |w| if (linux.errno(linux.kill(w, @enumFromInt(0))) == .SRCH) {
+                _ = try r.read_(); // its last words, if it wrote them as it went
+                if (r.running()) r.state = .lost;
+            };
+        }
+        return any;
+    }
+
+    fn read_(r: *Run) !bool {
         const pz = try r.gpa.dupeSentinel(u8, r.path, 0);
         defer r.gpa.free(pz);
         const fd_r = linux.open(pz, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -189,12 +212,14 @@ pub const Run = struct {
                     if (r.command.len == 0) r.command = cmd;
                 };
                 if (std.mem.startsWith(u8, text, "== pid: ")) r.pid = std.fmt.parseInt(i32, text["== pid: ".len..], 10) catch null;
+                if (std.mem.startsWith(u8, text, "== supervisor: ")) r.supervisor = std.fmt.parseInt(i32, text["== supervisor: ".len..], 10) catch null;
                 if (std.mem.startsWith(u8, text, "== needs: ")) {
                     r.needs = Needs.parse(text["== needs: ".len..]) catch .{};
                     r.admitted = false;
                     r.state = .queued;
                 }
                 if (std.mem.startsWith(u8, text, "== cgroup: ")) r.cgroup = text["== cgroup: ".len..];
+                if (std.mem.startsWith(u8, text, "== peak: ")) r.peak = Needs.parse(text["== peak: ".len..]) catch null;
                 if (std.mem.startsWith(u8, text, "== admitted")) {
                     r.admitted = true;
                     r.state = .running;

@@ -35,6 +35,8 @@ pub fn admit(
     comptime admitted: fn (@TypeOf(ctx)) void,
 ) !void {
     const cap = sysmon.capacity();
+    // What this command used last time, if more than it asks for.
+    const want = needs.max(try learned(gpu_alloc(gpa), io, dir, self_log));
     const lock_path = try std.fmt.allocPrintSentinel(gpa, "{s}/.admission.lock", .{dir}, 0);
     defer gpa.free(lock_path);
     const lr = linux.open(lock_path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o644);
@@ -45,8 +47,8 @@ pub fn admit(
     while (true) {
         _ = linux.flock(lfd, linux.LOCK.EX);
         const in_use = try reserved(gpa, io, dir, self_log);
-        const total = in_use.add(needs);
-        const short = shortOf(total, cap);
+        const total = in_use.add(want);
+        const short = shortOf(total, cap, in_use, want);
         if (short == null) {
             admitted(ctx);
             _ = linux.flock(lfd, linux.LOCK.UN);
@@ -56,25 +58,67 @@ pub fn admit(
         if (!told) {
             told = true;
             var b: [256]u8 = undefined;
-            on_wait(ctx, std.fmt.bufPrint(&b, "{s} (reserved {d:.0} MB GPU, {d:.1} cores, {d:.0} MB; machine {d:.0} MB GPU, {d:.0} cores, {d:.0} MB)", .{ short.?, in_use.gpu_mb, in_use.cpu, in_use.mem_mb, cap.gpu_mem / 1e6, cap.cpus, cap.mem / 1e6 }) catch "waiting for room");
+            on_wait(ctx, std.fmt.bufPrint(&b, "{s}: wants {d:.0} MB GPU; {d:.0} MB free on the card, {d:.0} MB of it reserved by runs going; {d:.1}/{d:.0} cores reserved", .{ short.?, want.gpu_mb, sysmon.gpuFree() / 1e6, in_use.gpu_untaken, in_use.sum.cpu, cap.cpus }) catch "waiting for room");
         }
         var ts: linux.timespec = .{ .sec = 0, .nsec = 500 * std.time.ns_per_ms };
         _ = linux.nanosleep(&ts, null);
     }
 }
 
-/// What would not fit, or null. (A run needing more than the machine has at
-/// all is let in alone: waiting would never end.)
-fn shortOf(total: runs.Needs, cap: sysmon.Capacity) ?[]const u8 {
-    if (cap.gpu_mem > 0 and total.gpu_mb * 1e6 > cap.gpu_mem * 0.9) return "GPU memory";
+/// What would not fit, or null. GPU memory: what's free on the card now (the
+/// desktop uses it too) minus what admitted runs reserved but haven't taken yet.
+fn shortOf(total: runs.Needs, cap: sysmon.Capacity, in_use: Reserved, want: runs.Needs) ?[]const u8 {
+    if (cap.gpu_mem > 0 and want.gpu_mb > 0) {
+        const headroom = sysmon.gpuFree() - in_use.gpu_untaken * 1e6;
+        if (want.gpu_mb * 1e6 > headroom * 0.9) return "GPU memory";
+    }
     if (total.cpu > cap.cpus) return "cores";
     if (cap.mem > 0 and total.mem_mb * 1e6 > cap.mem * 0.8) return "memory";
     return null;
 }
 
-/// The reservations of the runs admitted and still going (but `self`).
-fn reserved(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []const u8) !runs.Needs {
-    var sum: runs.Needs = .{};
+/// The reservations of the runs admitted and still going (but `self`), and of
+/// their GPU reservations the part not taken yet (reserved − in use now).
+const Reserved = struct {
+    sum: runs.Needs = .{},
+    gpu_untaken: f64 = 0,
+    fn add(r: Reserved, n: runs.Needs) runs.Needs {
+        return r.sum.add(n);
+    }
+};
+
+fn gpu_alloc(gpa: std.mem.Allocator) std.mem.Allocator {
+    return gpa;
+}
+
+/// The peak the same command reached in its latest finished run (or none).
+fn learned(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []const u8) !runs.Needs {
+    var me = try runs.Run.init(gpa, self_log);
+    defer me.deinit();
+    _ = me.update() catch {};
+    if (me.command.len == 0) return .{};
+    const paths = try runs.list(gpa, io, dir);
+    defer {
+        for (paths) |p| gpa.free(p);
+        gpa.free(paths);
+    }
+    for (paths) |p| { // newest first
+        if (std.mem.eql(u8, p, self_log)) continue;
+        var r = try runs.Run.init(gpa, p);
+        defer r.deinit();
+        _ = r.update() catch continue;
+        if (r.peak == null or !std.mem.eql(u8, std.fs.path.basename(firstWord(r.command)), std.fs.path.basename(firstWord(me.command)))) continue;
+        return r.peak.?;
+    }
+    return .{};
+}
+
+fn firstWord(s: []const u8) []const u8 {
+    return s[0 .. std.mem.indexOfScalar(u8, s, ' ') orelse s.len];
+}
+
+fn reserved(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []const u8) !Reserved {
+    var res: Reserved = .{};
     const paths = try runs.list(gpa, io, dir);
     defer {
         for (paths) |p| gpa.free(p);
@@ -87,9 +131,14 @@ fn reserved(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, self_log: []con
         _ = r.update() catch continue;
         if (!r.running() or !r.admitted or !r.needs.any()) continue;
         if (!alive(&r)) continue; // its supervisor died without an end line
-        sum = sum.add(r.needs);
+        res.sum = res.sum.add(r.needs);
+        if (r.pid) |pg| {
+            var m = sysmon.Monitor.init();
+            const used = m.sample(pg).get(.gpu_memory) / 1e6;
+            res.gpu_untaken += @max(0, r.needs.gpu_mb - used);
+        } else res.gpu_untaken += r.needs.gpu_mb;
     }
-    return sum;
+    return res;
 }
 
 fn alive(r: *const runs.Run) bool {

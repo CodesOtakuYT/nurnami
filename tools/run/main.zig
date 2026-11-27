@@ -240,6 +240,7 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
     }
     const many = stages.items.len > 1;
     var head: Out = .{ .fd = lfd, .start = start };
+    head.note("== supervisor: {d}", .{linux.getpid()});
     for (stages.items, 0..) |*st, k| {
         if (many) st.log.tag = @intCast(k);
         var line: std.ArrayList(u8) = .empty;
@@ -314,6 +315,11 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
     for (pids.items) |p| _ = linux.kill(p, linux.SIG.CONT);
 
     var last_output = run_start;
+    // What the run uses at most (sampled; recorded at the end — admission
+    // learns from it).
+    var monitor = sysmon.Monitor.init();
+    var peak: runs.Needs = .{};
+    var sampled_at: i64 = 0;
     var stalls: u32 = 0;
     var kill_at: ?i64 = null;
     var why: []const u8 = "exited";
@@ -321,6 +327,11 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
     const n_st = stages.items.len;
     while (true) {
         const t = now();
+        if (t - sampled_at > 500 * std.time.ns_per_ms) {
+            sampled_at = t;
+            const u = monitor.sample(pgid);
+            peak = peak.max(.{ .gpu_mb = u.get(.gpu_memory) / 1e6, .cpu = u.get(.cpu) / 100, .mem_mb = u.get(.memory) / 1e6 });
+        }
         // Stall / timeout: stacks first, the group a little later.
         if (kill_at == null and (t - last_output > o.stall_s * std.time.ns_per_s or t - run_start > o.timeout_s * std.time.ns_per_s)) {
             const timed_out = t - run_start > o.timeout_s * std.time.ns_per_s;
@@ -403,6 +414,7 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
     }
     // Whatever the commands left running goes too: the group, and everything
     // in the scope (even what left the group).
+    head.note("== peak: gpu={d:.0},cpu={d:.1},mem={d:.0}", .{ peak.gpu_mb, peak.cpu, peak.mem_mb });
     // Held to its limits? (the kernel says so in the scope's events)
     if (sched.oomKills(scope.cgroup) > 0) why = "killed at its memory limit";
     _ = linux.kill(-pgid, linux.SIG.KILL);
@@ -523,6 +535,18 @@ fn groupAlive(pgid: i32) usize {
 /// run recorded, never by a name pattern.
 fn killRun(arena: std.mem.Allocator, log: []const u8) !u8 {
     const r = try load(arena, log);
+    if (r.state == .queued) {
+        // Waiting for room: no processes yet; its supervisor goes.
+        if (r.supervisor) |sp| _ = linux.kill(sp, linux.SIG.TERM);
+        const lr = linux.open((try arena.dupeSentinel(u8, log, 0)).ptr, .{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
+        if (linux.errno(lr) == .SUCCESS) {
+            const fd: i32 = @intCast(lr);
+            writeAll(fd, "   0.00 == end: cancelled while queued, code 130, 0.0 s, 0 stall(s)\n");
+            _ = linux.close(fd);
+        }
+        std.debug.print("{s}: cancelled (was queued)\n", .{std.fs.path.stem(log)});
+        return 0;
+    }
     if (r.cgroup) |cg| {
         // Its scope: every process in it, at once.
         if (!sched.populated(cg)) {

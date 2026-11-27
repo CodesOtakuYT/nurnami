@@ -174,6 +174,7 @@ pub const Dashboard = struct {
         return switch (s) {
             .running => .{ 0.98, 0.56, 0.12, 1 },
             .queued => .{ 0.62, 0.66, 0.80, 1 },
+            .lost => .{ 0.55, 0.55, 0.58, 1 },
             .passed => .{ 0.30, 0.78, 0.42, 1 },
             .failed => .{ 0.92, 0.30, 0.30, 1 },
             .stalled, .timed_out => .{ 0.95, 0.78, 0.20, 1 },
@@ -184,6 +185,7 @@ pub const Dashboard = struct {
         return switch (s) {
             .running => icons.@"loader-circle",
             .queued => icons.@"list-ordered",
+            .lost => icons.@"circle-help",
             .passed => icons.@"circle-check",
             .failed => icons.@"circle-x",
             .stalled => icons.hourglass,
