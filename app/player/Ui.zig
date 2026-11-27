@@ -137,11 +137,11 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
 
     const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 2 });
     defer row.end();
-    if (w.iconButton(u, if (p.paused() or p.finished()) icons.play else icons.pause, .{}).clicked) a.act(.toggle_pause);
-    if (w.iconButton(u, icons.@"skip-back", .{}).clicked) a.act(.prev);
-    if (w.iconButton(u, icons.@"skip-forward", .{ .enabled = a.index + 1 < a.playlist.items.len }).clicked) a.act(.next);
+    if (w.iconButton(u, if (p.paused() or p.finished()) icons.play else icons.pause, .{ .tooltip = "Play / pause (Space)" }).clicked) a.act(.toggle_pause);
+    if (w.iconButton(u, icons.@"skip-back", .{ .tooltip = "Previous (P)" }).clicked) a.act(.prev);
+    if (w.iconButton(u, icons.@"skip-forward", .{ .enabled = a.index + 1 < a.playlist.items.len, .tooltip = "Next (N)" }).clicked) a.act(.next);
     const vol_icon = if (a.muted or a.volume == 0) icons.@"volume-x" else if (a.volume < 0.5) icons.@"volume-1" else icons.@"volume-2";
-    if (w.iconButton(u, vol_icon, .{}).clicked) a.act(.toggle_mute);
+    if (w.iconButton(u, vol_icon, .{ .tooltip = "Mute (M)" }).clicked) a.act(.toggle_mute);
     const vol = w.slider(u, M.init().width(90).margin(.xy(4, 0)), if (a.muted) 0 else a.volume / 2, .{ .color = u.theme.colors.on_surface, .thumb = 12 });
     if (vol.dragged) |f| a.act(.{ .set_volume = f * 2 });
     u.textf(M.init().margin(.{ .left = 14 }), .{}, "{f}  /  {f}", .{ Time{ .ns = p.position() }, Time{ .ns = p.duration() } });
@@ -150,10 +150,10 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     var sb: [24]u8 = undefined;
     const speed: []const u8 = (if (p.unclocked) std.fmt.bufPrint(&sb, "max {d:.1}×", .{p.rate}) else std.fmt.bufPrint(&sb, "{d}×", .{p.speed})) catch "";
     if (w.textButton(u, speed, .{ .min_width = 64, .color = if (p.speed == 1 and !p.unclocked) null else u.theme.colors.primary }).clicked) a.act(.{ .toggle_menu = .speed });
-    if (w.iconButton(u, icons.captions, .{ .tint = if (a.sub_choice == .off) u.theme.colors.on_surface_dim else null }).clicked) a.act(.{ .toggle_menu = .subtitles });
-    if (w.iconButton(u, icons.@"audio-lines", .{}).clicked) a.act(.{ .toggle_menu = .audio });
-    if (w.iconButton(u, icons.camera, .{}).clicked) a.act(.screenshot);
-    if (w.iconButton(u, if (a.fullscreen) icons.minimize else icons.maximize, .{}).clicked) a.act(.toggle_fullscreen);
+    if (w.iconButton(u, icons.captions, .{ .tint = if (a.sub_choice == .off) u.theme.colors.on_surface_dim else null, .tooltip = "Subtitles (C)" }).clicked) a.act(.{ .toggle_menu = .subtitles });
+    if (w.iconButton(u, icons.@"audio-lines", .{ .tooltip = "Audio track (A)" }).clicked) a.act(.{ .toggle_menu = .audio });
+    if (w.iconButton(u, icons.camera, .{ .tooltip = "Screenshot (S)" }).clicked) a.act(.screenshot);
+    if (w.iconButton(u, if (a.fullscreen) icons.minimize else icons.maximize, .{ .tooltip = "Fullscreen (F)" }).clicked) a.act(.toggle_fullscreen);
 }
 
 /// The seek bar: scrubs (keyframes) while dragged, lands exactly where released;

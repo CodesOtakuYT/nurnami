@@ -13,6 +13,8 @@ pub const IconButtonOptions = struct {
     icon_size: f32 = 22,
     tint: ?[4]f32 = null,
     enabled: bool = true,
+    /// Shown after hovering a moment (and while focused).
+    tooltip: ?[]const u8 = null,
 };
 
 /// A round, hover-highlighted icon button (the highlight fades in/out).
@@ -25,6 +27,7 @@ pub fn iconButton(u: *Ui, cp: u21, o: IconButtonOptions) Ui.Interaction {
     s.background(withAlpha(u.theme.colors.state, t));
     const tint = o.tint orelse u.theme.colors.on_surface;
     _ = u.icon(.{}, cp, o.icon_size, if (o.enabled) tint else withAlpha(tint, 0.38));
+    if (o.tooltip) |tip| tooltip(u, s.interaction, tip, 600);
     return if (o.enabled) s.interaction else .{};
 }
 
@@ -174,4 +177,176 @@ pub fn chip(u: *Ui, label: []const u8, bg: [4]f32, fg: [4]f32, m: Modifier) Ui.I
     defer s.end();
     _ = u.text(.{}, label, .{ .color = fg, .face = .label });
     return s.interaction;
+}
+
+/// Show `label` above the element whose `it` this is, after the pointer rested on it
+/// for `delay_ms` (or while it has keyboard focus). Call inside the element's scope:
+/// the tooltip floats, so it never moves anything.
+pub fn tooltip(u: *Ui, it: Ui.Interaction, label: []const u8, delay_ms: i64) void {
+    const on = (it.hovered and it.hover_ns > delay_ms * std.time.ns_per_ms) or it.focused;
+    const t = u.animate(if (on) 1 else 0, 120);
+    if (t < 0.01) return;
+    const tip = u.box(Modifier.init().height(26).padding(.xy(10, 0)).background(u.theme.colors.surface).rounded(6).shadow(4).floatingOver().offsetBy(0, -34 - 4 * (1 - t)).alphaOf(t), .{ .content_align = .{ .center, .center } });
+    defer tip.end();
+    _ = u.text(.{}, label, .{ .face = .label });
+}
+
+/// An on/off switch; returns the new state when toggled this frame.
+pub fn switchToggle(u: *Ui, on: bool) ?bool {
+    const s = u.box(Modifier.init().size(40, 22).rounded(11).clickable(), .{ .content_align = .{ .start, .center } });
+    defer s.end();
+    const t = u.animate(if (on) 1 else 0, 140);
+    const off_c = u.theme.colors.track;
+    const on_c = u.theme.colors.primary;
+    s.background(.{ off_c[0] + (on_c[0] - off_c[0]) * t, off_c[1] + (on_c[1] - off_c[1]) * t, off_c[2] + (on_c[2] - off_c[2]) * t, off_c[3] + (on_c[3] - off_c[3]) * t });
+    u.spacer(Modifier.init().size(16, 16).circle().background(.{ 1, 1, 1, 1 }).shadow(2).offsetBy(3 + 18 * t, 0));
+    return if (s.interaction.clicked) !on else null;
+}
+
+/// A checkbox with a label; returns the new state when toggled this frame.
+pub fn checkbox(u: *Ui, checked: bool, label: []const u8, check_icon: u21) ?bool {
+    const r = u.row(Modifier.init().height(32).padding(.xy(4, 0)).rounded(6).clickable(), .{ .spacing = 8 });
+    defer r.end();
+    const b = u.box(Modifier.init().size(18, 18).rounded(4).bordered(2, if (checked) u.theme.colors.primary else u.theme.colors.on_surface_dim), .{ .content_align = .{ .center, .center } });
+    if (checked) {
+        b.background(u.theme.colors.primary);
+        _ = u.icon(.{}, check_icon, 14, u.theme.colors.on_primary);
+    }
+    b.end();
+    _ = u.text(.{}, label, .{});
+    return if (r.interaction.clicked) !checked else null;
+}
+
+/// Text the user edits: UTF-8 in a fixed buffer, with a cursor (byte offset).
+pub const TextBuffer = struct {
+    bytes: [256]u8 = undefined,
+    len: usize = 0,
+    cursor: usize = 0,
+
+    pub fn text(b: *const TextBuffer) []const u8 {
+        return b.bytes[0..b.len];
+    }
+
+    pub fn set(b: *TextBuffer, s: []const u8) void {
+        const n = @min(s.len, b.bytes.len);
+        @memcpy(b.bytes[0..n], s[0..n]);
+        b.len = n;
+        b.cursor = n;
+    }
+
+    fn prevBoundary(b: *const TextBuffer, i: usize) usize {
+        var j = i;
+        while (j > 0) {
+            j -= 1;
+            if (b.bytes[j] & 0xc0 != 0x80) break;
+        }
+        return j;
+    }
+
+    fn nextBoundary(b: *const TextBuffer, i: usize) usize {
+        var j = i + 1;
+        while (j < b.len and b.bytes[j] & 0xc0 == 0x80) j += 1;
+        return @min(j, b.len);
+    }
+
+    /// Apply one key; returns true if the text changed.
+    pub fn key(b: *TextBuffer, k: Ui.Key) bool {
+        switch (k.keysym) {
+            0xff08 => if (b.cursor > 0) { // BackSpace
+                const p = b.prevBoundary(b.cursor);
+                std.mem.copyForwards(u8, b.bytes[p..], b.bytes[b.cursor..b.len]);
+                b.len -= b.cursor - p;
+                b.cursor = p;
+                return true;
+            },
+            0xffff => if (b.cursor < b.len) { // Delete
+                const n = b.nextBoundary(b.cursor);
+                std.mem.copyForwards(u8, b.bytes[b.cursor..], b.bytes[n..b.len]);
+                b.len -= n - b.cursor;
+                return true;
+            },
+            0xff51 => b.cursor = if (b.cursor > 0) b.prevBoundary(b.cursor) else 0, // Left
+            0xff53 => b.cursor = if (b.cursor < b.len) b.nextBoundary(b.cursor) else b.len, // Right
+            0xff50 => b.cursor = 0, // Home
+            0xff57 => b.cursor = b.len, // End
+            else => if (k.codepoint >= 0x20 and k.codepoint != 0x7f) {
+                var enc: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(k.codepoint, &enc) catch return false;
+                if (b.len + n > b.bytes.len) return false;
+                std.mem.copyBackwards(u8, b.bytes[b.cursor + n .. b.len + n], b.bytes[b.cursor..b.len]);
+                @memcpy(b.bytes[b.cursor..][0..n], enc[0..n]);
+                b.len += n;
+                b.cursor += n;
+                return true;
+            },
+        }
+        return false;
+    }
+};
+
+pub const TextFieldResult = struct { changed: bool = false, submitted: bool = false, interaction: Ui.Interaction = .{} };
+
+/// A single-line text field editing `buf` (click or Tab to focus; Enter submits).
+pub fn textField(u: *Ui, m: Modifier, buf: *TextBuffer, placeholder: []const u8) TextFieldResult {
+    const s = u.box(m.height(36).padding(.xy(10, 0)).rounded(8).textInput().clipped(), .{ .content_align = .{ .start, .center } });
+    defer s.end();
+    var res: TextFieldResult = .{ .interaction = s.interaction };
+    const focused = s.interaction.focused;
+    s.background(if (focused) .{ 1, 1, 1, 0.14 } else if (s.interaction.hovered) .{ 1, 1, 1, 0.1 } else .{ 1, 1, 1, 0.07 });
+    if (focused) for (u.textKeys()) |k| {
+        if (k.keysym == 0xff0d) res.submitted = true else if (buf.key(k)) res.changed = true;
+    };
+    if (buf.len == 0) {
+        _ = u.text(.{}, placeholder, .{ .color = u.theme.colors.on_surface_dim, .overflow = .visible });
+    } else _ = u.text(.{}, buf.text(), .{ .overflow = .visible });
+    if (focused) {
+        // Caret after the text before the cursor (measured with the field's font).
+        const f = u.font(.body, u.theme.sizes.body);
+        const r = f.shape(u.gpa, buf.bytes[0..buf.cursor]) catch return res;
+        defer r.deinit(u.gpa);
+        const blink = @mod(@divTrunc(u.now, 530 * std.time.ns_per_ms), 2) == 0;
+        u.animating = true; // keep blinking
+        if (blink) u.spacer(Modifier.init().size(1.5, 20).background(u.theme.colors.primary).floatingOver().offsetBy(r.advance / u.scale, 0));
+    }
+    return res;
+}
+
+test "TextBuffer: insert, UTF-8 backspace/delete, cursor moves" {
+    const testing = std.testing;
+    var b: TextBuffer = .{};
+    for ([_]u21{ 'h', 0xe9, 'l', 'l', 'o' }) |cp| _ = b.key(.{ .keysym = 0, .codepoint = cp, .repeat = false });
+    try testing.expectEqualStrings("héllo", b.text());
+    _ = b.key(.{ .keysym = 0xff51, .codepoint = 0, .repeat = false }); // ←
+    _ = b.key(.{ .keysym = 0xff51, .codepoint = 0, .repeat = false });
+    _ = b.key(.{ .keysym = 0xff51, .codepoint = 0, .repeat = false });
+    _ = b.key(.{ .keysym = 0xff08, .codepoint = 0, .repeat = false }); // ⌫ removes é (2 bytes)
+    try testing.expectEqualStrings("hllo", b.text());
+    _ = b.key(.{ .keysym = 0xffff, .codepoint = 0, .repeat = false }); // ⌦
+    try testing.expectEqualStrings("hlo", b.text());
+    _ = b.key(.{ .keysym = 0xff57, .codepoint = 0, .repeat = false }); // End
+    _ = b.key(.{ .keysym = 0, .codepoint = '!', .repeat = false });
+    try testing.expectEqualStrings("hlo!", b.text());
+}
+
+test "text field takes typed keys while focused; the app doesn't see them" {
+    const testing = std.testing;
+    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular, @import("test_fonts").inter_regular));
+    defer u.deinit();
+    var buf: TextBuffer = .{};
+    const k = struct {
+        fn c(cp: u21) Ui.Input {
+            return .{ .key = .{ .keysym = cp, .codepoint = cp, .repeat = false } };
+        }
+    };
+    const script = [_][]const Ui.Input{ &.{}, &.{ .{ .motion = .{ 20, 18 } }, .{ .button = .{ .pressed = true } }, .{ .button = .{ .pressed = false } } }, &.{ k.c('h'), k.c('i') }, &.{} };
+    var app_keys: usize = 0;
+    for (script) |ev| {
+        for (ev) |e| u.feed(e);
+        u.begin(.{ 300, 100 }, 1, 0);
+        app_keys += u.keys().len;
+        _ = textField(&u, Modifier.init().width(200), &buf, "type here");
+        u.end();
+    }
+    try testing.expectEqualStrings("hi", buf.text());
+    try testing.expectEqual(@as(usize, 0), app_keys);
 }
