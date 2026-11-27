@@ -74,7 +74,7 @@ pub const Op = union(enum) {
     /// The playhead to the selected clip's previous / next keyframe.
     jump_key: i32,
     /// The project rendered to a file (next to its first file: <name>-edit-N.mp4).
-    export_project,
+    export_project: Export.Settings,
     /// A title (5 s) at the playhead, on top of every picture.
     add_text: []const u8,
     /// A text clip's words and look.
@@ -478,7 +478,13 @@ pub fn poll(s: *ProjectSession) void {
     if (st == .running) return;
     const name = std.fs.path.basename(s.export_path.?);
     switch (st) {
-        .done => s.sayf(.exported, "Exported {s}", .{name}),
+        .done => {
+            const r = e.report;
+            if (r.gops > 0)
+                s.sayf(.exported, "Exported {s} · {d} of {d} GOPs copied untouched", .{ name, r.gops_copied, r.gops })
+            else
+                s.sayf(.exported, "Exported {s}", .{name});
+        },
         .failed => s.sayf(.failed, "Export failed: {t}", .{e.err.?}),
         .cancelled => s.sayf(.nothing, "Export stopped", .{}),
         .running => unreachable,
@@ -488,8 +494,12 @@ pub fn poll(s: *ProjectSession) void {
 }
 
 /// A new file's path next to the project's first file: `fmt` (one {s}: `arg`)
-/// then "-N.mp4", N the first not taken. Caller owns it.
+/// then "-N.<ext>", N the first not taken. Caller owns it.
 pub fn freshPath(s: *const ProjectSession, comptime fmt: []const u8, arg: []const u8) ![]u8 {
+    return s.freshPathExt(fmt, arg, "mp4");
+}
+
+pub fn freshPathExt(s: *const ProjectSession, comptime fmt: []const u8, arg: []const u8, ext: []const u8) ![]u8 {
     const gpa = s.gpa;
     const first = for (s.project.sources.items) |x| {
         if (x.text == null) break x.path;
@@ -497,7 +507,7 @@ pub fn freshPath(s: *const ProjectSession, comptime fmt: []const u8, arg: []cons
     const dir = std.fs.path.dirname(first) orelse ".";
     var n: u32 = 1;
     while (true) : (n += 1) {
-        const p = try std.fmt.allocPrint(gpa, "{s}/" ++ fmt ++ "-{d}.mp4", .{ dir, arg, n });
+        const p = try std.fmt.allocPrint(gpa, "{s}/" ++ fmt ++ "-{d}.{s}", .{ dir, arg, n, ext });
         const pz = try gpa.dupeSentinel(u8, p, 0);
         defer gpa.free(pz);
         const linux = std.os.linux;
@@ -506,8 +516,9 @@ pub fn freshPath(s: *const ProjectSession, comptime fmt: []const u8, arg: []cons
     }
 }
 
-/// The project as it is now, rendered on another thread.
-fn startExport(s: *ProjectSession) !void {
+/// The project as it is now, rendered on another thread (smart: next to its
+/// first file as <name>-edit-N.mkv; full: .mp4).
+fn startExport(s: *ProjectSession, settings: Export.Settings) !void {
     if (s.exporting != null) return s.sayf(.refused, "Already exporting", .{});
     const gpa = s.gpa;
     const total = s.project.duration();
@@ -515,7 +526,7 @@ fn startExport(s: *ProjectSession) !void {
     const first = for (s.project.sources.items) |x| {
         if (x.text == null) break x.path;
     } else return s.sayf(.refused, "Nothing to export", .{});
-    const out = try s.freshPath("{s}-edit", std.fs.path.stem(first));
+    const out = try s.freshPathExt("{s}-edit", std.fs.path.stem(first), if (settings.mode == .smart) "mkv" else "mp4");
     errdefer gpa.free(out);
     const b = try s.build(); // also fills lanes/dissolves as exported
     var b_owned = true;
@@ -547,6 +558,11 @@ fn startExport(s: *ProjectSession) !void {
         .audio = b.audio,
         .canvas = s.canvas,
         .duration = total,
+        .settings = st: {
+            var x = settings;
+            x.fps = s.project.settings.fps;
+            break :st x;
+        },
         .out = job_out,
         .font = s.texts.font_bytes,
     });
@@ -977,7 +993,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try s.sync(head);
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
-        .export_project => try s.startExport(),
+        .export_project => |st| try s.startExport(st),
         .add_text => |words| {
             const src = try s.textSource(words, .{});
             const len: i64 = 5 * std.time.ns_per_s;

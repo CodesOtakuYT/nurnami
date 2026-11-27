@@ -48,6 +48,9 @@ pub const Options = struct {
     qp: ?u8 = null,
     /// Copy the files' audio (else the output has video only: the caller adds its own).
     audio: bool = true,
+    /// The recorder runs are recorded on (null: its own) — drawn stretches record
+    /// their drawing on it too.
+    rec: ?*gpu.Recorder = null,
 };
 
 pub const Stats = sr.Stats;
@@ -99,8 +102,9 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
 
     var conv = Converter.init(gpa, ctx);
     defer conv.deinit();
-    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
-    defer rec.deinit(ctx);
+    var own_rec: ?gpu.Recorder = if (o.rec == null) try gpu.Recorder.init(ctx, gpa, ctx.main) else null;
+    defer if (own_rec) |*x| x.deinit(ctx);
+    const rec: *gpu.Recorder = o.rec orelse &own_rec.?;
     var last_v: ?i64 = null;
     var last_a: ?i64 = null;
     const pkt: *c.AVPacket = c.av_packet_alloc().?;
@@ -117,7 +121,7 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
     var at_ns: i64 = 0; // the piece's start in the output
     for (pieces, 0..) |piece, n| {
         if (piece == .rendered) {
-            try renderedPiece(gpa, dev, heap, &conv, &rec, mux, v_out, vst0, codec, first.fmt.streams[vi0].*.avg_frame_rate, piece.rendered, at_ns, &last_v, o, &stats);
+            try renderedPiece(gpa, dev, heap, &conv, rec, mux, v_out, vst0, codec, first.fmt.streams[vi0].*.avg_frame_rate, piece.rendered, at_ns, &last_v, o, &stats);
             at_ns += piece.rendered.len;
             if (o.progress) |pr| pr.f(pr.ctx, n + 1, pieces.len);
             continue;
@@ -205,7 +209,7 @@ pub fn renderPieces(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, piece
             .dev = dev,
             .heap = heap,
             .conv = &conv,
-            .rec = &rec,
+            .rec = rec,
             .dec = dec,
             .mux = mux,
             .v_out = v_out,
