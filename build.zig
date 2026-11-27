@@ -85,7 +85,7 @@ const libs = [_]Lib{
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
     .{ .name = "scene", .deps = &.{ "flex", "gpu", "geom" } },
     // L4 — runtime: orchestrates everything
-    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate" } },
+    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft" } },
 };
 
 pub fn build(b: *std.Build) void {

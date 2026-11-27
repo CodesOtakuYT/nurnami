@@ -58,6 +58,8 @@ pub const Action = union(enum) {
     toggle_unclocked,
     /// Motion interpolation (optical flow): draw frames between decoded ones.
     toggle_interpolate,
+    /// Spectrum view: the frame's 2D Fourier spectrum and an audio analyser (lib/fft).
+    toggle_spectrum,
     cycle_audio,
     set_audio: u32,
     cycle_subs,
@@ -156,6 +158,9 @@ drawing_key: u64 = 0,
 draw: Draw = .{},
 /// Motion interpolation on (kept across files).
 interpolate: bool = false,
+/// Spectrum view (video spectrum + audio analyser), and the analyser's GPU FFT.
+spectrum: bool = false,
+analyser: ?Analyser = null,
 export_job: ?*annotate.ExportJob = null,
 quit: bool = false,
 
@@ -227,6 +232,7 @@ pub fn deinit(a: *App) void {
     a.ui.deinit();
     a.spinner.deinit(&a.dev.ctx, &a.dev.heap);
     if (a.export_job) |j| _ = j.join() catch {};
+    if (a.analyser) |*an| an.deinit(&a.dev.ctx);
     a.drawing.deinit(&a.dev.ctx, &a.dev.heap);
     if (a.drawing_scene) |*s| s.deinit();
     a.annotations.deinit();
@@ -305,6 +311,7 @@ fn play(a: *App, i: usize) !void {
     a.index = i;
     a.player = try a.openPlayer(a.playlist.items[i]);
     a.player.view.setInterpolate(a.interpolate);
+    a.player.view.setSpectrum(a.spectrum);
     // Drawings belong to their file.
     a.annotations.deinit();
     a.annotations = annotate.Annotations.init(a.rt.gpa);
@@ -418,6 +425,11 @@ fn actOrFail(a: *App, action: Action) !void {
             try p.setUnclocked(false);
             try a.setSpeed(s);
         },
+        .toggle_spectrum => {
+            a.spectrum = !a.spectrum;
+            p.view.setSpectrum(a.spectrum);
+            a.say(icons.@"chart-spline", "{s}", .{if (a.spectrum) "Spectrum: the frame's 2D Fourier transform, audio analyser" else "Spectrum off"});
+        },
         .toggle_interpolate => {
             a.interpolate = !a.interpolate;
             p.view.setInterpolate(a.interpolate);
@@ -502,6 +514,55 @@ fn actOrFail(a: *App, action: Action) !void {
         .quit => a.quit = true,
     }
 }
+
+/// Audio analyser: the last `n` samples heard, Hann-windowed, through a GPU FFT
+/// (lib/fft) recorded with the interface's frame; its magnitudes are read one
+/// frame later (once that submission completed) and folded into log-spaced bars.
+pub const Analyser = struct {
+    pub const n = 2048;
+    pub const bars = 48;
+    fft: rtm.fft.Fft,
+    /// Host-visible: n real samples, then n complex bins.
+    buf_id: gpu.Resources.BufferId,
+    pending: ?u64 = null,
+    /// dB-scaled 0…1 per bar, smoothed.
+    level: [bars]f32 = @splat(0),
+
+    pub fn init(ctx: *const gpu.Context) !Analyser {
+        return .{ .fft = try rtm.fft.Fft.init(ctx), .buf_id = try ctx.resources.createBuffer(ctx, "player: analyser", n * 4 + n * 8) };
+    }
+    pub fn deinit(an: *Analyser, ctx: *const gpu.Context) void {
+        an.fft.deinit(ctx);
+        ctx.resources.destroy(ctx, .buffer, an.buf_id);
+    }
+
+    /// Per interface frame: take finished results, record the next transform.
+    pub fn frame(an: *Analyser, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, player: *rtm.Player) void {
+        const buf = ctx.resources.get(.buffer, an.buf_id);
+        if (an.pending) |v| {
+            if ((rec.timeline.completed(ctx) catch 0) < v) return;
+            an.pending = null;
+            const bins: []const [2]f32 = @alignCast(std.mem.bytesAsSlice([2]f32, buf.mapped[n * 4 ..][0 .. n * 8]));
+            // Log-spaced bands from ~30 Hz to Nyquist (48 kHz source rate).
+            const lo: f32 = @log(30.0 * n / 48000.0);
+            const hi: f32 = @log(@as(f32, n / 2));
+            for (&an.level, 0..) |*l, i| {
+                const f0: usize = @intFromFloat(@exp(lo + (hi - lo) * @as(f32, @floatFromInt(i)) / bars));
+                const f1: usize = @max(f0 + 1, @as(usize, @intFromFloat(@exp(lo + (hi - lo) * @as(f32, @floatFromInt(i + 1)) / bars))));
+                var peak: f32 = 0;
+                for (bins[f0..@min(f1, n / 2)]) |b| peak = @max(peak, @sqrt(b[0] * b[0] + b[1] * b[1]));
+                // Hann-windowed full-scale sine: n/4. dB over a 72 dB range.
+                const db = 20 * std.math.log10(@max(peak / (n / 4), 1e-6));
+                const target = std.math.clamp((db + 72) / 72, 0, 1);
+                l.* = if (target > l.*) target else l.* * 0.85 + target * 0.15;
+            }
+        }
+        const samples: []f32 = @alignCast(std.mem.bytesAsSlice(f32, buf.mapped[0 .. n * 4]));
+        if (!player.heardSamples(samples)) return;
+        an.fft.record1d(cmd, .{ .src = buf.address, .dst = buf.address + n * 4, .n = n, .real_in = true, .window = true });
+        an.pending = rec.open;
+    }
+};
 
 /// The presentation time of the frame on screen (strokes are keyed to it).
 pub fn frameTime(a: *App) i64 {

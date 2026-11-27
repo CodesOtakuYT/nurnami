@@ -49,6 +49,13 @@ pub fn prepare(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget
     // Vector pictures (spinner, icons) at their laid-out sizes, before drawing.
     a.dev.heap.bind(cmd);
     a.ui.renderPictures(&a.vectors, &a.dev.ctx, &a.dev.heap, vt.rec, cmd);
+    if (a.spectrum) {
+        if (a.analyser == null) a.analyser = App.Analyser.init(&a.dev.ctx) catch null;
+        if (a.analyser) |*an| {
+            an.frame(&a.dev.ctx, vt.rec, cmd, a.player);
+            a.ui.animating = true; // keep the bars moving
+        }
+    }
 }
 
 pub fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
@@ -117,6 +124,7 @@ fn content(u: *Ui, a: *App) void {
 
     subtitles(u, a, fade);
     drawingLayer(u, a);
+    if (a.spectrum) analyserBars(u, a);
     if (a.draw.on) drawToolbar(u, a);
     loading(u, a);
     if (fade > 0.01) {
@@ -166,6 +174,7 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     var sb: [24]u8 = undefined;
     const speed: []const u8 = (if (p.unclocked) std.fmt.bufPrint(&sb, "max {d:.1}×", .{p.rate}) else std.fmt.bufPrint(&sb, "{d}×", .{p.speed})) catch "";
     if (w.textButton(u, speed, .{ .min_width = 64, .icon = if (p.unclocked) icons.zap else icons.gauge, .tooltip = "Speed ([ ])", .color = if (p.speed == 1 and !p.unclocked) null else u.theme.colors.primary }).clicked) a.act(.{ .toggle_menu = .speed });
+    if (w.iconButton(u, icons.@"chart-spline", .{ .tint = if (a.spectrum) u.theme.colors.primary else null, .tooltip = "Spectrum: video and audio (V)" }).clicked) a.act(.toggle_spectrum);
     if (w.iconButton(u, icons.sparkles, .{ .tint = if (a.interpolate) u.theme.colors.primary else null, .tooltip = if (a.interpolate) "Motion interpolation: on (I)" else "Motion interpolation: off (I)" }).clicked) a.act(.toggle_interpolate);
     if (w.iconButton(u, icons.@"pen-line", .{ .tint = if (a.draw.on) u.theme.colors.primary else null, .tooltip = "Draw on frames (E)" }).clicked) a.act(.toggle_draw);
     if (w.iconButton(u, icons.captions, .{ .tint = if (a.sub_choice == .off) u.theme.colors.on_surface_dim else null, .tooltip = "Subtitles (C)" }).clicked) a.act(.{ .toggle_menu = .subtitles });
@@ -275,6 +284,30 @@ fn subtitles(u: *Ui, a: *App, fade: f32) void {
     const dock = u.box(M.init().fillMaxSize().padding(.{ .bottom = 36 + 70 * fade }), .{ .content_align = .{ .center, .end } });
     defer dock.end();
     _ = u.text(M.init().fillWidth(0.8), line, .{ .size = 26, .wrap = true, .align_lines = .center, .outline = .{ 0, 0, 0, 0.85 } });
+}
+
+/// The audio analyser: log-spaced bars (dB), bottom left above the controls.
+fn analyserBars(u: *Ui, a: *App) void {
+    const an = a.analyser orelse return;
+    const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 20, .bottom = 110 }), .{ .content_align = .{ .start, .end } });
+    defer dock.end();
+    const D = struct {
+        level: [App.Analyser.bars]f32,
+        color: [4]f32,
+        fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+            const d: *const @This() = @ptrCast(@alignCast(ctx));
+            p.rect(r, .{ 0, 0, 0, 0.45 }, 8);
+            const n: f32 = @floatFromInt(App.Analyser.bars);
+            const bw = (r.w - 16) / n;
+            for (d.level, 0..) |l, i| {
+                const h = @max(2, l * (r.h - 16));
+                p.rect(.{ .x = r.x + 8 + @as(f32, @floatFromInt(i)) * bw, .y = r.y + r.h - 8 - h, .w = bw - 2, .h = h }, d.color, 2);
+            }
+        }
+    };
+    const d = u.frameAllocator().create(D) catch return;
+    d.* = .{ .level = an.level, .color = u.theme.colors.primary };
+    _ = u.canvas(M.init().size(360, 120), .{ .ctx = d, .draw = D.draw });
 }
 
 /// Drawings on the picture: what this frame shows (lib/annotate's scene in a vector
@@ -472,6 +505,7 @@ pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
         0xff1b => .exit_fullscreen, // Esc (closes a menu first, see App.act)
         'e' => if (repeat) null else .toggle_draw,
         'i' => if (repeat) null else .toggle_interpolate,
+        'v' => if (repeat) null else .toggle_spectrum,
         'z' => .undo_drawing,
         'y' => .redo_drawing,
         0xffff => if (repeat) null else .clear_frame_drawing, // Delete

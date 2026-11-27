@@ -27,6 +27,7 @@ pub const text = @import("text");
 pub const media = @import("media");
 pub const vector = @import("vector");
 pub const annotate = @import("annotate");
+pub const fft = @import("fft");
 pub const Video = @import("Video.zig");
 pub const VideoStream = @import("VideoStream.zig");
 pub const Player = @import("Player.zig");

@@ -210,6 +210,14 @@ pub fn position(p: *Player) i64 {
     };
 }
 
+/// The last `out.len` samples heard (mono, the first output), for analysis
+/// (a spectrum); false when there's no audio or not enough heard yet.
+pub fn heardSamples(p: *const Player, out: []f32) bool {
+    const s = p.sound orelse return false;
+    if (s.outs.items.len == 0) return false;
+    return s.outs.items[0].stream.recent(sys.time.monotonicNs(), out);
+}
+
 pub fn duration(p: *const Player) i64 {
     return if (p.sound) |s| s.adec.durationNs() else p.video.durationNs();
 }

@@ -67,10 +67,10 @@ pub const Fft = struct {
     }
 
     /// The 2D spectrum of the image sampled at `src` (its luma, `luma` weights,
-    /// resampled to `n`×`n`) into the storage image `dst` (n×n): log magnitude,
-    /// zero frequency centred. `work` (bytes ≥ `workBytes(n)`) holds the complex
-    /// array; `sampler` resamples. Heap bound.
-    pub fn recordImage(f: *const Fft, cmd: vk.CommandBufferProxy, src: gpu.Heap.Index, sampler: u32, luma: [3]f32, n: u32, work: u64, dst: gpu.Heap.Index) void {
+    /// resampled to `n`×`n`) into the storage image `dst` (`out_size`, the bins
+    /// stretched over it): log magnitude, zero frequency centred. `work` (bytes ≥
+    /// `workBytes(n)`) holds the complex array; `sampler` resamples. Heap bound.
+    pub fn recordImage(f: *const Fft, cmd: vk.CommandBufferProxy, src: gpu.Heap.Index, sampler: u32, luma: [3]f32, n: u32, work: u64, dst: gpu.Heap.Index, out_size: [2]u32) void {
         const rw: gpu.Scope = .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_storage_read = true, .shader_storage_write = true } };
         gpu.barrier(cmd, rw, rw); // the work array's previous readers
         gpu.Shader.bindCompute(cmd, f.load);
@@ -84,8 +84,8 @@ pub const Fft = struct {
         f.record1d(cmd, .{ .src = work, .dst = work, .n = n, .count = n, .in_stride = n, .in_batch = 1, .out_stride = n, .out_batch = 1 });
         gpu.barrier(cmd, rw, rw);
         gpu.Shader.bindCompute(cmd, f.spectrum);
-        gpu.Heap.push(cmd, &extern struct { src: u64, n: u32, dst: u32 }{ .src = work, .n = n, .dst = dst.slot() });
-        cmd.dispatch((n + 15) / 16, (n + 15) / 16, 1);
+        gpu.Heap.push(cmd, &extern struct { src: u64, n: u32, dst: u32, out_size: [2]u32 }{ .src = work, .n = n, .dst = dst.slot(), .out_size = out_size });
+        cmd.dispatch((out_size[0] + 15) / 16, (out_size[1] + 15) / 16, 1);
     }
 
     pub fn workBytes(n: u32) u64 {
@@ -235,7 +235,7 @@ test "2D: an image's spectrum has its frequencies where they belong" {
     const cmd = try rig.rec.begin(ctx);
     dst.initBarrier(cmd, gpu.Scope.compute_write);
     rig.heap.bind(cmd);
-    rig.fft.recordImage(cmd, s_src, rig.heap.nearest, .{ 0.2126, 0.7152, 0.0722 }, n, ctx.resources.get(.buffer, work_id).address, s_dst);
+    rig.fft.recordImage(cmd, s_src, rig.heap.nearest, .{ 0.2126, 0.7152, 0.0722 }, n, ctx.resources.get(.buffer, work_id).address, s_dst, .{ n, n });
     try rig.rec.wait(ctx, try rig.rec.submit(ctx, &.{}, &.{}));
     const out = try gpa.alloc([4]f32, n * n);
     defer gpa.free(out);

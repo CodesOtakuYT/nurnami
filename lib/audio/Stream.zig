@@ -193,6 +193,27 @@ pub fn clockAt(self: *const Stream, t: i64) ?Clock {
     return .{ .now_ns = t, .heard = heard, .rate = self.format.rate };
 }
 
+/// The `out.len` frames ending at the one audible at monotonic `t`, mixed to mono
+/// (for analysis: a spectrum of what is heard). False before enough is heard.
+/// Reads frames already handed to PipeWire, which the writer only overwrites
+/// once they're a ring capacity old.
+pub fn recent(self: *const Stream, t: i64, out: []f32) bool {
+    const cl = self.clockAt(t) orelse return false;
+    if (cl.heard < out.len) return false;
+    const ch = self.format.channels;
+    const cap = self.capacity();
+    if (out.len >= cap) return false;
+    const first: u64 = @intCast(cl.heard - @as(i64, @intCast(out.len)));
+    const inv: f32 = 1 / @as(f32, @floatFromInt(ch));
+    for (out, 0..) |*o, i| {
+        const slot = (first + i) % cap;
+        var sum: f32 = 0;
+        for (self.ring[slot * ch ..][0..ch]) |x| sum += x;
+        o.* = sum * inv;
+    }
+    return true;
+}
+
 /// Fold one measurement (ring frame `frame` plays at `measured_ns`) into the line.
 fn track(self: *Stream, frame: u64, measured_ns: i64) void {
     const r = self.ref orelse {

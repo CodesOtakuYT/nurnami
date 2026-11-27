@@ -40,6 +40,11 @@ finished: bool = false,
 channel: media.Mixer.Channel,
 /// Frames synthesized by motion interpolation (setInterpolate).
 interpolated: u64 = 0,
+/// Spectrum view (setSpectrum): the shown frame's 2D Fourier spectrum (lib/fft)
+/// instead of the picture; the transform and its work array, made on first use.
+spectrum: bool = false,
+spectrum_fft: ?@import("fft").Fft = null,
+spectrum_work: ?gpu.Resources.BufferId = null,
 /// Letterboxed flex item (aspect ratio set once the stream's size is known).
 letterbox: ?flex.Node = null,
 aspect_set: bool = false,
@@ -154,6 +159,15 @@ pub fn interpolating(v: *const Video) bool {
     return v.queue.motion;
 }
 
+/// Spectrum transform size (the frame's luma resampled to n×n).
+const spectrum_n = 1024;
+
+/// Show the shown frame's 2D Fourier spectrum (log magnitude, zero frequency in
+/// the centre) instead of the picture.
+pub fn setSpectrum(v: *Video, on: bool) void {
+    v.spectrum = on;
+}
+
 /// Per tick (from the stream): once the stream's size is known, the letterbox
 /// takes its aspect ratio (the parent's layout does the rest).
 pub fn update(v: *Video) void {
@@ -219,6 +233,16 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     const s = v.stream;
     const mix = v.planned;
     const space = s.source.pool[mix.ids[0]].space;
+    if (v.spectrum) {
+        const gctx = &d.device.ctx;
+        if (v.spectrum_fft == null) {
+            v.spectrum_fft = try @import("fft").Fft.init(gctx);
+            v.spectrum_work = try gctx.resources.createDeviceBuffer(gctx, "video: spectrum work", @import("fft").Fft.workBytes(spectrum_n));
+        }
+        const work = gctx.resources.get(.buffer, v.spectrum_work.?).address;
+        v.spectrum_fft.?.recordImage(d.cmd, s.sampled[mix.ids[0]], d.device.heap.linear, space.primaries.luma(), spectrum_n, work, d.image_index, .{ d.extent.width, d.extent.height });
+        v.layer.setSpace(.{}); // a plain grey-level image, not the source's space
+    } else {
     // Two frames with motion measured between them: synthesize the moment
     // (media.Interpolator); otherwise the mixer (one frame, or a blend).
     const synth = mix.count == 2 and v.queue.motion and v.channel == .color and if (s.source.interp) |*it| it.pairOf(mix.src_pts[0], mix.ids[1]) else false;
@@ -227,6 +251,7 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         v.interpolated += 1;
     } else v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent, space, v.channel);
     v.layer.setSpace(space); // the surface is described as what the mixer wrote
+    }
     // The submission carrying this is the recorder's next timeline value.
     const value = d.device.rec.timeline.value + 1;
     var conv_value = s.slot_ready[mix.ids[0]];
@@ -251,6 +276,9 @@ fn destroyFn(ctx: *anyopaque) void {
     v.queue.reset(&v.culled, gpa) catch {};
     v.releaseCulled();
     v.culled.deinit(gpa);
+    const gctx = &s.device.ctx; // GPU idle (layer teardown)
+    if (v.spectrum_fft) |*f| f.deinit(gctx);
+    if (v.spectrum_work) |w| gctx.resources.destroy(gctx, .buffer, w);
     v.mixer.deinit(&s.device.ctx);
     if (v.letterbox) |n| n.deinit(); // the layer is gone; so is its item
     gpa.destroy(v);
