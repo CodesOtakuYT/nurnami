@@ -3,6 +3,7 @@
 #extension GL_EXT_descriptor_heap : require
 #extension GL_EXT_nonuniform_qualifier : require
 #include "vector_common.glsl"
+#include "color.glsl" // API colors are SDR-encoded (pure 2.2, as everywhere: lib/gpu/color.zig)
 // Tiled raster: one workgroup per 16×16 tile. For each shape whose bbox touches
 // the tile (paint order), the workgroup streams its segments 256 at a time through
 // shared memory, one per thread, and keeps only what matters here:
@@ -174,7 +175,6 @@ float strokeDistance(vec2 q, vec4 sg, Meta mt, float hw, float px_per_unit, Shap
     return d;
 }
 
-vec3 srgbDecode(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 
 float spreadT(float t, uint spread) {
     if (spread == 1u) { float m = mod(t, 2.0); return m > 1.0 ? 2.0 - m : m; }
@@ -216,6 +216,82 @@ vec4 over(vec4 dst, vec4 srgb_straight, float cov) {
     return src + dst * (1.0 - src.a);
 }
 
+// ── layers: masks and blend modes (premultiplied, sRGB-encoded like `over`) ──
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// Content × mask (ThorVG MaskMethod). The compositing methods (5–10) combine a
+// mask with the masks under it in ThorVG; applied to content they reduce to the
+// mask's alpha (add, intersect, lighten, darken) or its complement (subtract,
+// difference) — what they produce for a single mask.
+vec4 applyMask(vec4 content, vec4 mask, uint method) {
+    float m;
+    switch (method) {
+    case 1u: case 5u: case 7u: case 9u: case 10u: m = mask.a; break;
+    case 2u: case 6u: case 8u: m = 1.0 - mask.a; break;
+    case 3u: m = luma(mask.rgb); break;           // premultiplied: luma × alpha
+    case 4u: m = mask.a - luma(mask.rgb) + (1.0 - mask.a); break; // luma of the complement, over transparent = 1
+    default: m = 1.0;
+    }
+    return content * clamp(m, 0.0, 1.0);
+}
+
+float blendChannel(float s, float d, uint mode) {
+    switch (mode) {
+    case 1u: return s * d;                                                    // multiply
+    case 2u: return s + d - s * d;                                            // screen
+    case 3u: return d <= 0.5 ? 2.0 * s * d : 1.0 - 2.0 * (1.0 - s) * (1.0 - d); // overlay
+    case 4u: return min(s, d);                                                // darken
+    case 5u: return max(s, d);                                                // lighten
+    case 6u: return d <= 0.0 ? 0.0 : s >= 1.0 ? 1.0 : min(1.0, d / (1.0 - s)); // color dodge
+    case 7u: return d >= 1.0 ? 1.0 : s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - d) / s); // color burn
+    case 8u: return s <= 0.5 ? 2.0 * s * d : 1.0 - 2.0 * (1.0 - s) * (1.0 - d); // hard light
+    case 9u: {                                                                // soft light
+        float g = d <= 0.25 ? ((16.0 * d - 12.0) * d + 4.0) * d : sqrt(d);
+        return s <= 0.5 ? d - (1.0 - 2.0 * s) * d * (1.0 - d) : d + (2.0 * s - 1.0) * (g - d);
+    }
+    case 10u: return abs(s - d);                                              // difference
+    case 11u: return s + d - 2.0 * s * d;                                     // exclusion
+    case 16u: return min(s + d, 1.0);                                         // add
+    default: return s;
+    }
+}
+
+// Non-separable modes (W3C compositing: hue, saturation, color, luminosity).
+float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+vec3 clipColor(vec3 c) {
+    float l = lum(c), n = min(min(c.r, c.g), c.b), x = max(max(c.r, c.g), c.b);
+    if (n < 0.0) c = l + (c - l) * l / max(l - n, 1e-6);
+    if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 1e-6);
+    return c;
+}
+vec3 setLum(vec3 c, float l) { return clipColor(c + (l - lum(c))); }
+float sat(vec3 c) { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
+vec3 setSat(vec3 c, float s) {
+    float n = min(min(c.r, c.g), c.b), x = max(max(c.r, c.g), c.b);
+    return x > n ? (c - n) * s / (x - n) : vec3(0);
+}
+
+vec3 blendColor(vec3 s, vec3 d, uint mode) {
+    switch (mode) {
+    case 12u: return setLum(setSat(s, sat(d)), lum(d)); // hue
+    case 13u: return setLum(setSat(d, sat(s)), lum(d)); // saturation
+    case 14u: return setLum(s, lum(d));                 // color
+    case 15u: return setLum(d, lum(s));                 // luminosity
+    default: return vec3(blendChannel(s.r, d.r, mode), blendChannel(s.g, d.g, mode), blendChannel(s.b, d.b, mode));
+    }
+}
+
+// Composite a layer (premultiplied) onto what's below with a blend mode:
+// result = (1 − αs)·D + (1 − αd)·S + αs·αd·B(Cs, Cd).
+vec4 blendLayer(vec4 dst, vec4 src, uint mode) {
+    if (mode == 0u || src.a <= 0.0) return src + dst * (1.0 - src.a);
+    if (dst.a <= 0.0) return src;
+    vec3 cs = src.rgb / src.a, cd = dst.rgb / dst.a;
+    vec3 b = blendColor(cs, cd, mode);
+    return vec4((1.0 - src.a) * dst.rgb + (1.0 - dst.a) * src.rgb + src.a * dst.a * b, src.a + dst.a * (1.0 - src.a));
+}
+
 void main() {
     uint t = gl_LocalInvocationIndex;
     vec2 tile0 = vec2(gl_WorkGroupID.xy * 16u);
@@ -226,8 +302,27 @@ void main() {
     vec2 c = px + 0.5;
     uint row = gl_LocalInvocationID.y;
     vec4 acc = vec4(0);
+    vec4 stack[max_depth];
+    uint depth = 0u;
 
-    for (uint i = 0; i < p.n_shapes; i++) {
+    // Paint order: shapes draw into `acc`; layers and masks push it (uniform per
+    // workgroup — every thread follows the same ops).
+    for (uint oi = 0; oi < p.n_ops; oi++) {
+        Op op = p.ops.o[oi];
+        if (op.kind == op_begin_layer || op.kind == op_begin_mask) {
+            stack[depth++] = acc;
+            acc = vec4(0);
+            continue;
+        }
+        if (op.kind == op_apply_mask) {
+            acc = applyMask(stack[--depth], acc, op.arg);
+            continue;
+        }
+        if (op.kind == op_end_layer) {
+            acc = blendLayer(stack[--depth], acc * op.opacity, op.arg);
+            continue;
+        }
+        uint i = op.arg;
         ShapeOut o = p.outs.s[i];
         // Uniform per workgroup: the shape's bbox against the tile.
         if (o.bbox.z < tile0.x || o.bbox.w < tile0.y || o.bbox.x > tile1.x || o.bbox.y > tile1.y) continue;
@@ -300,6 +395,6 @@ void main() {
         }
     }
     if (!inside) return;
-    vec3 lin = acc.a > 0.0 ? srgbDecode(acc.rgb / acc.a) * acc.a : vec3(0);
+    vec3 lin = acc.a > 0.0 ? to_linear(acc.rgb / acc.a, TF_GAMMA22, 0.0, 1.0) * acc.a : vec3(0);
     imageStore(images[p.target], ivec2(id), vec4(lin, acc.a));
 }

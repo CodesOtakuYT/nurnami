@@ -53,10 +53,15 @@ const uint seg_cap_start = 4u;  // starts an open subpath (a cap)
 const uint seg_cap_end = 8u;    // ends an open subpath (a cap)
 layout(buffer_reference, scalar) buffer SegMeta { Meta m[]; };
 layout(buffer_reference, scalar) readonly buffer Dashes { float d[]; };
+// Paint order: draw a shape (arg = shape) or a layer operation (tvg_glue.h).
+struct Op { uint kind; uint arg; float opacity; };
+const uint op_draw = 0u, op_begin_layer = 1u, op_begin_mask = 2u, op_apply_mask = 3u, op_end_layer = 4u;
+const uint max_depth = 8u;
+layout(buffer_reference, scalar) readonly buffer Ops { Op o[]; };
 
 layout(push_constant, scalar) uniform Push {
-    Shapes shapes; ShapeOuts outs; Curves curves; Points points; Segs segs; Paints paints; Stops stops; SegMeta meta; Dashes dashes;
-    uint n_shapes; uint n_curves;
+    Shapes shapes; ShapeOuts outs; Curves curves; Points points; Segs segs; Paints paints; Stops stops; SegMeta meta; Dashes dashes; Ops ops;
+    uint n_shapes; uint n_ops; uint n_curves;
     vec2 view_scale; vec2 view_offset;   // document → pixels
     uint target; uvec2 size;
     vec4 tint;                           // a > 0: solid paints take this color (icons)

@@ -64,8 +64,9 @@ pub const Doc = struct {
         var s: Scene = .{ .gpa = gpa };
         errdefer s.deinit();
         var ctx: Collect = .{ .s = &s };
-        c.nvv_walk(d.handle, Collect.emit, &ctx);
-        if (ctx.failed) return error.OutOfMemory;
+        c.nvv_walk(d.handle, &Collect.sink, &ctx);
+        if (ctx.failed) |e| return e;
+        std.debug.assert(s.depth == 0); // balanced
         return s;
     }
 };
@@ -112,6 +113,13 @@ pub const Paint = extern struct {
 };
 pub const Stop = extern struct { color: [4]f32, offset: f32 };
 
+/// What the raster does, in paint order: draw a shape, or a layer operation
+/// (see tvg_glue.h): `arg` is the shape index, the mask method or the blend mode.
+pub const Op = extern struct { kind: u32, arg: u32, opacity: f32 };
+pub const op_draw: u32 = 0;
+/// Nesting the raster's per-pixel stack holds (layers + masks).
+pub const max_depth = 8;
+
 pub const none: u32 = std.math.maxInt(u32);
 pub const cubic_segments = 16; // matches vector_flatten.comp
 
@@ -124,7 +132,9 @@ pub const Scene = struct {
     paints: std.ArrayList(Paint) = .empty,
     stops: std.ArrayList(Stop) = .empty,
     dashes: std.ArrayList(f32) = .empty,
+    ops: std.ArrayList(Op) = .empty,
     segments: u32 = 0,
+    depth: u32 = 0,
 
     pub fn deinit(s: *Scene) void {
         s.shapes.deinit(s.gpa);
@@ -133,6 +143,7 @@ pub const Scene = struct {
         s.paints.deinit(s.gpa);
         s.stops.deinit(s.gpa);
         s.dashes.deinit(s.gpa);
+        s.ops.deinit(s.gpa);
     }
 
     fn addPaint(s: *Scene, p: c.nvv_paint, opacity_rgba: bool) !u32 {
@@ -247,12 +258,36 @@ pub const Scene = struct {
 
 const Collect = struct {
     s: *Scene,
-    failed: bool = false,
+    failed: ?anyerror = null,
 
-    fn emit(ctx: ?*anyopaque, sh: [*c]const c.nvv_shape) callconv(.c) void {
+    const sink: c.nvv_sink = .{ .shape = shape, .op = op };
+
+    fn shape(ctx: ?*anyopaque, sh: [*c]const c.nvv_shape) callconv(.c) void {
         const self: *Collect = @ptrCast(@alignCast(ctx));
-        self.s.addShape(sh) catch {
-            self.failed = true;
+        const i: u32 = @intCast(self.s.shapes.items.len);
+        self.s.addShape(sh) catch |e| {
+            self.failed = e;
+            return;
+        };
+        self.s.ops.append(self.s.gpa, .{ .kind = op_draw, .arg = i, .opacity = 1 }) catch |e| {
+            self.failed = e;
+        };
+    }
+
+    fn op(ctx: ?*anyopaque, kind: u32, arg: u32, opacity: f32) callconv(.c) void {
+        const self: *Collect = @ptrCast(@alignCast(ctx));
+        const s = self.s;
+        switch (kind) {
+            c.NVV_BEGIN_LAYER, c.NVV_BEGIN_MASK => {
+                s.depth += 1;
+                // Deeper than the raster's stack: refuse rather than render it wrong.
+                if (s.depth > max_depth) self.failed = error.NestingTooDeep;
+            },
+            c.NVV_APPLY_MASK, c.NVV_END_LAYER => s.depth -= 1,
+            else => {},
+        }
+        s.ops.append(s.gpa, .{ .kind = kind, .arg = arg, .opacity = opacity }) catch |e| {
+            self.failed = e;
         };
     }
 };
@@ -308,6 +343,7 @@ pub const Renderer = struct {
         const paints = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.paints.items));
         const stops = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.stops.items));
         const dashes = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.dashes.items));
+        const ops = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.ops.items));
         // GPU-written scratch (also from the ring: lives until this submission is done).
         const outs = (try rec.upload(ctx, @max(16, s.shapes.items.len * @sizeOf(ShapeOut)), 16)).address;
         const segs = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 16), 16)).address;
@@ -322,7 +358,9 @@ pub const Renderer = struct {
             stops: u64,
             meta: u64,
             dashes: u64,
+            ops: u64,
             n_shapes: u32,
+            n_ops: u32,
             n_curves: u32,
             view_scale: [2]f32,
             view_offset: [2]f32,
@@ -340,6 +378,8 @@ pub const Renderer = struct {
             .stops = stops,
             .meta = meta,
             .dashes = dashes,
+            .ops = ops,
+            .n_ops = @intCast(s.ops.items.len),
             .n_shapes = @intCast(s.shapes.items.len),
             .n_curves = @intCast(s.curves.items.len),
             .view_scale = view.scale,
@@ -442,7 +482,8 @@ test "svg → scene: shapes, curves, paints" {
     try std.testing.expectEqual([2]f32{ 64, 32 }, d.size());
     var s = try d.scene(std.testing.allocator);
     defer s.deinit();
-    try std.testing.expectEqual(@as(usize, 2), s.shapes.items.len);
+    // The two shapes, then the viewport rect ThorVG masks the document with.
+    try std.testing.expectEqual(@as(usize, 3), s.shapes.items.len);
     try std.testing.expect(s.shapes.items[0].fill_paint != none and s.shapes.items[0].stroke_paint == none);
     try std.testing.expect(s.shapes.items[1].stroke_paint != none);
     try std.testing.expect(s.segments > 4 + 4 * cubic_segments - 1); // rect edges + circle cubics
@@ -451,7 +492,14 @@ test "svg → scene: shapes, curves, paints" {
 /// Render `d`'s current frame on the GPU and compare it with ThorVG's CPU reference,
 /// drawn from a fresh copy of the document (`bytes`, `kind`) at the same `frame`
 /// (ThorVG's CPU canvas doesn't redraw a picture whose animation frame changed).
+/// Within 0.75/255 mean: everything we render matches ThorVG that closely (the
+/// residue is anti-aliasing), so a systematic error — a wrong transfer, a layer
+/// composited wrong — fails even when it's subtle.
 fn expectMatchesReference(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32) !void {
+    return expectMatchesReferenceWithin(d, bytes, kind, frame, 0.75);
+}
+
+fn expectMatchesReferenceWithin(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32, max_mean: f64) !void {
     const gpa = std.testing.allocator;
     var s = try d.scene(gpa);
     defer s.deinit();
@@ -533,7 +581,7 @@ fn expectMatchesReference(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32)
     }
     const mean = sum / (n * n * 3);
     std.debug.print("vector vs reference: mean |Δ| {d:.2}/255, {d} channel values off by > 48\n", .{ mean, big });
-    try std.testing.expect(mean < 1.0);
+    try std.testing.expect(mean < max_mean);
     try std.testing.expectEqual(@as(usize, 0), big);
 }
 
@@ -645,4 +693,30 @@ test "strokes: joins (miter, bevel, round, miter limit), caps, dashes, closed pa
     const d = try Doc.load(bytes, .svg);
     defer d.deinit();
     try expectMatchesReference(d, bytes, .svg, 0);
+}
+
+test "layers: clip paths, alpha and luminance masks, group opacity, nested mask in clip match the reference" {
+    const bytes = @embedFile("test_masks_svg");
+    const d = try Doc.load(bytes, .svg);
+    defer d.deinit();
+    try expectMatchesReference(d, bytes, .svg, 0);
+}
+
+// Opaque sources: there ThorVG's blending is the W3C formula. For translucent ones
+// ThorVG feeds the premultiplied source to the blend function as if opaque
+// (multiply → D·αS·S); ours stays W3C: (1 − αs)·D + αs·B(S, D).
+test "blend modes: the twelve separable ones match the reference" {
+    const bytes = @embedFile("test_blends_svg");
+    const d = try Doc.load(bytes, .svg);
+    defer d.deinit();
+    try expectMatchesReference(d, bytes, .svg, 0);
+}
+
+// Hue, saturation, color, luminosity: W3C defines Lum() with 0.3/0.59/0.11, ThorVG
+// uses BT.709 (0.2126/0.7152/0.0722) — so a looser mean, still no outliers.
+test "blend modes: the four non-separable ones match the reference (up to luma weights)" {
+    const bytes = @embedFile("test_blends_nonsep_svg");
+    const d = try Doc.load(bytes, .svg);
+    defer d.deinit();
+    try expectMatchesReferenceWithin(d, bytes, .svg, 0, 4.0);
 }

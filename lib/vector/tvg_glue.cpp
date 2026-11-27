@@ -2,8 +2,10 @@
 // parent/child access, which world transforms and opacity need).
 #include "tvg_glue.h"
 #include <thorvg.h>
-// Trims aren't in the public API's getters; read them from the shape's internals.
+// Trims, blend methods and a picture's root paint aren't in the public getters;
+// read them from ThorVG's internals.
 #include "tvgShape.h"
+#include "tvgPicture.h"
 #include <string.h>
 
 using namespace tvg;
@@ -99,25 +101,11 @@ static void paintOf(const Fill* f, uint8_t r, uint8_t g, uint8_t b, uint8_t a, n
 }
 
 struct Walk {
-    void (*emit)(void*, const nvv_shape*);
+    const nvv_sink* sink;
     void* ctx;
 };
 
-static bool visit(const Paint* p, void* data) {
-    if (p->type() != Type::Shape) return true;
-    auto w = (Walk*)data;
-    // Visible only if it and every ancestor are; world transform and opacity
-    // accumulate up the chain.
-    Matrix world = const_cast<Paint*>(p)->transform();
-    float opacity = p->opacity() / 255.0f;
-    if (!p->visible()) return true;
-    for (auto a = p->parent(); a; a = a->parent()) {
-        if (!a->visible()) return true;
-        world = mul(const_cast<Paint*>(a)->transform(), world);
-        opacity *= a->opacity() / 255.0f;
-    }
-    if (opacity <= 0.0f) return true;
-    auto s = static_cast<const Shape*>(p);
+static void emitShape(const Shape* s, const Matrix& world, float opacity, Walk* w, bool force_fill) {
     nvv_shape out;
     memset(&out, 0, sizeof(out));
     affine(world, out.m);
@@ -126,10 +114,18 @@ static bool visit(const Paint* p, void* data) {
     uint8_t r = 0, g = 0, b = 0, a = 0;
     s->fill(&r, &g, &b, &a);
     paintOf(s->fill(), r, g, b, a, &out.fill);
-    out.stroke_width = s->strokeWidth();
-    r = g = b = a = 0;
-    s->strokeFill(&r, &g, &b, &a);
-    if (out.stroke_width > 0) paintOf(s->strokeFill(), r, g, b, a, &out.stroke);
+    // A clip path is coverage only: solid, whatever it paints.
+    if (force_fill) {
+        memset(&out.fill, 0, sizeof(out.fill));
+        out.fill.kind = NVV_PAINT_SOLID;
+        out.fill.rgba[0] = out.fill.rgba[1] = out.fill.rgba[2] = out.fill.rgba[3] = 255;
+        out.fill.m[0] = out.fill.m[3] = 1;
+    } else {
+        out.stroke_width = s->strokeWidth();
+        r = g = b = a = 0;
+        s->strokeFill(&r, &g, &b, &a);
+        if (out.stroke_width > 0) paintOf(s->strokeFill(), r, g, b, a, &out.stroke);
+    }
     out.cap = (uint8_t)s->strokeCap();
     out.join = (uint8_t)s->strokeJoin();
     out.miter_limit = s->strokeMiterlimit();
@@ -140,15 +136,54 @@ static bool visit(const Paint* p, void* data) {
     s->path(&cmds, &out.n_cmds, &pts, &out.n_pts);
     out.cmds = (const uint8_t*)cmds;
     out.pts = (const float*)pts;
-    if (out.n_cmds > 0 && (out.fill.kind != NVV_PAINT_NONE || out.stroke.kind != NVV_PAINT_NONE)) w->emit(w->ctx, &out);
-    return true;
+    if (out.n_cmds > 0 && (out.fill.kind != NVV_PAINT_NONE || out.stroke.kind != NVV_PAINT_NONE)) w->sink->shape(w->ctx, &out);
 }
 
-extern "C" void nvv_walk(nvv_doc* d, void (*emit)(void*, const nvv_shape*), void* ctx) {
-    Walk w{emit, ctx};
-    auto acc = Accessor::gen();
-    acc->set(d->picture, visit, &w);
-    delete acc;
+// `parent`: world transform of the paint's parent; `opacity`: accumulated since the
+// innermost layer. Masks and clips live in the parent's space (as ThorVG draws them).
+static void walk(const Paint* p, const Matrix& parent, float opacity, Walk* w, bool as_clip) {
+    if (!p->visible()) return;
+    Matrix world = mul(parent, const_cast<Paint*>(p)->transform());
+    float own = p->opacity() / 255.0f;
+    if (own <= 0.0f) return;
+    const Paint* target = nullptr;
+    MaskMethod method = p->mask(&target);
+    const Shape* clip = p->clip();
+    BlendMethod blend = PAINT(p)->blendMethod;
+    bool group = p->type() != Type::Shape;
+    // A layer isolates the paint when it's masked, clipped, blended, or a group
+    // drawn at partial opacity (its children must composite together first).
+    bool layer = (method != MaskMethod::None && target) || clip || (blend != BlendMethod::Normal && blend != BlendMethod::Composition) || (group && own < 0.999f);
+    float inner = layer ? 1.0f : opacity * own;
+    if (layer) w->sink->op(w->ctx, NVV_BEGIN_LAYER, 0, 0);
+    if (p->type() == Type::Shape) {
+        emitShape(static_cast<const Shape*>(p), world, inner, w, as_clip);
+    } else if (p->type() == Type::Scene) {
+        for (auto c : static_cast<const Scene*>(p)->paints()) walk(c, world, inner, w, as_clip);
+    } else if (p->type() == Type::Picture) {
+        auto pic = to<PictureImpl>(const_cast<Paint*>(p));
+        pic->load(); // the content is loaded lazily (first update); as ThorVG's Accessor does
+        if (pic->vector) walk(pic->vector, world, inner, w, as_clip);
+    }
+    if (layer) {
+        if (method != MaskMethod::None && target) {
+            w->sink->op(w->ctx, NVV_BEGIN_MASK, 0, 0);
+            walk(target, parent, 1.0f, w, false);
+            w->sink->op(w->ctx, NVV_APPLY_MASK, (uint32_t)method, 0);
+        }
+        if (clip) {
+            w->sink->op(w->ctx, NVV_BEGIN_MASK, 0, 0);
+            walk(clip, parent, 1.0f, w, true);
+            w->sink->op(w->ctx, NVV_APPLY_MASK, (uint32_t)MaskMethod::Alpha, 0);
+        }
+        w->sink->op(w->ctx, NVV_END_LAYER, (uint32_t)(blend == BlendMethod::Composition ? BlendMethod::Normal : blend), opacity * own);
+    }
+}
+
+extern "C" void nvv_walk(nvv_doc* d, const nvv_sink* sink, void* ctx) {
+    Walk w{sink, ctx};
+    Matrix identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    walk(d->picture, identity, 1.0f, &w, false);
 }
 
 extern "C" int nvv_render_reference(nvv_doc* d, uint32_t* pixels, uint32_t w, uint32_t h) {

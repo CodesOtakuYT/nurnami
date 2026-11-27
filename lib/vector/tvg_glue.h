@@ -64,8 +64,24 @@ void nvv_size(const nvv_doc* d, float* w, float* h);
 float nvv_frames(const nvv_doc* d);
 float nvv_duration(const nvv_doc* d);
 int nvv_set_frame(nvv_doc* d, float frame);
-// Every visible shape, in paint order.
-void nvv_walk(nvv_doc* d, void (*emit)(void* ctx, const nvv_shape* s), void* ctx);
+// Layer operations interleaved with shapes (paint order):
+//   BEGIN_LAYER                 start an isolated group (its own accumulator)
+//   BEGIN_MASK                  the layer's content so far is kept; mask content follows
+//   APPLY_MASK  (method)        combine the content with the mask (ThorVG MaskMethod:
+//                               1 alpha, 2 inverse alpha, 3 luma, 4 inverse luma,
+//                               5 add, 6 subtract, 7 intersect, 8 difference,
+//                               9 lighten, 10 darken)
+//   END_LAYER   (blend, opacity) composite the group onto what's below (ThorVG
+//                               BlendMethod) at `opacity`
+// A shape's opacity covers its ancestors up to the innermost layer only.
+enum { NVV_BEGIN_LAYER = 1, NVV_BEGIN_MASK = 2, NVV_APPLY_MASK = 3, NVV_END_LAYER = 4 };
+typedef struct {
+    void (*shape)(void* ctx, const nvv_shape* s);
+    void (*op)(void* ctx, uint32_t op, uint32_t arg, float opacity);
+} nvv_sink;
+
+// Walk the current frame: shapes and layer operations, in paint order.
+void nvv_walk(nvv_doc* d, const nvv_sink* sink, void* ctx);
 // Reference rendering with ThorVG's CPU engine (tests): ARGB8888 premultiplied,
 // `w`×`h`, the document scaled to fit. One size per document; render each frame
 // from a freshly loaded document (the canvas doesn't redraw changed frames).
