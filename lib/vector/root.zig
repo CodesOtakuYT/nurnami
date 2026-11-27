@@ -6,9 +6,12 @@
 //!             their points and curves, paints and gradient stops. Built by walking
 //!             the document — parsing/marshaling only; no geometry math on the CPU.
 //!   Renderer  records the frame into a storage image (linear, premultiplied):
-//!             bounds (per shape), flatten (per curve), raster (per pixel: exact
-//!             area coverage for fills, distance coverage for strokes, gradients,
-//!             "over" in registers). See shaders/.
+//!             bounds (per shape), flatten (per curve), measure (per shape: arc
+//!             lengths for trims), raster (per 16×16 tile: segments culled through
+//!             shared memory — crossing ones listed, left ones folded into a
+//!             per-row winding backdrop — then per pixel: exact area coverage for
+//!             fills, distance coverage for strokes, gradients, "over" in
+//!             registers). See shaders/.
 //!
 //! Not yet: clip paths / masks / mattes, blend modes, dashes, exact stroke joins
 //! and caps (strokes are distance-based: round joins and caps).
@@ -241,12 +244,14 @@ const Collect = struct {
 pub const Renderer = struct {
     bounds: gpu.Shader.Ref,
     flatten: gpu.Shader.Ref,
+    measure: gpu.Shader.Ref,
     raster: gpu.Shader.Ref,
 
     pub fn init(ctx: *const gpu.Context) !Renderer {
         return .{
             .bounds = try gpu.Shader.create(ctx, spirv.@"vector_bounds.comp"),
             .flatten = try gpu.Shader.create(ctx, spirv.@"vector_flatten.comp"),
+            .measure = try gpu.Shader.create(ctx, spirv.@"vector_measure.comp"),
             .raster = try gpu.Shader.create(ctx, spirv.@"vector_raster.comp"),
         };
     }
@@ -254,6 +259,7 @@ pub const Renderer = struct {
     pub fn deinit(r: *Renderer, ctx: *const gpu.Context) void {
         gpu.Shader.destroy(ctx, r.bounds);
         gpu.Shader.destroy(ctx, r.flatten);
+        gpu.Shader.destroy(ctx, r.measure);
         gpu.Shader.destroy(ctx, r.raster);
     }
 
@@ -287,6 +293,7 @@ pub const Renderer = struct {
         // GPU-written scratch (also from the ring: lives until this submission is done).
         const outs = (try rec.upload(ctx, @max(16, s.shapes.items.len * @sizeOf(ShapeOut)), 16)).address;
         const segs = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 16), 16)).address;
+        const meta = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 8), 16)).address;
         const Push = extern struct {
             shapes: u64,
             outs: u64,
@@ -295,6 +302,7 @@ pub const Renderer = struct {
             segs: u64,
             paints: u64,
             stops: u64,
+            meta: u64,
             n_shapes: u32,
             n_curves: u32,
             view_scale: [2]f32,
@@ -311,6 +319,7 @@ pub const Renderer = struct {
             .segs = segs,
             .paints = paints,
             .stops = stops,
+            .meta = meta,
             .n_shapes = @intCast(s.shapes.items.len),
             .n_curves = @intCast(s.curves.items.len),
             .view_scale = view.scale,
@@ -327,6 +336,10 @@ pub const Renderer = struct {
         gpu.Shader.bindCompute(cmd, r.flatten);
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((n_curves + 63) / 64, 1, 1);
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read);
+        gpu.Shader.bindCompute(cmd, r.measure);
+        gpu.Heap.push(cmd, &push);
+        cmd.dispatch((n_shapes + 63) / 64, 1, 1);
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read);
         gpu.Shader.bindCompute(cmd, r.raster);
         gpu.Heap.push(cmd, &push);
@@ -537,4 +550,72 @@ test "GPU render matches ThorVG's CPU reference (SVG)" {
     const d = try Doc.load(bytes, .svg);
     defer d.deinit();
     try expectMatchesReference(d, bytes, .svg, 0);
+}
+
+test "heavy scene: GPU time per pass (tiled raster)" {
+    const gpa = std.testing.allocator;
+    // 400 overlapping circles (half stroked), 120 stroked curves and 30 large
+    // polygons, 1024×1024.
+    var svg: std.ArrayList(u8) = .empty;
+    defer svg.deinit(gpa);
+    try svg.appendSlice(gpa, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\">");
+    var rng = std.Random.DefaultPrng.init(7);
+    const r = rng.random();
+    for (0..400) |i| try svg.print(gpa, "<circle cx=\"{d}\" cy=\"{d}\" r=\"{d}\" fill=\"#{x:0>6}\" fill-opacity=\"0.7\"{s}/>", .{ r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), 8 + r.uintLessThan(u32, 60), r.int(u24), if (i % 2 == 0) " stroke=\"#ffffff\" stroke-width=\"3\"" else "" });
+    for (0..120) |_| try svg.print(gpa, "<path d=\"M{d} {d} C {d} {d}, {d} {d}, {d} {d}\" fill=\"none\" stroke=\"#20e0a0\" stroke-width=\"2\"/>", .{ r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024), r.uintLessThan(u32, 1024) });
+    // 30 large 400-vertex polygons covering most of the canvas (many segments per
+    // shape: where per-tile culling matters most).
+    for (0..30) |_| {
+        const cx: f32 = @floatFromInt(300 + r.uintLessThan(u32, 424));
+        const cy: f32 = @floatFromInt(300 + r.uintLessThan(u32, 424));
+        try svg.print(gpa, "<path fill=\"#{x:0>6}\" fill-opacity=\"0.25\" d=\"", .{r.int(u24)});
+        for (0..400) |v| {
+            const a_: f32 = @as(f32, @floatFromInt(v)) / 400 * std.math.tau;
+            const rad: f32 = 250 + 40 * @sin(a_ * 13);
+            try svg.print(gpa, "{s}{d:.1} {d:.1} ", .{ if (v == 0) "M" else "L", cx + rad * @cos(a_), cy + rad * @sin(a_) });
+        }
+        try svg.appendSlice(gpa, "Z\"/>");
+    }
+    try svg.appendSlice(gpa, "</svg>");
+    const d = try Doc.load(svg.items, .svg);
+    defer d.deinit();
+    var s = try d.scene(gpa);
+    defer s.deinit();
+
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var rd = try Renderer.init(ctx);
+    defer rd.deinit(ctx);
+    const n = 1024;
+    const img_id = try ctx.resources.createImage(ctx, "test: heavy target", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = n, .height = n }, .usage = .{ .storage = true }, .tiling = .device });
+    defer ctx.resources.destroy(ctx, .image, img_id);
+    const img = ctx.resources.get(.image, img_id);
+    const slot = try heap.image(ctx, .storage, img.handle, img.format);
+    defer heap.release(slot);
+
+    gpu.Trace.beginCapture();
+    const cmd = try rec.begin(ctx);
+    img.initBarrier(cmd, gpu.Scope.compute_write);
+    heap.bind(cmd);
+    try rd.record(ctx, &rec, cmd, &s, slot, .{ n, n }, Renderer.fit(d.size(), .{ n, n }), null);
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    const f = try gpu.Trace.endCapture(gpa);
+    defer gpu.Trace.freeFrame(gpa, f);
+    var total: u64 = 0;
+    var passes: [4]u64 = @splat(0);
+    var k: usize = 0;
+    for (f.commands) |cm| if (cm.what == .dispatch) {
+        const g = cm.gpu orelse continue;
+        if (k < passes.len) passes[k] = g.end - g.start;
+        total += g.end - g.start;
+        k += 1;
+    };
+    std.debug.print("heavy scene ({d} shapes, {d} segments) at {d}²: bounds {d:.3} ms, flatten {d:.3} ms, measure {d:.3} ms, raster {d:.3} ms, total {d:.3} ms\n", .{ s.shapes.items.len, s.segments, n, @as(f64, @floatFromInt(passes[0])) / 1e6, @as(f64, @floatFromInt(passes[1])) / 1e6, @as(f64, @floatFromInt(passes[2])) / 1e6, @as(f64, @floatFromInt(passes[3])) / 1e6, @as(f64, @floatFromInt(total)) / 1e6 });
+    try std.testing.expect(total < 50 * std.time.ns_per_ms);
 }

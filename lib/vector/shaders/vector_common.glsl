@@ -39,9 +39,12 @@ layout(buffer_reference, scalar) readonly buffer Points { vec2 p[]; };
 layout(buffer_reference, scalar) buffer Segs { vec4 s[]; };
 layout(buffer_reference, scalar) readonly buffer Paints { Paint p[]; };
 layout(buffer_reference, scalar) readonly buffer Stops { Stop s[]; };
+// Per segment: arc length at its start within its run, and the run's total
+// (vector_measure.comp; runs = subpaths when trimming per subpath).
+layout(buffer_reference, scalar) buffer SegMeta { vec2 m[]; };
 
 layout(push_constant, scalar) uniform Push {
-    Shapes shapes; ShapeOuts outs; Curves curves; Points points; Segs segs; Paints paints; Stops stops;
+    Shapes shapes; ShapeOuts outs; Curves curves; Points points; Segs segs; Paints paints; Stops stops; SegMeta meta;
     uint n_shapes; uint n_curves;
     vec2 view_scale; vec2 view_offset;   // document → pixels
     uint target; uvec2 size;

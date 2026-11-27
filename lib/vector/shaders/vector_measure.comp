@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "vector_common.glsl"
+// Per shape (stroked ones): arc length along its stroke segments — each segment's
+// start within its run and the run's total — for trim paths in the raster. A run is
+// a subpath (a gap between consecutive segments) when trimming per subpath, else
+// the whole path.
+layout(local_size_x = 64) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n_shapes) return;
+    Shape s = p.shapes.s[i];
+    if (s.stroke_paint == none) return;
+    // Pass 1: positions; pass 2: write each run's total once its end is known.
+    uint run_start = 0u;
+    float at = 0.0;
+    vec2 prev_end = vec2(1e30);
+    for (uint k = 0; k < s.stroke_segs; k++) {
+        vec4 sg = p.segs.s[s.seg_start + k];
+        if (k != 0u && s.trim_each != 0u && distance(sg.xy, prev_end) > 1e-3) {
+            for (uint j = run_start; j < k; j++) p.meta.m[s.seg_start + j].y = at;
+            run_start = k;
+            at = 0.0;
+        }
+        p.meta.m[s.seg_start + k].x = at;
+        at += length(sg.zw - sg.xy);
+        prev_end = sg.zw;
+    }
+    for (uint j = run_start; j < s.stroke_segs; j++) p.meta.m[s.seg_start + j].y = at;
+}

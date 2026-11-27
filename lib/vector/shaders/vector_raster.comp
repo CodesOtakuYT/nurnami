@@ -3,14 +3,26 @@
 #extension GL_EXT_descriptor_heap : require
 #extension GL_EXT_nonuniform_qualifier : require
 #include "vector_common.glsl"
-// Per pixel: every shape in paint order (bbox-culled) — fill coverage as the exact
-// area each segment covers inside the pixel (signed, accumulated as winding;
-// non-zero or even-odd), stroke coverage from the distance to the segments; the
-// paint (solid / linear / radial gradient) composited "over" in registers.
-// Blending happens on sRGB-encoded values, as SVG/CSS/Lottie (and ThorVG) define
-// it; the result is converted once at the end. Output: linear, premultiplied.
+// Tiled raster: one workgroup per 16×16 tile. For each shape whose bbox touches
+// the tile (paint order), the workgroup streams its segments 256 at a time through
+// shared memory, one per thread, and keeps only what matters here:
+//   fill   — segments crossing the tile's rows into a local list; segments wholly
+//            left of the tile become a per-row winding "backdrop" (fixed point);
+//   stroke — segments within the stroke's reach of the tile;
+// then each pixel evaluates only the local list: exact signed-area coverage
+// (nonzero / even-odd) for fills, distance coverage (with trims) for strokes.
+// Paints (solid / linear / radial) are composited "over" on sRGB-encoded values
+// as SVG/Lottie define, converted to linear premultiplied once at the end.
+// Every loop is bounded by real counts; barriers sit in uniform control flow.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(descriptor_heap) uniform writeonly image2D images[];
+
+const uint chunk = 256u;
+const float fixed_one = 65536.0;
+shared vec4 local_seg[chunk];
+shared vec2 local_meta[chunk];
+shared uint n_local;
+shared int backdrop[16];
 
 // Antiderivative of g(u) = clamp(1 − u, 0, 1): the fraction of a pixel row lying
 // to the right of an edge at u (u = edge x − pixel left).
@@ -37,48 +49,14 @@ float distSeg(vec2 q, vec2 a, vec2 b) {
 
 bool trimmed(Shape s) { return s.trim_begin > 0.0001 || s.trim_end < 0.9999; }
 
-// Distance to the stroke's kept part [b, e) of a run of length `total` whose segment
-// k spans [at, at+len): the sub-segment inside, if any. Wrapping trims (b > e) keep
-// [b, total) and [0, e).
+// Distance to the kept part of a segment spanning [at, at+len) of a run whose kept
+// range is [b, e) (wrapping when b > e: [b, total) and [0, e)).
 float keptDistance(vec2 q, vec2 a, vec2 b2, float at, float len, float b, float e) {
     float d = 1e30;
     for (int part = 0; part < 2; part++) {
         float lo = part == 0 ? b : 0.0, hi = part == 0 ? (e >= b ? e : 1e30) : (e < b ? e : -1.0);
         float t0 = clamp((lo - at) / max(len, 1e-6), 0.0, 1.0), t1 = clamp((hi - at) / max(len, 1e-6), 0.0, 1.0);
         if (t1 > t0) d = min(d, distSeg(q, mix(a, b2, t0), mix(a, b2, t1)));
-    }
-    return d;
-}
-
-// Trimmed stroke distance: arc length per subpath (a gap between segments starts a
-// new one) or over the whole path, then only the kept range is stroked.
-float trimmedDistance(Shape s, vec2 q) {
-    const uint max_runs = 16u;
-    float totals[max_runs];
-    uint runs = 0u;
-    float total = 0.0;
-    vec2 prev_end = vec2(1e30);
-    for (uint k = 0; k < s.stroke_segs; k++) {
-        vec4 sg = p.segs.s[s.seg_start + k];
-        bool brk = s.trim_each != 0u && distance(sg.xy, prev_end) > 1e-3;
-        if (k == 0u || brk) { if (k != 0u && runs < max_runs) totals[runs - 1u] = total; if (runs < max_runs) runs++; total = 0.0; }
-        total += length(sg.zw - sg.xy);
-        prev_end = sg.zw;
-    }
-    if (runs > 0u) totals[min(runs, max_runs) - 1u] = total;
-    float d = 1e30;
-    uint run = 0u;
-    float at = 0.0;
-    prev_end = vec2(1e30);
-    for (uint k = 0; k < s.stroke_segs; k++) {
-        vec4 sg = p.segs.s[s.seg_start + k];
-        bool brk = s.trim_each != 0u && distance(sg.xy, prev_end) > 1e-3;
-        if (k != 0u && brk) { run++; at = 0.0; }
-        float tot = totals[min(run, max_runs - 1u)];
-        float len = length(sg.zw - sg.xy);
-        d = min(d, keptDistance(q, sg.xy, sg.zw, at, len, s.trim_begin * tot, s.trim_end * tot));
-        at += len;
-        prev_end = sg.zw;
     }
     return d;
 }
@@ -95,7 +73,6 @@ float spreadT(float t, uint spread) {
 vec4 paint(uint idx, vec2 q) {
     Paint pt = p.paints.p[idx];
     if (pt.kind == 1u) return p.tint.a > 0.0 ? vec4(p.tint.rgb, p.tint.a * pt.color.a) : pt.color;
-    // Shape space → gradient space (inverse of the gradient's affine).
     float det = pt.m0.x * pt.m1.y - pt.m1.x * pt.m0.y;
     float id = abs(det) > 1e-12 ? 1.0 / det : 0.0;
     vec2 r = q - pt.m2;
@@ -127,40 +104,94 @@ vec4 over(vec4 dst, vec4 srgb_straight, float cov) {
 }
 
 void main() {
+    uint t = gl_LocalInvocationIndex;
+    vec2 tile0 = vec2(gl_WorkGroupID.xy * 16u);
+    vec2 tile1 = tile0 + 16.0;
     uvec2 id = gl_GlobalInvocationID.xy;
-    if (any(greaterThanEqual(id, p.size))) return;
+    bool inside = all(lessThan(id, p.size));
     vec2 px = vec2(id);
     vec2 c = px + 0.5;
+    uint row = gl_LocalInvocationID.y;
     vec4 acc = vec4(0);
+
     for (uint i = 0; i < p.n_shapes; i++) {
         ShapeOut o = p.outs.s[i];
-        if (c.x < o.bbox.x || c.y < o.bbox.y || c.x > o.bbox.z || c.y > o.bbox.w) continue;
+        // Uniform per workgroup: the shape's bbox against the tile.
+        if (o.bbox.z < tile0.x || o.bbox.w < tile0.y || o.bbox.x > tile1.x || o.bbox.y > tile1.y) continue;
         Shape s = p.shapes.s[i];
         vec2 q = apply(o.inv0, o.inv1, o.inv2, c);
+
         if (s.fill_paint != none) {
+            if (t < 16u) backdrop[t] = 0;
             float w = 0.0;
-            for (uint k = 0; k < s.seg_count; k++) {
-                vec4 sg = p.segs.s[s.seg_start + k];
-                w += area(sg.xy, sg.zw, px);
-            }
-            float cov = s.fill_rule == 1u ? 1.0 - abs(1.0 - mod(abs(w), 2.0)) : min(abs(w), 1.0);
-            if (cov > 0.0) acc = over(acc, paint(s.fill_paint, q), cov * s.opacity);
-        }
-        if (s.stroke_paint != none && o.stroke_half > 0.0) {
-            float d = 1e30;
-            if (trimmed(s)) {
-                d = trimmedDistance(s, c);
-            } else {
-                for (uint k = 0; k < s.stroke_segs; k++) {
+            for (uint base = 0; base < s.seg_count; base += chunk) {
+                if (t == 0u) n_local = 0u;
+                barrier();
+                uint k = base + t;
+                if (k < s.seg_count) {
                     vec4 sg = p.segs.s[s.seg_start + k];
-                    d = min(d, distSeg(c, sg.xy, sg.zw));
+                    float ylo = min(sg.y, sg.w), yhi = max(sg.y, sg.w);
+                    float xhi = max(sg.x, sg.z), xlo = min(sg.x, sg.z);
+                    if (yhi > tile0.y && ylo < tile1.y && yhi > ylo && xlo < tile1.x) {
+                        if (xhi <= tile0.x) {
+                            // Wholly left: full coverage for every pixel of the rows it spans.
+                            float dir = sg.w > sg.y ? 1.0 : -1.0;
+                            for (uint r = 0; r < 16u; r++) {
+                                float r0 = tile0.y + float(r);
+                                float ov = min(yhi, r0 + 1.0) - max(ylo, r0);
+                                if (ov > 0.0) atomicAdd(backdrop[r], int(round(dir * ov * fixed_one)));
+                            }
+                        } else {
+                            uint slot = atomicAdd(n_local, 1u);
+                            local_seg[slot] = sg;
+                        }
+                    }
                 }
+                barrier();
+                uint n = n_local;
+                for (uint j = 0; j < n; j++) w += area(local_seg[j].xy, local_seg[j].zw, px);
+                barrier();
+            }
+            barrier();
+            w += float(backdrop[row]) / fixed_one;
+            float cov = s.fill_rule == 1u ? 1.0 - abs(1.0 - mod(abs(w), 2.0)) : min(abs(w), 1.0);
+            if (inside && cov > 0.0) acc = over(acc, paint(s.fill_paint, q), cov * s.opacity);
+            barrier(); // backdrop reused by the next shape
+        }
+
+        if (s.stroke_paint != none && o.stroke_half > 0.0) {
+            bool trim = trimmed(s);
+            float reach = o.stroke_half + 1.0;
+            float d = 1e30;
+            for (uint base = 0; base < s.stroke_segs; base += chunk) {
+                if (t == 0u) n_local = 0u;
+                barrier();
+                uint k = base + t;
+                if (k < s.stroke_segs) {
+                    vec4 sg = p.segs.s[s.seg_start + k];
+                    vec2 lo = min(sg.xy, sg.zw) - reach, hi = max(sg.xy, sg.zw) + reach;
+                    if (hi.x > tile0.x && lo.x < tile1.x && hi.y > tile0.y && lo.y < tile1.y) {
+                        uint slot = atomicAdd(n_local, 1u);
+                        local_seg[slot] = sg;
+                        local_meta[slot] = p.meta.m[s.seg_start + k];
+                    }
+                }
+                barrier();
+                uint n = n_local;
+                for (uint j = 0; j < n; j++) {
+                    vec4 sg = local_seg[j];
+                    if (trim) {
+                        vec2 mt = local_meta[j];
+                        d = min(d, keptDistance(c, sg.xy, sg.zw, mt.x, length(sg.zw - sg.xy), s.trim_begin * mt.y, s.trim_end * mt.y));
+                    } else d = min(d, distSeg(c, sg.xy, sg.zw));
+                }
+                barrier();
             }
             float cov = clamp(o.stroke_half - d + 0.5, 0.0, 1.0);
-            if (cov > 0.0) acc = over(acc, paint(s.stroke_paint, q), cov * s.opacity);
+            if (inside && cov > 0.0) acc = over(acc, paint(s.stroke_paint, q), cov * s.opacity);
         }
     }
-    // sRGB-encoded premultiplied → linear premultiplied (what the compositor expects).
+    if (!inside) return;
     vec3 lin = acc.a > 0.0 ? srgbDecode(acc.rgb / acc.a) * acc.a : vec3(0);
     imageStore(images[p.target], ivec2(id), vec4(lin, acc.a));
 }

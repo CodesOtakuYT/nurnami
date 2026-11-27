@@ -75,7 +75,7 @@ const libs = [_]Lib{
     // Declarative UI (Compose-style): layout, state, interaction, widgets.
     // Vector graphics: SVG/Lottie documents (ThorVG's model) rendered by our GPU
     // path rasterizer.
-    .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_flatten.comp", "vector_raster.comp" } },
+    .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_flatten.comp", "vector_measure.comp", "vector_raster.comp" } },
     .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{"mix.comp"} },
     .{ .name = "ml", .deps = &.{"gpu"} },
