@@ -36,6 +36,8 @@ from: i64 = 0,
 /// `held` while silence fills up to it.
 next_pts: ?i64 = null,
 held: ?Chunk = null,
+/// A chunk with its span's fades applied (they scale a copy).
+faded: std.ArrayList(f32) = .empty,
 /// The current span decodes (else it's silence: a gap, a file without audio).
 playing: bool = false,
 silence: []f32 = &.{},
@@ -65,6 +67,7 @@ pub fn initFiles(gpa: std.mem.Allocator, adec: *AudioDecoder, paths: []const []c
 pub fn deinit(p: *AudioPlayback) void {
     p.list.deinit(p.gpa);
     p.gpa.free(p.silence);
+    p.faded.deinit(p.gpa);
     for (p.decs, 0..) |d, i| if (d) |x| if (i != 0) x.close();
     p.gpa.free(p.decs);
     p.gpa.free(p.silent);
@@ -170,7 +173,22 @@ pub fn next(p: *AudioPlayback) !?Chunk {
             pts += p.framesNs(skip);
         }
         if (samples.len == 0) continue;
-        const chunk: Chunk = .{ .samples = samples, .frames = @intCast(samples.len / ch), .pts_ns = pts };
+        var chunk: Chunk = .{ .samples = samples, .frames = @intCast(samples.len / ch), .pts_ns = pts };
+        // The span's fades: gain ramps from its start / to its end (timeline).
+        if (sp.fade_in > 0 or sp.fade_out > 0) {
+            const t0 = p.list.timelineOf(p.pass, p.span, sp.in);
+            const t1 = p.list.timelineOf(p.pass, p.span, sp.out);
+            try p.faded.resize(p.gpa, samples.len);
+            for (0..chunk.frames) |f| {
+                const t = pts + p.framesNs(f);
+                var g: f32 = 1;
+                if (sp.fade_in > 0) g = @min(g, @as(f32, @floatFromInt(t - t0)) / @as(f32, @floatFromInt(sp.fade_in)));
+                if (sp.fade_out > 0) g = @min(g, @as(f32, @floatFromInt(t1 - t)) / @as(f32, @floatFromInt(sp.fade_out)));
+                g = std.math.clamp(g, 0, 1);
+                for (0..ch) |k| p.faded.items[f * ch + k] = samples[f * ch + k] * g;
+            }
+            chunk.samples = p.faded.items;
+        }
         if (p.next_pts) |n| if (pts > n + std.time.ns_per_ms) {
             p.held = chunk;
             continue;
@@ -242,4 +260,30 @@ test "audio playback: spans in order, gaps silent, loops continuous" {
     try std.testing.expectApproxEqAbs(@as(f64, 2 * 1.1 * 48000), @as(f64, @floatFromInt(frames)), 2048);
     try std.testing.expect(silent > 2 * 0.3 * 48000);
     try std.testing.expectEqual(@as(u64, 0), loud_in_gap);
+}
+
+test "audio playback: span fades ramp the gain" {
+    const gpa = std.testing.allocator;
+    const adec = try AudioDecoder.open(gpa, @import("test_media").av, .{}, null);
+    defer adec.close();
+    const ms = std.time.ns_per_ms;
+    // 1 s of the sine, fading in over 500 ms.
+    const list = try EditList.init(gpa, &.{.{ .in = 200 * ms, .out = 1200 * ms, .fade_in = 500 * ms }});
+    defer list.deinit(gpa);
+    var p = try init(gpa, adec, list, false);
+    defer p.deinit();
+    try p.restart(0);
+    var peak: [3]f32 = .{ 0, 0, 0 }; // 0–100 ms, 200–300 ms, 700–800 ms
+    while (try p.next()) |c| {
+        var i: usize = 0;
+        while (i < c.samples.len) : (i += 2) {
+            const t = c.pts_ns + p.framesNs(i / 2);
+            const k: ?usize = if (t < 100 * ms) 0 else if (t >= 200 * ms and t < 300 * ms) 1 else if (t >= 700 * ms and t < 800 * ms) 2 else null;
+            if (k) |j| peak[j] = @max(peak[j], @abs(c.samples[i]));
+        }
+    }
+    std.debug.print("fade-in peaks: {d:.3} {d:.3} {d:.3}\n", .{ peak[0], peak[1], peak[2] });
+    // Rising: ≤ 20 % of full by 100 ms, ~50–60 % by 300 ms, full after 500 ms.
+    try std.testing.expect(peak[0] < 0.2 * peak[2]);
+    try std.testing.expect(peak[1] > 0.4 * peak[2] and peak[1] < 0.7 * peak[2]);
 }

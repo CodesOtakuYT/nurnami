@@ -415,7 +415,6 @@ fn inspector(u: *Ui, a: *App) void {
     switch (tr.kind) {
         .video => {
             const card = section(u, "Transform");
-            defer card.end();
             const xf = s.shownTransform(c);
             var n = xf;
             var changed = false;
@@ -441,15 +440,108 @@ fn inspector(u: *Ui, a: *App) void {
             }
             if (changed) s.preview(id, n); // live: composited each vsync
             if (done) if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
-            if (w.textButton(u, "Reset", .{ .icon = icons.@"rotate-ccw", .tooltip = "Fitted, centred, upright, opaque" }).clicked) a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = .{} } } });
+            if (w.textButton(u, "Reset", .{ .icon = icons.@"rotate-ccw", .tooltip = "Fitted, centred, upright, opaque" }).clicked) {
+                var r = c.xf;
+                r.x = 0;
+                r.y = 0;
+                r.scale = 1;
+                r.rotation = 0;
+                r.opacity = 1;
+                a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = r } } });
+            }
+            card.end();
+            sliders(u, a, id, c, "Effects", 200, &.{
+                .{ .label = "Brightness", .field = "brightness", .lo = -2, .hi = 2, .fmt = "{d:.2} st" },
+                .{ .label = "Contrast", .field = "contrast", .lo = 0, .hi = 2, .fmt = "{d:.2}" },
+                .{ .label = "Saturation", .field = "saturation", .lo = 0, .hi = 2, .fmt = "{d:.2}" },
+                .{ .label = "Temperature", .field = "temperature", .lo = -1, .hi = 1, .fmt = "{d:.2}" },
+            }, true);
+            timing(u, a, id, c);
+            return;
         },
         .audio => {
+            timing(u, a, id, c);
             const card = section(u, "Track");
             defer card.end();
             field(u, "Gain", "{d:.2}×", .{tr.gain});
             const sl = w.slider(u, M.init().fillMaxWidth(), tr.gain / 2, .{ .thumb = 12 });
             if (sl.interaction.released) a.act(.{ .edit = .{ .gain = .{ .track = ti, .gain = sl.interaction.fraction[0] * 2 } } });
         },
+    }
+}
+
+const Slider = struct { label: []const u8, field: []const u8, lo: f32, hi: f32, fmt: []const u8 };
+
+/// A card of transform sliders: shown live while dragged, one edit on release;
+/// `reset` adds a button setting them back to their defaults.
+fn sliders(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip, title: []const u8, key0: usize, comptime list: []const Slider, comptime reset: bool) void {
+    const s = &a.session;
+    const card = section(u, title);
+    defer card.end();
+    const xf = s.shownTransform(c);
+    var n = xf;
+    var changed = false;
+    var done = false;
+    inline for (list, 0..) |f, i| {
+        u.key(key0 + i);
+        const v = @field(xf, f.field);
+        field(u, f.label, f.fmt, .{v});
+        const sl = w.slider(u, M.init().fillMaxWidth(), (v - f.lo) / (f.hi - f.lo), .{ .thumb = 12 });
+        if (sl.dragged) |fr| {
+            @field(n, f.field) = f.lo + fr * (f.hi - f.lo);
+            changed = true;
+        }
+        if (sl.interaction.released) done = true;
+    }
+    if (changed) s.preview(id, n);
+    if (done) if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
+    if (reset) if (w.textButton(u, "Reset", .{ .icon = icons.@"rotate-ccw" }).clicked) {
+        var r = c.xf;
+        inline for (list) |f| @field(r, f.field) = @field(@import("timeline").Project.Transform{}, f.field);
+        a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = r } } });
+    };
+}
+
+/// Fades in / out and the dissolve into the next clip (they apply to linked
+/// clips too, and change what plays: applied on release).
+fn timing(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip) void {
+    sliders(u, a, id, c, "Fades", 300, &.{
+        .{ .label = "Fade in", .field = "fade_in", .lo = 0, .hi = 3, .fmt = "{d:.2} s" },
+        .{ .label = "Fade out", .field = "fade_out", .lo = 0, .hi = 3, .fmt = "{d:.2} s" },
+    }, false);
+    const card = section(u, "Transition");
+    defer card.end();
+    _ = u.text(.{}, "Cross-dissolve into the next clip", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    const xf = a.session.shownTransform(c);
+    field(u, "Length", "{d:.2} s", .{xf.dissolve});
+    const sl = w.slider(u, M.init().fillMaxWidth(), xf.dissolve / 3, .{ .thumb = 12 });
+    if (sl.dragged) |fr| {
+        var n = xf;
+        n.dissolve = fr * 3;
+        a.session.preview(id, n);
+    }
+    if (sl.interaction.released) if (a.session.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
+    {
+        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 6 });
+        defer row.end();
+        if (w.textButton(u, "Dip to black", .{ .tooltip = "Fade out here and the next clip in (0.5 s each)" }).clicked) {
+            var n = c.xf;
+            n.fade_out = 0.5;
+            n.dissolve = 0;
+            a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = n } } });
+            const tr = &a.session.project.tracks.items[a.session.project.find(id).?.track];
+            const i = tr.find(id).?;
+            if (i + 1 < tr.clips.items.len and tr.clips.items[i + 1].at == c.end()) {
+                var m = tr.clips.items[i + 1].xf;
+                m.fade_in = 0.5;
+                a.act(.{ .edit = .{ .transform = .{ .clip = tr.clips.items[i + 1].id, .xf = m } } });
+            }
+        }
+        if (w.textButton(u, "None", .{}).clicked) {
+            var n = c.xf;
+            n.dissolve = 0;
+            a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = n } } });
+        }
     }
 }
 

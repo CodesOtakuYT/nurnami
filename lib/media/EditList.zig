@@ -18,6 +18,9 @@ pub const Span = struct {
     /// Source ns, [in, out) (for a gap: only its length counts).
     in: i64,
     out: i64,
+    /// Audio: gain ramps (ns) up from the span's start / down to its end.
+    fade_in: i64 = 0,
+    fade_out: i64 = 0,
 
     pub fn isGap(s: Span) bool {
         return s.source == gap;

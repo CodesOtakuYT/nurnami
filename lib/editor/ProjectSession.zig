@@ -94,6 +94,12 @@ wave_imgs: std.AutoHashMapUnmanaged(Project.ClipId, WaveImage) = .empty,
 wave_wants: std.ArrayList(WaveWant) = .empty,
 /// Images outgrown (freed with the session: a frame in flight may still read them).
 wave_retired: std.ArrayList(WaveImage) = .empty,
+/// What each player video lane shows (bottom → top), from the last build: a
+/// track's clips, or the incoming heads of its dissolves (an auxiliary lane right
+/// above it).
+lanes: std.ArrayList(Lane) = .empty,
+/// Dissolves as built: on `track`, clip `a` into `b` across [cut − half, cut + half).
+dissolves: std.ArrayList(Dissolve) = .empty,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
@@ -144,6 +150,9 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     }
     return s;
 }
+
+pub const Lane = struct { track: usize, aux: bool };
+pub const Dissolve = struct { track: usize, a: Project.ClipId, b: Project.ClipId, cut: i64, half: i64 };
 
 pub const WaveImage = struct {
     id: gpu.ImageId,
@@ -229,23 +238,38 @@ pub fn shownTransform(s: *const ProjectSession, c: Project.Clip) Project.Transfo
     return c.xf;
 }
 
-/// The compositor asks: lane `lane` (the lane-th video track, bottom up) at media
-/// time `t` — its clip's transform there (none: identity).
+/// The compositor asks: lane `lane` at media time `t` — the transform of the clip
+/// it shows there, with its fades (and a dissolve's ramp) in the opacity.
 fn transformAt(ctx: *anyopaque, lane: usize, t: i64) media.Composite.Transform {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
     const total = s.player.duration();
     const tl = if (total > 0) @mod(t, total) else t;
-    var n: usize = 0;
-    for (s.project.tracks.items) |*tr| {
-        if (tr.kind != .video) continue;
-        if (n == lane) {
-            const i = tr.clipAt(tl) orelse return .{};
-            const xf = s.shownTransform(tr.clips.items[i]);
-            return .{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation, .opacity = xf.opacity };
-        }
-        n += 1;
+    if (lane >= s.lanes.items.len) return .{};
+    const ln = s.lanes.items[lane];
+    const tr = &s.project.tracks.items[ln.track];
+    // Which clip, and the dissolve ramp if in one.
+    var clip: ?Project.Clip = null;
+    var ramp: f32 = 1;
+    for (s.dissolves.items) |d| if (d.track == ln.track and tl >= d.cut - d.half and tl < d.cut + d.half) {
+        if (ln.aux) {
+            clip = s.project.clip(d.b);
+            ramp = @as(f32, @floatFromInt(tl - (d.cut - d.half))) / @as(f32, @floatFromInt(2 * d.half));
+        } else clip = s.project.clip(d.a); // the outgoing clip runs on under it
+        break;
+    };
+    if (clip == null) {
+        if (ln.aux) return .{ .opacity = 0 };
+        const i = tr.clipAt(tl) orelse return .{};
+        clip = tr.clips.items[i];
     }
-    return .{};
+    const c = clip.?;
+    const xf = s.shownTransform(c);
+    var op = xf.opacity * ramp;
+    const sec = @as(f32, @floatFromInt(tl - c.at)) / 1e9;
+    const left = @as(f32, @floatFromInt(c.end() - tl)) / 1e9;
+    if (xf.fade_in > 0) op *= std.math.clamp(sec / xf.fade_in, 0, 1);
+    if (xf.fade_out > 0) op *= std.math.clamp(left / xf.fade_out, 0, 1);
+    return .{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation, .opacity = op, .brightness = xf.brightness, .contrast = xf.contrast, .saturation = xf.saturation, .temperature = xf.temperature };
 }
 
 /// The player goes with its layers (the caller's window); thumbnails here.
@@ -255,6 +279,8 @@ pub fn deinit(s: *ProjectSession) void {
     s.sizes.deinit(s.gpa);
     s.sel.deinit(s.gpa);
     s.clipboard.deinit(s.gpa);
+    s.lanes.deinit(s.gpa);
+    s.dissolves.deinit(s.gpa);
     for (s.waves.items) |x| if (x) |wv| wv.destroy();
     s.waves.deinit(s.gpa);
     // The GPU is idle by now (the caller's window went first).
@@ -279,7 +305,7 @@ fn paths(s: *const ProjectSession) ![]const []const u8 {
     return out;
 }
 
-/// The project as the player's lists: video tracks bottom → top, audio tracks.
+/// The project as the player's lists (see `build`).
 const Built = struct {
     video: []media.EditList,
     audio: []rtm.Player.AudioTrack,
@@ -287,12 +313,31 @@ const Built = struct {
     fn deinit(b: Built, gpa: std.mem.Allocator) void {
         for (b.video) |l| l.deinit(gpa);
         gpa.free(b.video);
-        for (b.audio) |a| a.list.deinit(gpa);
+        for (b.audio) |x| x.list.deinit(gpa);
         gpa.free(b.audio);
     }
 };
 
-fn build(s: *const ProjectSession) !Built {
+/// A dissolve's half length (ns) for clip `a` into the next clip `b` on its
+/// track: its `dissolve` setting, as far as both have unused footage (a needs it
+/// past its out, b before its in); 0: none.
+fn dissolveHalf(s: *const ProjectSession, a: Project.Clip, b: Project.Clip) i64 {
+    if (a.xf.dissolve <= 0 or b.at != a.end()) return 0;
+    const want: i64 = @intFromFloat(a.xf.dissolve * 0.5e9);
+    const after = s.project.sources.items[a.source].duration - a.out;
+    const half = @min(want, @min(after, b.in));
+    return @max(0, @min(half, @min(@divTrunc(a.len(), 2), @divTrunc(b.len(), 2))));
+}
+
+fn fadeNs(sec: f32) i64 {
+    return @intFromFloat(sec * 1e9);
+}
+
+/// The project as the player's lists: video lanes bottom → top (each track, and
+/// right above it an auxiliary lane if it has dissolves), audio lanes likewise.
+/// A dissolve plays the outgoing clip on past the cut and the incoming clip's
+/// head on the auxiliary lane, fading in (audio: crossfading).
+fn build(s: *ProjectSession) !Built {
     const gpa = s.gpa;
     // Every track is the project's length (at least a second: an empty project).
     const total = @max(s.project.duration(), std.time.ns_per_s);
@@ -306,28 +351,65 @@ fn build(s: *const ProjectSession) !Built {
         for (audio.items) |a| a.list.deinit(gpa);
         audio.deinit(gpa);
     }
-    var spans: std.ArrayList(media.EditList.Span) = .empty;
-    defer spans.deinit(gpa);
-    for (s.project.tracks.items) |*t| {
-        spans.clearRetainingCapacity();
-        var cursor: i64 = 0;
-        // A muted video track shows nothing (all gap); a muted audio one is
+    s.lanes.clearRetainingCapacity();
+    s.dissolves.clearRetainingCapacity();
+    var main: std.ArrayList(media.EditList.Span) = .empty;
+    defer main.deinit(gpa);
+    var aux: std.ArrayList(media.EditList.Span) = .empty;
+    defer aux.deinit(gpa);
+    const gap = media.EditList.gap;
+    for (s.project.tracks.items, 0..) |*t, ti| {
+        main.clearRetainingCapacity();
+        aux.clearRetainingCapacity();
+        var cursor: i64 = 0; // main lane
+        var acursor: i64 = 0; // auxiliary lane
+        // A hidden video track shows nothing (all gap); a muted audio one is
         // mixed silent (it keeps its place).
-        if (!(t.kind == .video and t.muted)) for (t.clips.items) |c| {
-            if (c.at > cursor) try spans.append(gpa, .{ .source = media.EditList.gap, .in = 0, .out = c.at - cursor });
-            try spans.append(gpa, .{ .source = c.source, .in = c.in, .out = c.out });
-            cursor = c.end();
-        };
-        if (total > cursor) try spans.append(gpa, .{ .source = media.EditList.gap, .in = 0, .out = total - cursor });
-        const list = try media.EditList.init(gpa, spans.items);
+        const clips: []const Project.Clip = if (t.kind == .video and t.muted) &.{} else t.clips.items;
+        var shift_in: i64 = 0; // the previous dissolve took this much off this clip's head
+        for (clips, 0..) |c, i| {
+            const half = if (i + 1 < clips.len) s.dissolveHalf(c, clips[i + 1]) else 0;
+            const at = c.at + shift_in;
+            if (at > cursor) try main.append(gpa, .{ .source = gap, .in = 0, .out = at - cursor });
+            // Audio crossfade: the outgoing part fades out over the dissolve.
+            try main.append(gpa, .{ .source = c.source, .in = c.in + shift_in, .out = c.out + half, .fade_in = if (shift_in == 0) fadeNs(c.xf.fade_in) else 0, .fade_out = if (half > 0) 2 * half else fadeNs(c.xf.fade_out) });
+            cursor = c.end() + half;
+            shift_in = 0;
+            if (half > 0) {
+                const b = clips[i + 1];
+                try s.dissolves.append(gpa, .{ .track = ti, .a = c.id, .b = b.id, .cut = c.end(), .half = half });
+                const from = c.end() - half;
+                if (from > acursor) try aux.append(gpa, .{ .source = gap, .in = 0, .out = from - acursor });
+                try aux.append(gpa, .{ .source = b.source, .in = b.in - half, .out = b.in + half, .fade_in = 2 * half });
+                acursor = c.end() + half;
+                shift_in = half;
+            }
+        }
+        if (total > cursor) try main.append(gpa, .{ .source = gap, .in = 0, .out = total - cursor });
+        const list = try media.EditList.init(gpa, main.items);
         switch (t.kind) {
-            .video => try video.append(gpa, list),
+            .video => {
+                try video.append(gpa, list);
+                try s.lanes.append(gpa, .{ .track = ti, .aux = false });
+            },
             .audio => try audio.append(gpa, .{ .list = list, .gain = t.gain, .muted = t.muted }),
+        }
+        if (aux.items.len > 0) {
+            if (total > acursor) try aux.append(gpa, .{ .source = gap, .in = 0, .out = total - acursor });
+            const al = try media.EditList.init(gpa, aux.items);
+            switch (t.kind) {
+                .video => {
+                    try video.append(gpa, al);
+                    try s.lanes.append(gpa, .{ .track = ti, .aux = true });
+                },
+                .audio => try audio.append(gpa, .{ .list = al, .gain = t.gain, .muted = t.muted }),
+            }
         }
     }
     if (video.items.len == 0) {
         // The player needs a lane: one of nothing.
-        try video.append(gpa, try media.EditList.init(gpa, &.{.{ .source = media.EditList.gap, .in = 0, .out = total }}));
+        try video.append(gpa, try media.EditList.init(gpa, &.{.{ .source = gap, .in = 0, .out = total }}));
+        try s.lanes.append(gpa, .{ .track = 0, .aux = true });
     }
     return .{ .video = try video.toOwnedSlice(gpa), .audio = try audio.toOwnedSlice(gpa) };
 }
@@ -590,9 +672,28 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         },
         .transform => |x| {
             s.live = null;
-            p.apply(.{ .set_transform = .{ .clip = x.clip, .xf = x.xf } }) catch |e| return s.refused(e);
-            // Transforms are composited as shown: no re-decode, no seek.
-            s.player.invalidate();
+            const old = (p.clip(x.clip) orelse return).xf;
+            // Fades and the dissolve go to linked clips too (a file's audio follows
+            // its picture).
+            const timing = old.fade_in != x.xf.fade_in or old.fade_out != x.xf.fade_out or old.dissolve != x.xf.dissolve;
+            var edits: std.ArrayList(Project.Edit) = .empty;
+            defer edits.deinit(gpa);
+            try edits.append(gpa, .{ .set_transform = .{ .clip = x.clip, .xf = x.xf } });
+            if (timing) {
+                const g = try p.group(gpa, x.clip);
+                defer gpa.free(g);
+                for (g[1..]) |o| {
+                    var oxf = p.clip(o).?.xf;
+                    oxf.fade_in = x.xf.fade_in;
+                    oxf.fade_out = x.xf.fade_out;
+                    oxf.dissolve = x.xf.dissolve;
+                    try edits.append(gpa, .{ .set_transform = .{ .clip = o, .xf = oxf } });
+                }
+            }
+            p.applyAll(edits.items) catch |e| return s.refused(e);
+            // Placement and look are composited as shown (no re-decode); fades and
+            // dissolves change what plays (audio gains, the auxiliary lanes).
+            if (timing) try s.sync(head) else s.player.invalidate();
         },
         .gain => |x| {
             p.apply(.{ .set_gain = .{ .track = x.track, .gain = x.gain } }) catch |e| return s.refused(e);

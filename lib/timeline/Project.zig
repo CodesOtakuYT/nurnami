@@ -24,18 +24,30 @@ pub const Source = struct {
     has_audio: bool,
 };
 
-/// Where a video clip's picture sits in the canvas: centre offset (fractions of
-/// the canvas), scale (1: fitted to the canvas), rotation (degrees, clockwise,
-/// about the canvas centre), opacity.
+/// How a clip appears: where its picture sits in the canvas (centre offset in
+/// canvas fractions, scale — 1 is fitted —, rotation in degrees clockwise about
+/// the canvas centre, opacity), its look (brightness in stops, contrast,
+/// saturation, colour temperature), fades in / out (seconds: opacity, and gain
+/// for audio), and a cross-dissolve into the clip right after it on its track
+/// (seconds, centred on the cut; needs as much unused footage on both sides).
 pub const Transform = struct {
     x: f32 = 0,
     y: f32 = 0,
     scale: f32 = 1,
     rotation: f32 = 0,
     opacity: f32 = 1,
+    brightness: f32 = 0,
+    contrast: f32 = 1,
+    saturation: f32 = 1,
+    temperature: f32 = 0,
+    fade_in: f32 = 0,
+    fade_out: f32 = 0,
+    dissolve: f32 = 0,
 
     pub fn valid(t: Transform) bool {
-        return t.scale > 0.01 and t.scale <= 8 and t.opacity >= 0 and t.opacity <= 1 and @abs(t.x) <= 4 and @abs(t.y) <= 4 and @abs(t.rotation) <= 3600;
+        return t.scale > 0.01 and t.scale <= 8 and t.opacity >= 0 and t.opacity <= 1 and @abs(t.x) <= 4 and @abs(t.y) <= 4 and @abs(t.rotation) <= 3600 and
+            @abs(t.brightness) <= 4 and t.contrast >= 0 and t.contrast <= 4 and t.saturation >= 0 and t.saturation <= 4 and @abs(t.temperature) <= 1 and
+            t.fade_in >= 0 and t.fade_out >= 0 and t.dissolve >= 0 and t.fade_in <= 600 and t.fade_out <= 600 and t.dissolve <= 30;
     }
 };
 

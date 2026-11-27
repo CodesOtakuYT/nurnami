@@ -275,6 +275,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     const d = fa.create(Draw) catch return r;
     var clips: std.ArrayList(Draw.Clip) = .empty;
     var tiles: std.ArrayList(Draw.Tile) = .empty;
+    var lines: std.ArrayList(Draw.Line) = .empty;
 
     var top: f32 = o.ruler_h;
     var lanes: std.ArrayList(Draw.Lane) = .empty;
@@ -292,6 +293,22 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                 else => false,
             };
             clips.append(fa, .{ .x0 = x0, .x1 = x1, .y = top, .h = h, .video = tr.kind == .video, .selected = s.isSelected(c.id), .dim = dragged }) catch {};
+            // Fade ramps and a dissolve into the next clip (a bow-tie across the cut).
+            const xf = s.shownTransform(c);
+            const fpx = struct {
+                fn f(sec: f32, nspp_: f64) f32 {
+                    return @floatCast(@as(f64, sec) * 1e9 / nspp_);
+                }
+            }.f;
+            const y0 = top + 4;
+            const y1 = top + h - 5;
+            if (xf.fade_in > 0) lines.append(fa, .{ .a = .{ x0, y1 }, .b = .{ x0 + fpx(xf.fade_in, nspp), y0 } }) catch {};
+            if (xf.fade_out > 0) lines.append(fa, .{ .a = .{ x1 - fpx(xf.fade_out, nspp), y0 }, .b = .{ x1, y1 } }) catch {};
+            if (xf.dissolve > 0) {
+                const hw = fpx(xf.dissolve / 2, nspp);
+                lines.append(fa, .{ .a = .{ x1 - hw, y0 }, .b = .{ x1 + hw, y1 } }) catch {};
+                lines.append(fa, .{ .a = .{ x1 - hw, y1 }, .b = .{ x1 + hw, y0 } }) catch {};
+            }
             if (tr.kind == .audio and s.waves.items[c.source] != null) {
                 // The visible part's waveform, drawn on the GPU at its pixel size.
                 const vx0 = @max(x0 + 2, 0);
@@ -335,6 +352,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     d.* = .{
         .clips = clips.items,
         .tiles = tiles.items,
+        .lines = lines.items,
         .lanes = lanes.items,
         .ghost = ghost_draw,
         .ruler_h = o.ruler_h,
@@ -407,10 +425,12 @@ const Draw = struct {
     const Clip = struct { x0: f32, x1: f32, y: f32, h: f32, video: bool, selected: bool, dim: bool };
     const Tile = struct { x: f32, y: f32, w: f32, h: f32, texture: u32, u1: f32, v1: f32, dim: bool };
     const Lane = struct { y: f32, h: f32, video: bool, muted: bool };
+    const Line = struct { a: [2]f32, b: [2]f32 };
 
 
     clips: []const Clip = &.{},
     tiles: []const Tile = &.{},
+    lines: []const Line = &.{},
     lanes: []const Lane = &.{},
     ghost: ?struct { x0: f32, x1: f32, y: f32, h: f32 } = null,
     ruler_h: f32 = 0,
@@ -450,6 +470,7 @@ const Draw = struct {
             p.rect(cr, if (c.dim) .{ col[0], col[1], col[2], 0.35 } else col, 5);
         }
         for (d.tiles) |tl| p.image(.{ .x = r.x + tl.x, .y = r.y + tl.y, .w = tl.w, .h = tl.h }, tl.texture, .{ 0, 0, tl.u1, tl.v1 }, 0);
+        for (d.lines) |l| p.line(r.x + l.a[0], r.y + l.a[1], r.x + l.b[0], r.y + l.b[1], 2, .{ 1, 1, 1, 0.85 });
         if (d.ghost) |g| {
             const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 2, .w = @max(2, g.x1 - g.x0), .h = g.h - 5 };
             p.rect(.{ .x = gr.x - 2, .y = gr.y - 2, .w = gr.w + 4, .h = gr.h + 4 }, .{ 1, 1, 1, 0.9 }, 6);
