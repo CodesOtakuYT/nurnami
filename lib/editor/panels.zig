@@ -166,7 +166,33 @@ fn programBar(u: *Ui, a: *App) void {
     if (w.iconButton(u, icons.@"chevron-right", tip(o, "Frame forward (→ or .)")).clicked) a.act(.{ .frame_step = 1 });
     u.spacer(M.init().weighted(1));
     const head = if (a.ui_state.drag) |f| @as(i64, @intFromFloat(f * @as(f32, @floatFromInt(p.duration())))) else s.playhead();
-    u.textf(.{}, .{ .face = .title }, "{f}", .{Time{ .ns = head }});
+    if (a.timecode_edit) |*te| {
+        // Typing a time: Enter goes there; Esc (or clicking away) leaves it.
+        const r = w.textField(u, M.init().width(170), &te.buf, "1:23.5");
+        te.frames += 1;
+        const esc = for (u.keys()) |key| {
+            if (key.keysym == 0xff1b) break true;
+        } else false;
+        if (esc or (te.frames > 2 and !r.interaction.focused and !r.submitted)) {
+            a.timecode_edit = null;
+        } else if (r.submitted) {
+            if (editor.timecode.parse(te.buf.text(), s.project.settings.fps, head)) |t| {
+                a.act(.{ .edit = .{ .seek = .{ .t = std.math.clamp(t, 0, @max(0, s.project.duration() - 1)) } } });
+                a.timecode_edit = null;
+            } else a.toastf(icons.@"circle-alert", "Not a time: try 1:23.5, 83.2 or 0:01:23:12", .{});
+        }
+    } else {
+        const tc = u.box(M.init().clickable().padding(.xy(6, 0)).rounded(6), .{});
+        u.textf(.{}, .{ .face = .title }, "{f}", .{Time{ .ns = head }});
+        tc.end();
+        if (tc.interaction.clicked) {
+            a.timecode_edit = .{};
+            var b: [32]u8 = undefined;
+            a.timecode_edit.?.buf.set(std.fmt.bufPrint(&b, "{f}", .{Time{ .ns = head }}) catch "");
+            a.timecode_edit.?.buf.cursor = a.timecode_edit.?.buf.len;
+            u.focusNextInput();
+        }
+    }
     u.textf(M.init().margin(.{ .left = 8 }), .{ .color = u.theme.colors.on_surface_dim }, "/ {f}", .{Time{ .ns = s.project.duration() }});
     u.spacer(M.init().weighted(1));
     if (w.iconButton(u, icons.maximize, tip(o, "Fit the frame (Shift+F) · Ctrl+wheel zooms; wheel, Shift+wheel or middle-drag pans")).clicked) p.fitView();
@@ -411,6 +437,7 @@ fn inspector(u: *Ui, a: *App) void {
     const pr = &s.project;
     const col = u.scrollColumn(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(10, 10)), .{ .spacing = 10 });
     defer col.end();
+    markerCard(u, a);
     const id = s.selected orelse {
         {
             const msg = u.box(M.init().fillMaxWidth().height(48), .{ .content_align = .{ .center, .center } });
@@ -499,6 +526,39 @@ const Slider = struct { label: []const u8, field: []const u8, lo: f32, hi: f32, 
 
 /// A card of transform sliders: shown live while dragged, one edit on release;
 /// `reset` adds a button setting them back to their defaults.
+/// The marker the playhead is on: its name, its colour, removing it.
+fn markerCard(u: *Ui, a: *App) void {
+    const s = &a.session;
+    const i = s.markerHere() orelse {
+        a.marker_name.index = null;
+        return;
+    };
+    const m = s.project.markers.items[i];
+    // The field follows the marker under the playhead.
+    if (a.marker_name.index != i) {
+        a.marker_name = .{ .index = i };
+        a.marker_name.buf.set(m.name());
+        a.marker_name.buf.cursor = a.marker_name.buf.len;
+    }
+    const card = section(u, "Marker");
+    defer card.end();
+    const r = w.textField(u, M.init().fillMaxWidth(), &a.marker_name.buf, "Name");
+    const typed = a.marker_name.buf.text();
+    if ((r.submitted or (!r.interaction.focused and !std.mem.eql(u8, typed, m.name()))) and typed.len > 0)
+        a.act(.{ .edit = .{ .set_marker = .{ .index = i, .label = typed, .color = m.color } } });
+    const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
+    defer row.end();
+    for (0..editor.ProjectSession.marker_colors) |ci| {
+        const c: u8 = @intCast(ci);
+        const sw = u.box(M.init().size(22, 22).rounded(11).clickable().background(editor.tracks.markerColor(c)), .{ .content_align = .{ .center, .center } });
+        if (c == m.color) _ = u.icon(.{}, icons.check, 14, .{ 0.05, 0.05, 0.05, 1 });
+        sw.end();
+        if (sw.interaction.clicked) a.act(.{ .edit = .{ .set_marker = .{ .index = i, .label = m.name(), .color = c } } });
+    }
+    u.spacer(M.init().weighted(1));
+    if (w.iconButton(u, icons.trash, .{ .size = 28, .icon_size = 15, .tooltip = "Remove this marker (M)" }).clicked) a.act(.{ .edit = .toggle_marker });
+}
+
 fn sliders(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip, title: []const u8, key0: usize, comptime list: []const Slider, comptime reset: bool) void {
     const s = &a.session;
     const card = section(u, title);
@@ -953,6 +1013,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         'a', 'A' => if (rep) null else .{ .edit = .select_all },
         'z' => .{ .edit = .undo },
         'Z' => .{ .edit = .redo }, // Ctrl+Shift+Z
+        'M' => .{ .edit = .{ .jump_marker = -1 } }, // Ctrl+Shift+M: previous marker
         'y', 'Y' => .{ .edit = .redo },
         '=', '+' => .{ .zoom = 1.5 },
         '-', '_' => .{ .zoom = 1.0 / 1.5 },
@@ -978,6 +1039,8 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         'F' => if (rep) null else .fit_view, // Shift+F
         't' => if (rep) null else .{ .edit = .{ .add_text = "Title" } },
         'K' => if (rep) null else .{ .edit = .{ .toggle_key = null } }, // Shift+K
+        'm' => if (rep) null else .{ .edit = .toggle_marker }, // a marker here (or off)
+        'M' => .{ .edit = .{ .jump_marker = 1 } }, // Shift+M: next marker
         '[' => .{ .edit = .{ .jump_key = -1 } },
         ']' => .{ .edit = .{ .jump_key = 1 } },
         'b' => if (rep) null else .{ .edit = .split },

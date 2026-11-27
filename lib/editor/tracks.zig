@@ -204,7 +204,8 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
 
     const px = it.pointer[0];
     const py = it.pointer[1];
-    const t_ptr = tOf(view, px);
+    // Scrubbing near a marker (a few pixels) lands on it.
+    const t_ptr = snapToMarker(p, view, tOf(view, px));
     // Snap a time to the playhead or a clip edge (other than `except`) within reach.
     const Snap = struct {
         fn to(pr: *const Project, v: *const View, t: i64, hd: i64, except: Project.ClipId, reach: f32) i64 {
@@ -400,6 +401,11 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         .clips = clips.items,
         .tiles = tiles.items,
         .lines = lines.items,
+        .markers = blk: {
+            var ms: std.ArrayList(Draw.Mark) = .empty;
+            for (s.project.markers.slice()) |mk| ms.append(fa, .{ .x = xOf(view, mk.t), .color = markerColor(mk.color) }) catch {};
+            break :blk ms.items;
+        },
         .camera_keys = blk: {
             var xs: std.ArrayList(f32) = .empty;
             for (s.project.camera.keys.slice()) |key| xs.append(fa, @floatCast(@as(f64, @floatFromInt(key.t - view.start)) / nspp)) catch {};
@@ -436,6 +442,15 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             top2 += h;
         }
     }
+    // Marker names, beside their flags on the ruler.
+    for (p.markers.slice(), 0..) |mk, k| {
+        const x = xOf(view, mk.t);
+        if (x < -100 or x > width) continue;
+        u.key(30000 + k);
+        const lb = u.box(M.init().floatingOver().offsetBy(x + 6, o.ruler_h - 15).padding(.xy(4, 0)).rounded(3).background(.{ 0, 0, 0, 0.6 }), .{});
+        _ = u.text(.{}, mk.name(), .{ .face = .label, .size = 11, .color = markerColor(mk.color) });
+        lb.end();
+    }
     // Time labels along the ruler, at each tick.
     {
         var t = view.start - @mod(view.start, d.tick_ns);
@@ -454,6 +469,30 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         }
     }
     return r;
+}
+
+/// The marker palette (Project.Marker.color indexes it).
+pub fn markerColor(i: u8) [4]f32 {
+    const palette = [ProjectSession.marker_colors][4]f32{
+        .{ 0.98, 0.56, 0.12, 1 }, // orange
+        .{ 0.40, 0.75, 1.00, 1 }, // blue
+        .{ 0.45, 0.85, 0.45, 1 }, // green
+        .{ 0.95, 0.40, 0.55, 1 }, // pink
+        .{ 0.95, 0.85, 0.30, 1 }, // yellow
+        .{ 0.70, 0.55, 0.95, 1 }, // violet
+    };
+    return palette[i % palette.len];
+}
+
+/// `t`, or a marker's time when one is within a few pixels of it.
+fn snapToMarker(p: *const Project, view: *const View, t: i64) i64 {
+    const at = struct {
+        fn f(v: *const View, x: i64) f64 {
+            return @as(f64, @floatFromInt(x - v.start)) / v.ns_per_px;
+        }
+    }.f;
+    for (p.markers.slice()) |mk| if (@abs(at(view, mk.t) - at(view, t)) <= 6) return mk.t;
+    return t;
 }
 
 /// A ruler label: m:ss, or m:ss.mmm when ticks are under a second apart.
@@ -478,6 +517,7 @@ const Draw = struct {
     const Tile = struct { x: f32, y: f32, w: f32, h: f32, texture: u32, u1: f32, v1: f32, dim: bool };
     const Lane = struct { y: f32, h: f32, video: bool, muted: bool };
     const Line = struct { a: [2]f32, b: [2]f32, key: bool = false };
+    const Mark = struct { x: f32, color: [4]f32 };
 
 
     clips: []const Clip = &.{},
@@ -485,6 +525,8 @@ const Draw = struct {
     lines: []const Line = &.{},
     /// The camera's keyframes on the ruler (x).
     camera_keys: []const f32 = &.{},
+    /// The markers (x, colour): a flag on the ruler, a faint line down the tracks.
+    markers: []const Mark = &.{},
     lanes: []const Lane = &.{},
     ghost: ?struct { x0: f32, x1: f32, y: f32, h: f32 } = null,
     ruler_h: f32 = 0,
@@ -531,6 +573,13 @@ const Draw = struct {
             p.line(cx, cy - 4, cx + 4, cy, 2, .{ 0.4, 0.75, 1, 1 });
             p.line(cx + 4, cy, cx, cy + 4, 2, .{ 0.4, 0.75, 1, 1 });
             p.line(cx, cy + 4, cx - 4, cy, 2, .{ 0.4, 0.75, 1, 1 });
+        }
+        for (d.markers) |mk| {
+            const mx = r.x + mk.x;
+            if (mx < r.x - 8 or mx > r.x + r.w + 8) continue;
+            p.rect(.{ .x = mx, .y = r.y + d.ruler_h, .w = 1, .h = r.h - d.ruler_h }, .{ mk.color[0], mk.color[1], mk.color[2], 0.35 }, 0);
+            p.rect(.{ .x = mx - 1, .y = r.y + 2, .w = 2, .h = d.ruler_h - 4 }, mk.color, 0);
+            p.rect(.{ .x = mx, .y = r.y + 2, .w = 8, .h = 7 }, mk.color, 1);
         }
         for (d.lines) |l| p.line(r.x + l.a[0], r.y + l.a[1], r.x + l.b[0], r.y + l.b[1], if (l.key) 2.5 else 2, if (l.key) .{ 0.98, 0.75, 0.2, 1 } else .{ 1, 1, 1, 0.85 });
         if (d.ghost) |g| {

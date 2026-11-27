@@ -93,6 +93,10 @@ camera: ?*editor.CameraRecorder = null,
 /// A title's words being edited in place (double-click on it in the program
 /// monitor): applied on Enter or when the field loses focus, dropped on Esc.
 title_edit: ?struct { clip: u64, buf: lui.widgets.TextBuffer = .{}, frames: u32 = 0 } = null,
+/// The name of the marker under the playhead, as typed in the inspector.
+marker_name: struct { index: ?usize = null, buf: lui.widgets.TextBuffer = .{} } = .{},
+/// The program monitor's timecode being typed (click it): Enter goes there.
+timecode_edit: ?struct { buf: lui.widgets.TextBuffer = .{}, frames: u32 = 0 } = null,
 view: editor.tracks.View = .{},
 ui_state: panels.State = .{},
 loop: bool = false,

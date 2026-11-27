@@ -71,6 +71,12 @@ pub const Op = union(enum) {
     toggle_key: ?Project.ClipId,
     /// How the clip's key `index` goes on to the next.
     key_ease: struct { clip: Project.ClipId, index: usize, ease: Project.Ease },
+    /// A marker at the playhead (or, on one already, removed).
+    toggle_marker,
+    /// The playhead to the previous / next marker.
+    jump_marker: i32,
+    /// A marker's name and colour (by its index).
+    set_marker: struct { index: usize, label: []const u8, color: u8 },
     /// The playhead to the selected clip's previous / next keyframe.
     jump_key: i32,
     /// The canvas and frame rate (one undo step; a new canvas remakes the player).
@@ -410,6 +416,13 @@ pub fn xfAt(s: *const ProjectSession, c: Project.Clip, t: i64) Project.Transform
 
 /// Keys within half a frame (60 fps) are the same key.
 pub const key_tol: i64 = std.time.ns_per_s / 120;
+/// How many marker colours there are (the interface's palette).
+pub const marker_colors = 6;
+
+/// The marker the playhead is on (within half a frame), if any.
+pub fn markerHere(s: *const ProjectSession) ?usize {
+    return s.project.markers.find(s.playhead(), @divTrunc(s.frameNs(), 2));
+}
 
 /// The selected clip's key index at the playhead, if any.
 pub fn keyHere(s: *const ProjectSession, c: Project.Clip) ?usize {
@@ -1111,6 +1124,29 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             } else cam.xf = xf;
             p.apply(.{ .set_camera = cam }) catch |e| return s.refused(e);
             s.player.invalidate();
+        },
+        .toggle_marker => {
+            var ms = p.markers;
+            const tol = @divTrunc(s.frameNs(), 2);
+            if (ms.find(head, tol)) |i| ms.remove(i) else {
+                var name: [16]u8 = undefined;
+                const label = std.fmt.bufPrint(&name, "Marker {d}", .{ms.n + 1}) catch "Marker";
+                if (!ms.put(Project.Marker.named(head, label, @intCast(ms.n % marker_colors)), tol)) return s.sayf(.refused, "At most {d} markers", .{Project.Markers.max});
+            }
+            p.apply(.{ .set_markers = ms }) catch |e| return s.refused(e);
+        },
+        .jump_marker => |dir| {
+            const tol = @divTrunc(s.frameNs(), 2);
+            const m = p.markers.next(if (dir > 0) head + tol else head - tol, dir) orelse return s.sayf(.nothing, "No marker {s}", .{if (dir > 0) "after" else "before"});
+            try s.player.seek(m.t, .exact);
+        },
+        .set_marker => |x| {
+            if (x.index >= p.markers.n) return;
+            var ms = p.markers;
+            const t = ms.items[x.index].t;
+            ms.items[x.index] = Project.Marker.named(t, x.label, x.color);
+            if (std.meta.eql(ms.items[x.index], p.markers.items[x.index])) return;
+            p.apply(.{ .set_markers = ms }) catch |e| return s.refused(e);
         },
         .toggle_camera_key => {
             var cam = p.camera;
