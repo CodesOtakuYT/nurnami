@@ -165,7 +165,7 @@ pub fn addOutput(s: *Sound, o: OutputOptions, playing: bool) !*Out {
     errdefer rt.gpa.destroy(out);
     out.* = .{ .stream = undefined };
     // 0.5 s of queued audio ahead of the device.
-    try out.stream.init(rt.gpa, try rt.pipewireSession(), .{ .name = "nurnami", .ring_frames = 24000, .latency_frames = o.latency_frames, .target = o.target });
+    try out.stream.init(rt.gpa, try rt.audioBackend(), .{ .name = "nurnami", .ring_frames = 24000, .latency_frames = o.latency_frames, .target = o.target });
     errdefer out.stream.deinit();
     out.taken = s.chunk.len / out.stream.format.channels;
     if (playing) out.stream.start();
@@ -212,6 +212,7 @@ pub fn restart(s: *Sound, at: i64) !void {
     for (s.outs.items) |o| o.reset();
     s.chunk = &.{};
     s.done = false;
+    for (s.outs.items) |o| o.stream.finished = false;
     // A fresh stretcher: the old one holds audio from before `at`.
     if (s.tempo) |t| t.deinit();
     s.tempo = null;
@@ -263,6 +264,11 @@ fn decodeTrimmed(s: *Sound) !?media.AudioDecoder.Chunk {
     };
 }
 
+/// Run the outputs' virtual devices (headless; see audio.Stream.pump).
+pub fn pump(s: *Sound) void {
+    for (s.outs.items) |o| o.stream.pump();
+}
+
 /// Decode and distribute: a chunk goes to every output; the next is decoded once all
 /// have taken it (so the slowest output's ring paces decoding).
 pub fn fill(s: *Sound) !void {
@@ -274,6 +280,8 @@ pub fn fill(s: *Sound) !void {
         if (!all) return;
         const c = try s.nextChunk() orelse {
             s.done = true;
+            // Nothing more comes: once played out, time goes on in silence.
+            for (s.outs.items) |o| o.stream.finished = true;
             return;
         };
         s.chunk = c.samples;

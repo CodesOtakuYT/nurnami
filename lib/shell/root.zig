@@ -129,7 +129,7 @@ pub fn Shell(comptime Panel: type) type {
 
         pub fn setTitle(s: *Self, t: []const u8) void {
             const z = std.fmt.bufPrintSentinel(&s.title_buf, "{s}", .{t}, 0) catch return;
-            s.win.wl_window.setTitle(z);
+            s.win.setTitle(z);
         }
 
         /// A message shown for a moment at the top.

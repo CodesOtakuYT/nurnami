@@ -27,7 +27,7 @@ test "play a tone; the stream clock advances in real time" {
     const core = try ctx.connect();
     defer core.disconnect();
     var s: Stream = undefined;
-    try s.init(gpa, core, .{ .name = "nurnami test tone", .ring_frames = 48000, .latency_frames = 512 });
+    try s.init(gpa, .{ .pipewire = core }, .{ .name = "nurnami test tone", .ring_frames = 48000, .latency_frames = 512 });
     defer s.deinit();
     s.start();
 

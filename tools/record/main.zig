@@ -129,7 +129,7 @@ const Recorder = struct {
         if (r.o.audio != .none) {
             r.session_core = try r.pw.connect();
             r.sound = undefined;
-            try r.sound.?.init(r.gpa, r.session_core.?, .{ .direction = .capture, .name = "nurnami record", .ring_frames = 48000, .monitor = r.o.audio == .desktop });
+            try r.sound.?.init(r.gpa, .{ .pipewire = r.session_core.? }, .{ .direction = .capture, .name = "nurnami record", .ring_frames = 48000, .monitor = r.o.audio == .desktop });
             r.sound.?.start();
         }
     }

@@ -59,7 +59,7 @@ pub fn main(init: std.process.Init) !u8 {
         file: [:0]const u8,
     };
     const args = rtm.sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return rtm.sys.cli.exitCode();
-    const rt = try rtm.Runtime.create(gpa);
+    const rt = try rtm.Runtime.create(gpa, .wayland);
     defer rt.destroy();
     const dev = rt.preferredDevice();
 
@@ -97,7 +97,7 @@ pub fn main(init: std.process.Init) !u8 {
     const win = try rtm.Window.create(rt, "nurnami-wall", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.06, 0.06, 0.07, 1 } } });
     defer win.destroy(); // destroys every view, label, stream and the player
     win.root.layout = root;
-    win.wl_window.setTitle("nurnami-wall — one stream, many outputs; many streams");
+    win.setTitle("nurnami-wall — one stream, many outputs; many streams");
 
     const Label = struct {
         fn add(l: *Labels, parent: *rtm.Layer, in: flex.Node, s: []const u8) !void {

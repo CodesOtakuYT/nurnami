@@ -113,6 +113,8 @@ ready: sys.Spsc(Ready, 16) = .{},
 free: sys.Spsc(Free, 16) = .{},
 /// Consumer wakeup (frames ready) — the consumer watches it on its loop.
 ready_ev: sys.EventFd,
+/// The decode thread's share of virtual time's busy count.
+busy: sys.time.Busy = .{},
 /// Thread wakeup (slots freed, seek, stop) — the thread waits on it.
 wake_ev: sys.EventFd,
 stop: std.atomic.Value(bool) = .init(false),
@@ -203,6 +205,9 @@ pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converte
     s.rec = try gpu.Recorder.init(s.ctx, s.gpa, s.ctx.main);
     // The slots in use start free.
     for (0..s.ring) |i| _ = s.free.push(.{ .slot = @intCast(i), .after = 0 });
+    // Virtual time waits for the thread while it decodes (not while it sleeps).
+    s.wake_ev.worker = &s.busy;
+    s.busy.start();
     s.thread = try sys.thread.spawn("decode", run, .{s});
     return s;
 }
@@ -280,6 +285,7 @@ pub fn timeline(s: *const VideoSource) *const gpu.Timeline {
 }
 
 fn run(s: *VideoSource) void {
+    defer s.busy.stop();
     s.loop() catch |e| {
         log.err("decode thread: {t}", .{e});
         s.failed.store(true, .release);

@@ -23,6 +23,8 @@ armed: bool = false,
 signaled: bool = false,
 watching: ?*Loop = null,
 once: ?*const fn (*EventFd) void = null,
+/// A worker thread `wait`s on this: its busy share for virtual time.
+worker: ?*@import("time.zig").Busy = null,
 
 pub fn init() !EventFd {
     const r = linux.eventfd(0, linux.EFD.CLOEXEC);
@@ -37,6 +39,7 @@ pub fn deinit(self: *EventFd) void {
 }
 
 pub fn poke(self: *const EventFd) void {
+    if (self.worker) |b| b.wake();
     const one: u64 = 1;
     _ = linux.write(self.fd, std.mem.asBytes(&one), 8);
 }
@@ -61,7 +64,9 @@ pub fn arm(self: *EventFd, loop: *Loop, cb: *const fn (*EventFd) void) void {
 pub fn wait(self: *EventFd, loop: *Loop) void {
     self.signaled = false;
     self.queue(loop);
+    if (self.worker) |b| b.sleep();
     while (!self.signaled) loop.run(1);
+    if (self.worker) |b| b.woke();
 }
 
 fn queue(self: *EventFd, loop: *Loop) void {

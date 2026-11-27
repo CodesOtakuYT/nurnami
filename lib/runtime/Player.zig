@@ -422,6 +422,7 @@ fn clock(p: *Player) VideoStream.Clock {
 
 /// Per tick, before videos: advance the state machine, keep the audio fed.
 pub fn update(p: *Player) !void {
+    if (p.sound) |s| s.pump();
     if (p.comp) |c| c.update();
     switch (p.state) {
         // Landed — or every lane ran out with nothing to show there (an empty
@@ -469,6 +470,8 @@ fn to(p: *Player, s: State) void {
     if (s == .landing) {
         p.landing_since = sys.time.monotonicNs();
         p.stale_drawn = p.view.last_drawn;
+        // The deadline is a moment to act on: the loop comes back for it.
+        p.rt.loop.wakeAt(p.landing_since + land_deadline_ns + 1);
     }
     defer p.publish();
     log.debug("{t} → {t} (position {d} ms)", .{ p.state, s, @divTrunc(p.position(), std.time.ns_per_ms) });
@@ -544,6 +547,8 @@ fn publish(p: *Player) void {
         .playing => {
             st.phase = .playing;
             st.playhead = std.math.clamp(p.fileTime(p.mediaPosition()), 0, dur);
+            // The end is a moment to act on: the loop comes back for it.
+            if (!p.looping and st.playhead < dur) p.rt.loop.wakeAt(sys.time.monotonicNs() + (dur - st.playhead) + 1);
         },
     }
     if (p.state != .landing) if (p.view.last_drawn) |t| {

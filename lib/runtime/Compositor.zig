@@ -112,7 +112,7 @@ pub fn invalidate(c: *Compositor) void {
 
 /// Output pixels per logical unit (the surface's scale).
 fn scale(c: *const Compositor) f32 {
-    return @as(f32, @floatFromInt(c.layer.surface.scale120)) / 120.0;
+    return @as(f32, @floatFromInt(c.layer.surface.scale120())) / 120.0;
 }
 
 /// The output's size in pixels.

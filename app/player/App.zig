@@ -283,7 +283,7 @@ fn openPlayer(a: *App, path: [:0]const u8) !*rtm.Player {
     p.setLooping(a.loop) catch {};
     const title = try std.fmt.allocPrintSentinel(a.rt.gpa, "{s} — nurnami-play", .{std.fs.path.basename(path)}, 0);
     defer a.rt.gpa.free(title);
-    a.win.wl_window.setTitle(title);
+    a.win.setTitle(title);
     // Resume where this file was left (unless near its start or end).
     if (a.resume_store.get(path)) |at| {
         p.seek(at, .exact) catch |e| log.err("resume: {t}", .{e});
@@ -447,13 +447,13 @@ fn actOrFail(a: *App, action: Action) !void {
         },
         .toggle_fullscreen => {
             a.fullscreen = !a.fullscreen;
-            a.win.wl_window.setFullscreen(a.fullscreen);
+            a.win.setFullscreen(a.fullscreen);
         },
         .exit_fullscreen => if (a.menu != null) {
             a.menu = null;
         } else if (a.fullscreen) {
             a.fullscreen = false;
-            a.win.wl_window.setFullscreen(false);
+            a.win.setFullscreen(false);
         },
         .speed_step => |d| {
             try p.setUnclocked(false);

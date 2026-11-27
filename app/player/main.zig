@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !u8 {
         speed: f32 = 1,
     };
     const args = sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return sys.cli.exitCode();
-    const rt = try rtm.Runtime.create(init.gpa);
+    const rt = try rtm.Runtime.create(init.gpa, .wayland);
     defer rt.destroy();
 
     var a: App = undefined;

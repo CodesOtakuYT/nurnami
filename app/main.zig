@@ -96,7 +96,7 @@ const App = struct {
         Text.line(&t, "nurnami", .{});
         Text.line(&t, "frame {d} · scale {d:.2}", .{ a.frames, k });
         if (a.win.root.presented()) |p| Text.line(&t, "refresh {d:.2} ms", .{@as(f32, @floatFromInt(p.refresh_ns)) / 1e6});
-        Text.line(&t, "devices {d} · outputs {d}", .{ a.rt.devices.len, a.rt.display.outputs.items.len });
+        Text.line(&t, "devices {d} · outputs {d}", .{ a.rt.devices.len, a.rt.platform.outputCount() });
         t.color = .{ 0.55, 0.65, 0.75, 1 };
         Text.line(&t, "drag panel · Space restack · H hide", .{});
         Text.line(&t, "S sync/desync · Esc quit", .{});
@@ -183,7 +183,7 @@ pub const std_options = rtm.sys.log.options;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
-    const rt = try rtm.Runtime.create(gpa);
+    const rt = try rtm.Runtime.create(gpa, .wayland);
     defer rt.destroy();
     const Args = struct {
         pub const about = "nurnami — runtime demo; with a file: play it and print playback statistics";

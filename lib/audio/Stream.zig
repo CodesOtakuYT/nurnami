@@ -24,6 +24,19 @@ const std = @import("std");
 const log = std.log.scoped(.audio);
 const c = @import("c");
 const pipewire = @import("pipewire");
+const sys = @import("sys");
+
+/// Where a stream goes: PipeWire, or a virtual device (headless platform) that
+/// plays the ring out at the stream rate on the monotonic clock, silently.
+pub const Backend = union(enum) {
+    pipewire: pipewire.Core,
+    /// Plays on this loop's time: wakes it for each period while playing, as a
+    /// sound card's interrupts would.
+    virtual: *sys.Loop,
+};
+
+/// The virtual device's period.
+const virtual_period_ns = 10 * std.time.ns_per_ms;
 
 pub const Format = struct { rate: u32 = 48000, channels: u32 = 2 };
 
@@ -44,7 +57,11 @@ pub const Options = struct {
     monitor: bool = false,
 };
 
-stream: *c.struct_pw_stream,
+sink: union(enum) {
+    pipewire: *c.struct_pw_stream,
+    /// Playing since `last_ns` (null: paused).
+    virtual: struct { loop: *sys.Loop, last_ns: ?i64 = null },
+},
 direction: Direction,
 /// Capture: ring frame `frame` was captured at monotonic `ns` (latest buffer).
 captured: ?struct { frame: u64, ns: i64 } = null,
@@ -63,6 +80,9 @@ underrun_frames: u64 = 0,
 /// Clock line: ring frame `frame` is heard at monotonic `ns` (slope = stream rate).
 ref: ?struct { frame: u64, ns: i64 } = null,
 streaming: bool = false,
+/// No more audio will be pushed (the source ended): once the ring has played
+/// out, the clock goes on (silence is time) instead of holding.
+finished: bool = false,
 /// Linear gain applied in `process` (volume; applies within the device delay).
 gain: f32 = 1,
 /// The node is linked to a sink (mpv's signal: the Latency param arrives). Before
@@ -78,8 +98,24 @@ const events: c.struct_pw_stream_events = .{
 };
 
 /// In place: the stream listener points into `self`. Connects inactive: `start`.
-pub fn init(self: *Stream, gpa: std.mem.Allocator, core: pipewire.Core, o: Options) !void {
+pub fn init(self: *Stream, gpa: std.mem.Allocator, backend: Backend, o: Options) !void {
     const format = o.format;
+    const core = switch (backend) {
+        .pipewire => |x| x,
+        .virtual => |loop| {
+            std.debug.assert(o.direction == .playback);
+            self.* = .{
+                .sink = .{ .virtual = .{ .loop = loop } },
+                .direction = .playback,
+                .format = format,
+                .ring = try gpa.alloc(f32, @as(usize, o.ring_frames) * format.channels),
+                .gpa = gpa,
+                .streaming = true,
+                .linked = true,
+            };
+            return;
+        },
+    };
     var lat_buf: [32]u8 = undefined;
     const lat = try std.fmt.bufPrintSentinel(&lat_buf, "{d}/{d}", .{ o.latency_frames, format.rate }, 0);
     const props = c.pw_properties_new(
@@ -103,7 +139,7 @@ pub fn init(self: *Stream, gpa: std.mem.Allocator, core: pipewire.Core, o: Optio
     if (o.monitor) _ = c.pw_properties_set(props, c.PW_KEY_STREAM_CAPTURE_SINK, "true");
     const s = c.pw_stream_new(core.core, o.name, props) orelse return error.PipeWire;
     self.* = .{
-        .stream = s,
+        .sink = .{ .pipewire = s },
         .direction = o.direction,
         .format = format,
         .ring = try gpa.alloc(f32, @as(usize, o.ring_frames) * format.channels),
@@ -131,27 +167,74 @@ pub fn init(self: *Stream, gpa: std.mem.Allocator, core: pipewire.Core, o: Optio
 }
 
 pub fn deinit(self: *Stream) void {
-    c.pw_stream_destroy(self.stream);
+    switch (self.sink) {
+        .pipewire => |s| c.pw_stream_destroy(s),
+        .virtual => {},
+    }
     self.gpa.free(self.ring);
 }
 
 /// Begin / resume playback (streams connect inactive so callers can preroll).
 pub fn start(self: *Stream) void {
-    _ = c.pw_stream_set_active(self.stream, true);
+    switch (self.sink) {
+        .pipewire => |s| _ = c.pw_stream_set_active(s, true),
+        .virtual => |*v| if (v.last_ns == null) {
+            v.last_ns = sys.time.monotonicNs();
+            v.loop.wakeAt(v.last_ns.? + virtual_period_ns);
+        },
+    }
 }
 
 /// Stop pulling (pause). What PipeWire already has still plays out.
 pub fn pause(self: *Stream) void {
-    _ = c.pw_stream_set_active(self.stream, false);
+    switch (self.sink) {
+        .pipewire => |s| _ = c.pw_stream_set_active(s, false),
+        .virtual => |*v| {
+            self.playVirtual();
+            v.last_ns = null;
+        },
+    }
     self.ref = null; // re-measured when it plays again
 }
 
 /// Seek: drop everything queued — ours and PipeWire's (no stale audio plays on) —
 /// and restart the clock reference with the next audio.
 pub fn clear(self: *Stream) void {
-    _ = c.pw_stream_flush(self.stream, false);
+    switch (self.sink) {
+        .pipewire => |s| _ = c.pw_stream_flush(s, false),
+        .virtual => |*v| if (v.last_ns != null) {
+            v.last_ns = sys.time.monotonicNs();
+        },
+    }
     self.read = self.write;
     self.ref = null;
+    self.finished = false;
+}
+
+/// The virtual device's interrupt: the runtime calls it every loop iteration
+/// (PipeWire's device runs on its own); no-op for PipeWire.
+pub fn pump(self: *Stream) void {
+    if (self.sink == .virtual) self.playVirtual();
+}
+
+/// The virtual device: everything due since the last call is played (the ring
+/// frames as they come, silence when it runs dry), and the clock line set by it.
+fn playVirtual(self: *Stream) void {
+    const v = &self.sink.virtual;
+    const last = v.last_ns orelse return;
+    const now = sys.time.monotonicNs();
+    // The next period (the loop comes back to play it).
+    v.loop.wakeAt(now + virtual_period_ns);
+    const due: u64 = @intCast(@divTrunc((now - last) * @as(i64, self.format.rate), std.time.ns_per_s));
+    if (due == 0) return;
+    v.last_ns = last + @as(i64, @intCast(@divTrunc(due * std.time.ns_per_s, self.format.rate)));
+    const take = @min(due, self.write - self.read);
+    // Frame `read` started playing at `last` (if there was one to play).
+    if (take > 0) self.track(self.read, last);
+    if (take < due) self.ref = null; // ran dry: re-measured with the next audio
+    self.read += take;
+    self.underrun_frames += due - take;
+    self.handed += due;
 }
 
 pub fn capacity(self: *const Stream) u64 {
@@ -159,12 +242,14 @@ pub fn capacity(self: *const Stream) u64 {
 }
 
 /// Frames that can be written now.
-pub fn space(self: *const Stream) u64 {
+pub fn space(self: *Stream) u64 {
+    if (self.sink == .virtual) self.playVirtual();
     return self.capacity() - (self.write - self.read);
 }
 
 /// Queue interleaved frames; returns how many frames were taken.
 pub fn push(self: *Stream, samples: []const f32) u64 {
+    if (self.sink == .virtual) self.playVirtual();
     const ch = self.format.channels;
     const n = @min(samples.len / ch, self.space());
     const cap = self.capacity();
@@ -188,7 +273,10 @@ pub const Clock = struct {
 pub fn clockAt(self: *const Stream, t: i64) ?Clock {
     const r = self.ref orelse return null;
     const ahead = @divTrunc((t - r.ns) * @as(i64, self.format.rate), std.time.ns_per_s);
-    const heard = @min(@as(i64, @intCast(r.frame)) + ahead, @as(i64, @intCast(self.read)));
+    // The virtual device plays the ring out between calls: up to `write`.
+    const played = if (self.sink == .virtual) self.write else self.read;
+    const line = @as(i64, @intCast(r.frame)) + ahead;
+    const heard = if (self.finished) line else @min(line, @as(i64, @intCast(played)));
     if (heard < 0) return null;
     return .{ .now_ns = t, .heard = heard, .rate = self.format.rate };
 }
@@ -247,8 +335,8 @@ fn onProcess(data: ?*anyopaque) callconv(.c) void {
 /// Capture: PipeWire's frames into the ring, stamped with when they were captured
 /// (cycle time minus the device delay). A full ring drops the oldest frames.
 fn processCapture(self: *Stream) void {
-    const pwb = c.pw_stream_dequeue_buffer(self.stream) orelse return;
-    defer _ = c.pw_stream_queue_buffer(self.stream, pwb);
+    const pwb = c.pw_stream_dequeue_buffer(self.sink.pipewire) orelse return;
+    defer _ = c.pw_stream_queue_buffer(self.sink.pipewire, pwb);
     const d = &pwb.*.buffer.*.datas[0];
     const ch = self.format.channels;
     const stride = 4 * ch;
@@ -257,7 +345,7 @@ fn processCapture(self: *Stream) void {
     const in: [*]const f32 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(d.data.?)) + d.chunk.*.offset));
 
     var t: c.struct_pw_time = undefined;
-    _ = c.pw_stream_get_time_n(self.stream, &t, @sizeOf(c.struct_pw_time));
+    _ = c.pw_stream_get_time_n(self.sink.pipewire, &t, @sizeOf(c.struct_pw_time));
     const rate_num: i64 = if (t.rate.num == 0) 1 else t.rate.num;
     const rate_den: i64 = if (t.rate.denom == 0) self.format.rate else t.rate.denom;
     self.captured = .{ .frame = self.write, .ns = t.now - @divTrunc(t.delay * std.time.ns_per_s * rate_num, rate_den) };
@@ -292,7 +380,7 @@ pub fn pull(self: *Stream, out: []f32) struct { samples: []f32, at_ns: i64 } {
 }
 
 fn processPlayback(self: *Stream) void {
-    const pwb = c.pw_stream_dequeue_buffer(self.stream) orelse return;
+    const pwb = c.pw_stream_dequeue_buffer(self.sink.pipewire) orelse return;
     const spa = pwb.*.buffer;
     const d = &spa.*.datas[0];
     const ch = self.format.channels;
@@ -305,7 +393,7 @@ fn processPlayback(self: *Stream) void {
 
     // When will this buffer's first sample be heard? (mpv ao_pipewire's formula)
     var t: c.struct_pw_time = undefined;
-    _ = c.pw_stream_get_time_n(self.stream, &t, @sizeOf(c.struct_pw_time));
+    _ = c.pw_stream_get_time_n(self.sink.pipewire, &t, @sizeOf(c.struct_pw_time));
     const rate_num: i64 = if (t.rate.num == 0) 1 else t.rate.num;
     const rate_den: i64 = if (t.rate.denom == 0) self.format.rate else t.rate.denom;
     const ns = std.time.ns_per_s;
@@ -331,5 +419,5 @@ fn processPlayback(self: *Stream) void {
     d.chunk.*.offset = 0;
     d.chunk.*.stride = @intCast(stride);
     d.chunk.*.size = @intCast(frames * stride);
-    _ = c.pw_stream_queue_buffer(self.stream, pwb);
+    _ = c.pw_stream_queue_buffer(self.sink.pipewire, pwb);
 }

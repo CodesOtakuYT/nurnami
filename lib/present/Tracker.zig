@@ -32,11 +32,12 @@ pub fn committed(t: *Tracker, seq: ?u64, commit_ns: i64, tag: i64) void {
     t.pending_tail += 1;
 }
 
-/// Consume new feedback from `surface` (call once per tick).
-pub fn update(t: *Tracker, surface: *const wl.Surface) void {
-    if (surface.log_total > t.log_seen + wl.Surface.log_len) t.log_seen = surface.log_total - wl.Surface.log_len;
-    while (t.log_seen < surface.log_total) : (t.log_seen += 1) {
-        const ev = surface.log[t.log_seen % wl.Surface.log_len];
+/// Consume new feedback from a surface's feedback ring (`total` results so far;
+/// call once per tick).
+pub fn update(t: *Tracker, log: *const [wl.Surface.log_len]wl.Surface.Feedback, total: u64) void {
+    if (total > t.log_seen + wl.Surface.log_len) t.log_seen = total - wl.Surface.log_len;
+    while (t.log_seen < total) : (t.log_seen += 1) {
+        const ev = log[t.log_seen % wl.Surface.log_len];
         // Feedback arrives in commit order; skip pending commits it doesn't answer
         // (commits made by others without going through this tracker).
         while (t.pending_head < t.pending_tail and t.pending[t.pending_head % t.pending.len].seq < ev.seq) t.pending_head += 1;
@@ -74,7 +75,7 @@ test "matches feedback by sequence, ignoring foreign commits" {
     s.log[1] = .{ .seq = 2, .presented = pr };
     s.log[2] = .{ .seq = 3, .presented = null };
     s.log_total = 3;
-    t.update(&s);
+    t.update(&s.log, s.log_total);
     try std.testing.expectEqual(@as(u64, 1), t.presented);
     try std.testing.expectEqual(@as(u64, 1), t.discarded);
     try std.testing.expectEqual(@as(i64, 11), t.recent()[0].tag);

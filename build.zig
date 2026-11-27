@@ -85,10 +85,12 @@ const libs = [_]Lib{
     .{ .name = "timeline", .deps = &.{} },
     .{ .name = "fft", .deps = &.{"gpu"}, .shaders = &.{ "fft.comp", "fft_load.comp", "fft_spectrum.comp" } },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
+    // L3 — platform: the outside world (Wayland, or headless) behind one interface
+    .{ .name = "platform", .deps = &.{ "sys", "gpu", "wl", "present" } },
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
     .{ .name = "scene", .deps = &.{ "flex", "gpu", "geom" } },
     // L4 — runtime: orchestrates everything
-    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" } },
+    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "platform", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" } },
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
     // L6 — an app's window with panels, interface, toasts, drops (apps wire it).
     .{ .name = "shell", .deps = &.{ "runtime", "ui" } },
@@ -230,7 +232,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const test_step = b.step("test", "Headless tests: every non-GUI layer + the harness (no windows, no audio)");
-    const test_gui_step = b.step("test-gui", "Tests that open windows / play audio on the desktop (wl, present, audio, runtime)");
+    const test_gui_step = b.step("test-gui", "Tests that open windows / play audio on the desktop (wl, present, audio)");
     // Compile every test (GUI ones included) without running any: catches breakage in
     // suites that only run on request.
     const check_step = b.step("check", "Compile all tests and executables, run nothing");
@@ -298,7 +300,7 @@ pub fn build(b: *std.Build) void {
         m.addAnonymousImport("test_spinner_lottie", .{ .root_source_file = b.path("app/player/assets/spinner.json") });
         const t = b.addTest(.{ .name = l.name, .root_module = m });
         // Suites that open windows (compositor) or play audio run only on request.
-        const gui = comptime for ([_][]const u8{ "wl", "present", "audio", "runtime" }) |g| {
+        const gui = comptime for ([_][]const u8{ "wl", "present", "audio" }) |g| {
             if (std.mem.eql(u8, g, l.name)) break true;
         } else false;
         (if (gui) test_gui_step else test_step).dependOn(&b.addRunArtifact(t).step);

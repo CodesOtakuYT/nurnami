@@ -31,6 +31,20 @@ pub const Loop = struct {
     /// Earliest deadline requested since the last `run` (monotonic ns).
     wake_at: ?i64 = null,
     timers: [8]Timer = @splat(.{}),
+    /// This loop drives virtual time (the app's main loop; see time.monotonicNs).
+    drives_clock: bool = false,
+    /// Virtual time: the earliest deadline asked for (instead of a timeout).
+    virtual_deadline: ?i64 = null,
+    /// A short real timeout while workers are busy (virtual time).
+    glance: Op = .{ .callback = onGlance },
+    glance_pending: bool = false,
+    /// Real time virtual time has been held since (diagnostics).
+    held_since: i64 = 0,
+
+    fn onGlance(op: *Op, _: i32) void {
+        const self: *Loop = @fieldParentPtr("glance", op);
+        self.glance_pending = false;
+    }
 
     const Timer = struct {
         op: Op = .{ .callback = onTimer },
@@ -52,6 +66,10 @@ pub const Loop = struct {
     fn armWake(self: *Loop) void {
         const want = self.wake_at orelse return;
         self.wake_at = null;
+        if (self.drives_clock and time.isVirtual()) {
+            self.virtual_deadline = if (self.virtual_deadline) |d| @min(d, want) else want;
+            return;
+        }
         for (&self.timers) |*t| if (t.active and t.deadline <= want) return; // covered
         for (&self.timers) |*t| if (!t.active) {
             t.active = true;
@@ -62,6 +80,56 @@ pub const Loop = struct {
         };
         // All slots hold later deadlines that are still pending: rare; the earliest
         // pending one fires soon enough to re-plan.
+    }
+
+    /// Virtual time: dispatch what is ready; with nothing ready and no worker busy,
+    /// jump to the deadline (and return, as its timer would). Workers busy: wait
+    /// for real, briefly, and look again.
+    fn runVirtual(self: *Loop, min: u32) void {
+        _ = self.ring.submit() catch |e| std.debug.panic("io_uring submit: {t}", .{e});
+        while (true) {
+            if (self.held_since == 0) self.held_since = time.realNs();
+            if (time.realNs() - self.held_since > 2 * std.time.ns_per_s) {
+                self.held_since = time.realNs();
+                std.log.warn("virtual time held 2 s: {d} worker(s) busy, deadline {?d} (now {d})", .{ time.busyCount(), self.virtual_deadline, time.monotonicNs() });
+            }
+            if (self.dispatchReady() > 0 or min == 0) return;
+            if (self.virtual_deadline) |d| if (d <= time.monotonicNs()) {
+                self.virtual_deadline = null;
+                return;
+            };
+            if (time.anyBusy() or self.virtual_deadline == null) {
+                // Real work in flight (or nothing to jump to): wait for it, briefly.
+                if (!self.glance_pending) {
+                    self.glance_pending = true;
+                    self.timeout(&self.glance, 200 * std.time.ns_per_us);
+                }
+                _ = self.ring.submit_and_wait(1) catch |e| switch (e) {
+                    error.SignalInterrupt => {},
+                    else => std.debug.panic("io_uring submit: {t}", .{e}),
+                };
+                continue;
+            }
+            time.advanceTo(self.virtual_deadline.?);
+            self.held_since = 0;
+            self.virtual_deadline = null;
+            return;
+        }
+    }
+
+    /// Dispatch every ready completion; how many.
+    fn dispatchReady(self: *Loop) usize {
+        var cqes: [64]linux.io_uring_cqe = undefined;
+        var total: usize = 0;
+        while (true) {
+            const n = self.ring.copy_cqes(&cqes, 0) catch |e| std.debug.panic("io_uring cq: {t}", .{e});
+            for (cqes[0..n]) |cqe| {
+                const op: *Op = @ptrFromInt(cqe.user_data);
+                op.callback(op, cqe.res);
+            }
+            total += n;
+            if (n < cqes.len) return total;
+        }
     }
 
     pub fn init(entries: u16) Loop {
@@ -106,6 +174,7 @@ pub const Loop = struct {
     /// Submit pending SQEs, wait for at least `min` completions, dispatch all ready ones.
     pub fn run(self: *Loop, min: u32) void {
         self.armWake();
+        if (self.drives_clock and time.isVirtual()) return self.runVirtual(min);
         _ = self.ring.submit_and_wait(min) catch |e| switch (e) {
             error.SignalInterrupt => {},
             else => std.debug.panic("io_uring submit: {t}", .{e}),

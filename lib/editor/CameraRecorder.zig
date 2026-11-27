@@ -224,7 +224,7 @@ pub fn record(r: *CameraRecorder, path: []u8) !void {
     // The microphone (the session's default source).
     const mic = try gpa.create(audio.Stream);
     errdefer gpa.destroy(mic);
-    try mic.init(gpa, try r.rt.pipewireSession(), .{ .direction = .capture, .name = "nurnami camera mic", .ring_frames = 48000 });
+    try mic.init(gpa, .{ .pipewire = try r.rt.pipewireSession() }, .{ .direction = .capture, .name = "nurnami camera mic", .ring_frames = 48000 });
     errdefer mic.deinit();
     mic.start();
     const aenc = try media.AudioEncoder.open(.{ .global_header = global });

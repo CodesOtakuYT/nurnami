@@ -22,6 +22,7 @@ pub const sys = @import("sys");
 pub const gpu = @import("gpu");
 pub const wl = @import("wl");
 pub const present = @import("present");
+pub const platform = @import("platform");
 pub const scene = @import("scene");
 pub const text = @import("text");
 pub const media = @import("media");
@@ -39,7 +40,6 @@ pub const store = @import("store");
 pub const Document = store.Document;
 pub const Files = store.Files;
 const vk = gpu.vk;
-const c = wl.c;
 
 pub const Device = struct {
     ctx: gpu.Context,
@@ -91,7 +91,12 @@ pub const Runtime = struct {
     /// One per usable GPU, in `instance.usable` order.
     devices: []*Device,
     loop: sys.Loop,
-    display: wl.Display,
+    /// The outside world: Wayland, or headless (tests, servers).
+    platform: platform.Platform,
+    /// `loop.held_since` last reported (diagnostics).
+    held_reported: i64 = 0,
+    /// Scratch for draining a seat's events.
+    events: std.ArrayList(platform.Event) = .empty,
     windows: std.ArrayList(*Window) = .empty,
     streams: std.ArrayList(*VideoStream) = .empty,
     players: std.ArrayList(*Player) = .empty,
@@ -112,10 +117,10 @@ pub const Runtime = struct {
     /// NURNAMI_TRACE=1: log why custom layers (videos) did or didn't draw, on change.
 
     /// Heap-allocated: wl listeners hold pointers into it.
-    pub fn create(gpa: std.mem.Allocator) !*Runtime {
+    pub fn create(gpa: std.mem.Allocator, on: platform.Platform.Options) !*Runtime {
         const rt = try gpa.create(Runtime);
         errdefer gpa.destroy(rt);
-        rt.* = .{ .gpa = gpa, .instance = undefined, .devices = &.{}, .loop = sys.Loop.init(256), .display = undefined };
+        rt.* = .{ .gpa = gpa, .instance = undefined, .devices = &.{}, .loop = sys.Loop.init(256), .platform = undefined };
         errdefer rt.loop.deinit();
         // Before any thread exists (Vulkan driver, FFmpeg, PipeWire threads inherit
         // the mask): stop requests then only arrive through the loop.
@@ -140,8 +145,7 @@ pub const Runtime = struct {
             };
             made += 1;
         }
-        try rt.display.init(gpa);
-        rt.display.attach(&rt.loop);
+        rt.platform = try platform.Platform.init(gpa, &rt.loop, on);
         return rt;
     }
 
@@ -156,7 +160,8 @@ pub const Runtime = struct {
         rt.streams.deinit(gpa);
         rt.seats.deinit(gpa);
         rt.players.deinit(gpa);
-        rt.display.deinit(gpa);
+        rt.events.deinit(gpa);
+        rt.platform.deinit();
         if (rt.bus) |b| {
             b.deinit();
             gpa.destroy(b);
@@ -185,7 +190,7 @@ pub const Runtime = struct {
         rt.routeInput();
         // Configure state machine: apply the compositor's latest configure to the
         // layer tree; its ack rides on the root's next commit (this tick).
-        for (rt.windows.items) |w| if (w.wl_window.takeConfigure()) |cfg| {
+        for (rt.windows.items) |w| if (w.surface.takeConfigure()) |cfg| {
             w.root.resize(@floatFromInt(cfg.width), @floatFromInt(cfg.height));
             w.fullscreen = cfg.fullscreen;
         };
@@ -194,8 +199,19 @@ pub const Runtime = struct {
         for (rt.players.items) |p| try p.update();
         for (rt.streams.items) |s| try s.update();
         for (rt.windows.items) |w| try w.root.update();
-        rt.display.flush();
+        rt.platform.flush();
         rt.loop.run(1);
+        rt.reportHeld();
+    }
+
+    /// Virtual time held (nothing scheduled, nothing busy): say what each player
+    /// is in — what waits without asking the loop to come back.
+    fn reportHeld(rt: *Runtime) void {
+        const since = rt.loop.held_since;
+        if (since == 0 or since == rt.held_reported) return;
+        if (sys.time.realNs() - since < 2 * std.time.ns_per_s) return;
+        rt.held_reported = since;
+        for (rt.players.items) |p| std.log.warn("held: player {any} state {t}", .{ p.status(), p.state });
     }
 
     /// Pump the loop until `cond(ctx)` holds (tests, startup waits).
@@ -238,8 +254,22 @@ pub const Runtime = struct {
         return portal.FileChooser.start(rt.gpa, try rt.sessionBus(), o);
     }
 
+    /// Gives up after 30 s (virtual time under the headless platform: a condition
+    /// that never comes fails fast instead of hanging).
     pub fn pumpUntil(rt: *Runtime, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) !void {
-        while (!cond(ctx)) try rt.tick();
+        const until = sys.time.monotonicNs() + 30 * std.time.ns_per_s;
+        while (!cond(ctx)) {
+            if (sys.time.monotonicNs() > until) return error.PumpTimeout;
+            try rt.tick();
+        }
+    }
+
+    /// Where sound goes: PipeWire, or (headless) a silent device keeping time.
+    pub fn audioBackend(rt: *Runtime) !audio.Stream.Backend {
+        return switch (rt.platform) {
+            .wayland => .{ .pipewire = try rt.pipewireSession() },
+            .headless => .{ .virtual = &rt.loop },
+        };
     }
 
     /// The PipeWire session-daemon connection (created on first use).
@@ -260,7 +290,8 @@ pub const Runtime = struct {
     /// The GPU the compositor composites on (its dmabuf feedback main device): buffers
     /// from it scan out / composite without a cross-GPU copy. Windows default to it.
     pub fn preferredDevice(rt: *const Runtime) *Device {
-        const main = rt.display.dmabuf.main_device;
+        const main = rt.platform.mainDevice();
+        if (main == 0) return rt.devices[0];
         for (rt.devices) |d| if (d.ctx.drm_primary == main or d.ctx.drm_render == main) return d;
         // The compositor's GPU isn't one we can use (e.g. it lacks a required
         // feature): any of ours works, the compositor imports across GPUs.
@@ -280,21 +311,21 @@ pub const Runtime = struct {
         var i: usize = 0;
         while (i < rt.seats.items.len) {
             const s = rt.seats.items[i];
-            if (s.input.gone) {
+            if (s.input.gone()) {
                 for (rt.windows.items) |w| w.root.dropRouter(s.input);
                 _ = rt.seats.swapRemove(i);
             } else i += 1;
         }
-        rt.display.reapSeats();
-        outer: for (rt.display.seats.items) |in| {
-            for (rt.seats.items) |s| if (s.input == in) continue :outer;
+        rt.platform.reapSeats();
+        outer: for (0..rt.platform.seatCount()) |k| {
+            const in = rt.platform.seatAt(k);
+            for (rt.seats.items) |s| if (s.input.eql(in)) continue :outer;
             rt.seats.append(rt.gpa, .{ .input = in }) catch @panic("oom");
         }
     }
 
-    fn layerFor(_: *Runtime, surface: *c.struct_wl_surface) ?*Layer {
-        const owner = wl.Surface.of(surface).owner orelse return null;
-        return @ptrCast(@alignCast(owner));
+    fn layerFor(_: *Runtime, target: ?*anyopaque) ?*Layer {
+        return @ptrCast(@alignCast(target orelse return null));
     }
 
     /// Keyboard focus moves between layers of the focused window with leave/enter.
@@ -317,16 +348,17 @@ pub const Runtime = struct {
             if (s.pointer) |l| {
                 const r = l.routerFor(s.input);
                 const shape: scene.Cursor = if (r.hover) |h| if (h < l.views.items.len) l.views.items[h].cursor else .default else .default;
-                s.input.setCursor(rt.display.globals.wp_cursor_shape_manager_v1, cursorShape(shape));
+                s.input.setCursor(cursorShape(shape));
             }
             if (s.input.nextRepeat()) |t| rt.loop.wakeAt(t);
         }
     }
 
     fn routeSeat(rt: *Runtime, s: *Seat) void {
-        for (s.input.drain()) |e| switch (e) {
+        s.input.drain(rt.gpa, &rt.events) catch @panic("oom");
+        for (rt.events.items) |e| switch (e) {
             .focus => |f| {
-                const l = rt.layerFor(f.surface);
+                const l = rt.layerFor(f.target);
                 if (f.keyboard) {
                     // wl keyboard focus is per toplevel (its root surface); keys go to
                     // the layer last clicked inside it, initially the root.
@@ -338,11 +370,11 @@ pub const Runtime = struct {
                     if (s.pointer == l) s.pointer = null;
                 }
             },
-            .pointer_motion => |m| if (rt.layerFor(m.surface)) |l| {
+            .pointer_motion => |m| if (rt.layerFor(m.target)) |l| {
                 const r = l.routerFor(s.input);
                 r.motion(l.views.items, l.scale120, m.x, m.y);
                 const shape: scene.Cursor = if (r.hover) |h| l.views.items[h].cursor else .default;
-                s.input.setCursor(rt.display.globals.wp_cursor_shape_manager_v1, cursorShape(shape));
+                s.input.setCursor(cursorShape(shape));
             },
             .pointer_button => |b| if (s.pointer) |l| {
                 // Clicking a layer moves this seat's keyboard focus to it.
@@ -352,7 +384,7 @@ pub const Runtime = struct {
             .pointer_axis => |a| if (s.pointer) |l| l.routerFor(s.input).axis(l.views.items, a.axis, a.value, .{ .ctrl = a.mods.ctrl, .shift = a.mods.shift, .alt = a.mods.alt }),
             .key => |k| if (s.keyboard) |l| l.routerFor(s.input).key(l.views.items, .{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .pressed = k.pressed, .repeat = k.repeat, .mods = .{ .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } } }),
             .pointer_relative => {},
-            .pen => |p| if (rt.layerFor(p.surface)) |l| {
+            .pen => |p| if (rt.layerFor(p.target)) |l| {
                 // Touching down moves this seat's keyboard focus here, like a click.
                 if (p.down and s.keyboard != null) rt.setKeyboardLayer(s, l);
                 l.routerFor(s.input).pen(l.views.items, l.scale120, .{
@@ -369,11 +401,11 @@ pub const Runtime = struct {
             },
             // Files dropped on a window: queued on it for the app (Window.takeDrops).
             .drop => |d| {
-                const w = if (rt.layerFor(d.surface)) |l| rt.windowOf(l) else null;
+                const w = if (rt.layerFor(d.target)) |l| rt.windowOf(l) else null;
                 if (w) |win| {
                     win.drops.appendSlice(rt.gpa, d.paths) catch @panic("oom");
                     rt.gpa.free(d.paths);
-                } else wl.Input.freePaths(rt.gpa, d.paths);
+                } else platform.freePaths(rt.gpa, d.paths);
             },
         };
     }
@@ -386,24 +418,16 @@ pub const Runtime = struct {
         return null;
     }
 
-    fn cursorShape(cu: scene.Cursor) ?u32 {
+    fn cursorShape(cu: scene.Cursor) platform.Cursor {
         return switch (cu) {
-            .hidden => null,
-            .default => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
-            .pointer => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
-            .text => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
-            .grab => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB,
-            .grabbing => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING,
-            .ew_resize => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
-            .ns_resize => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
-            .crosshair => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR,
+            inline else => |x| @field(platform.Cursor, @tagName(x)),
         };
     }
 };
 
-/// A wl seat's focus: the layer under its pointer and the one receiving its keys.
+/// A seat's focus: the layer under its pointer and the one receiving its keys.
 pub const Seat = struct {
-    input: *wl.Input,
+    input: platform.Seat,
     pointer: ?*Layer = null,
     keyboard: ?*Layer = null,
 };
@@ -451,7 +475,7 @@ pub const Waits = struct {
     len: usize = 0,
 };
 
-pub const Mode = wl.Surface.Mode;
+pub const Mode = platform.Mode;
 
 pub const LayerOptions = struct {
     /// Position in the parent, logical units.
@@ -475,9 +499,8 @@ pub const Layer = struct {
     parent: ?*Layer,
     /// Bottom → top.
     children: std.ArrayList(*Layer) = .empty,
-    /// Root layers borrow the wl.Window's surface; children own theirs.
-    surface: *wl.Surface,
-    owned_surface: wl.Surface = undefined,
+    /// Root layers borrow their window's surface; children own theirs.
+    surface: platform.Surface,
     content: Content,
     logical: [2]f32,
     /// Scale the current buffers were made for.
@@ -496,25 +519,23 @@ pub const Layer = struct {
     node: ?flex.Node = null,
 
     // .views / .custom
-    swapchain: ?*present.Swapchain = null,
+    swapchain: ?platform.Swapchain = null,
     /// Storage heap views of the swapchain images (for .custom).
-    swapchain_views: [present.Swapchain.slots]gpu.Heap.Index = undefined,
+    swapchain_views: [platform.slots]gpu.Heap.Index = undefined,
     /// Replaced swapchains waiting for the compositor to release their buffers.
-    retired: std.ArrayList(*present.Swapchain) = .empty,
+    retired: std.ArrayList(platform.Swapchain) = .empty,
     /// Commit → scanout tracking for this surface.
     tracker: present.Tracker = .{},
     views: std.ArrayList(scene.View) = .empty,
     /// One input router per seat that has interacted with this layer.
-    routers: std.ArrayList(struct { seat: *wl.Input, router: scene.Router }) = .empty,
-    // .solid
-    solid_buffer: ?*c.struct_wl_buffer = null,
+    routers: std.ArrayList(struct { seat: platform.Seat, router: scene.Router }) = .empty,
 
     /// Solid content changed: re-stage its buffer on the next update.
     dirty: bool = true,
     trace_last: TraceState = .drew,
     trace_since: i64 = 0,
 
-    fn create(rt: *Runtime, parent: ?*Layer, surface: ?*wl.Surface, o: LayerOptions) !*Layer {
+    fn create(rt: *Runtime, parent: ?*Layer, surface: ?platform.Surface, o: LayerOptions) !*Layer {
         const l = try rt.gpa.create(Layer);
         errdefer rt.gpa.destroy(l);
         l.* = .{
@@ -530,13 +551,11 @@ pub const Layer = struct {
         if (surface) |s| {
             l.surface = s;
         } else {
-            l.owned_surface.init(&rt.display);
-            l.surface = &l.owned_surface;
-            l.surface.attachTo(parent.?.surface, o.mode);
+            l.surface = try rt.platform.createSurface(parent.?.surface, o.mode);
             l.surface.setPosition(o.x, o.y);
         }
         l.surface.setSize(@intFromFloat(l.logical[0]), @intFromFloat(l.logical[1]));
-        l.surface.owner = l;
+        l.surface.setOwner(l);
         return l;
     }
 
@@ -556,7 +575,7 @@ pub const Layer = struct {
             _ = p.children.orderedRemove(i);
             break;
         };
-        p.surface.needs_commit = true; // the subsurface goes away with the parent's commit
+        p.surface.touch(); // the subsurface goes away with the parent's commit
         l.device.ctx.device.deviceWaitIdle() catch {};
         l.teardown();
     }
@@ -572,28 +591,24 @@ pub const Layer = struct {
         if (l.content == .custom) l.content.custom.destroy(l.content.custom.ctx);
         rt.forget(l);
         l.dropSwapchain();
-        for (l.retired.items) |sc| {
-            sc.deinit(&l.device.ctx, &rt.display, &rt.loop);
-            rt.gpa.destroy(sc);
-        }
+        for (l.retired.items) |sc| sc.deinit();
         l.retired.deinit(rt.gpa);
-        if (l.solid_buffer) |b| c.wl_buffer_destroy(b);
         l.views.deinit(rt.gpa);
         l.routers.deinit(rt.gpa);
-        if (l.parent != null) l.owned_surface.deinit();
+        if (l.parent != null) l.surface.destroy();
         rt.gpa.destroy(l);
     }
 
     /// This seat's router on this layer (created on first input).
-    pub fn routerFor(l: *Layer, seat: *wl.Input) *scene.Router {
-        for (l.routers.items) |*r| if (r.seat == seat) return &r.router;
+    pub fn routerFor(l: *Layer, seat: platform.Seat) *scene.Router {
+        for (l.routers.items) |*r| if (r.seat.eql(seat)) return &r.router;
         l.routers.append(l.rt.gpa, .{ .seat = seat, .router = .{} }) catch @panic("oom");
         return &l.routers.items[l.routers.items.len - 1].router;
     }
 
     /// A seat went away: drop its routers in this subtree.
-    fn dropRouter(l: *Layer, seat: *wl.Input) void {
-        for (l.routers.items, 0..) |r, i| if (r.seat == seat) {
+    fn dropRouter(l: *Layer, seat: platform.Seat) void {
+        for (l.routers.items, 0..) |r, i| if (r.seat.eql(seat)) {
             _ = l.routers.swapRemove(i);
             break;
         };
@@ -646,7 +661,7 @@ pub const Layer = struct {
     fn describe(l: *Layer) void {
         const s = l.space;
         const lum = s.luminance();
-        const desc = l.rt.display.description(.{
+        l.surface.setDescription(.{
             .primaries = s.primaries.xy(),
             .min_lum = lum.min,
             .max_lum = lum.max,
@@ -654,15 +669,12 @@ pub const Layer = struct {
             .mastering = if (s.mastering) |m| .{ .primaries = m.primaries, .min = m.min, .max = m.max } else null,
             .max_cll = s.max_cll,
             .max_fall = s.max_fall,
-        }) catch |e| std.debug.panic("runtime: image description: {t}", .{e});
-        l.surface.setDescription(desc);
+        });
     }
 
     /// Solid color: premultiplied, sRGB-encoded (linearized for the surface).
     pub fn setColor(l: *Layer, rgba: [4]f32) void {
         l.content = .{ .solid = rgba };
-        if (l.solid_buffer) |b| c.wl_buffer_destroy(b);
-        l.solid_buffer = null;
         l.dirty = true;
     }
 
@@ -702,8 +714,8 @@ pub const Layer = struct {
     }
 
     /// Latest presentation feedback for this layer's surface.
-    pub fn presented(l: *const Layer) ?wl.Surface.Presented {
-        return l.surface.presented;
+    pub fn presented(l: *const Layer) ?platform.Presented {
+        return l.surface.presented();
     }
 
     /// Learned commit → scanout latency (ns).
@@ -711,18 +723,11 @@ pub const Layer = struct {
         return l.tracker.latency.value;
     }
 
-    fn find(l: *Layer, s: *c.struct_wl_surface) ?*Layer {
-        if (l.surface.surface == s) return l;
-        for (l.children.items) |ch| if (ch.find(s)) |x| return x;
-        return null;
-    }
-
     /// Final teardown of the current swapchain (unmaps). GPU already idle.
     fn dropSwapchain(l: *Layer) void {
         if (l.swapchain) |sc| {
             if (l.content == .custom) for (l.swapchain_views) |i| l.device.heap.release(i);
-            sc.deinit(&l.device.ctx, &l.rt.display, &l.rt.loop);
-            l.rt.gpa.destroy(sc);
+            sc.deinit();
             l.swapchain = null;
             l.mapped = false;
         }
@@ -757,7 +762,8 @@ pub const Layer = struct {
             };
         }
         for (l.children.items) |ch| try ch.update();
-        l.tracker.update(l.surface);
+        const fl = l.surface.feedbackLog();
+        l.tracker.update(fl.log, fl.total);
         l.freeRetired();
 
         var drawn: ?Drawn = null;
@@ -766,22 +772,13 @@ pub const Layer = struct {
                 // Buffers come back from the compositor and are freed like a retired
                 // swapchain.
                 try l.retire();
-                l.surface.stageBuffer(.detach);
+                l.surface.stageDetach();
                 l.mapped = false;
             }
         } else switch (l.content) {
             .views, .custom => drawn = try l.drawSwapchain(),
             .solid => |rgba| if (l.dirty or !l.mapped) {
-                if (l.solid_buffer == null) {
-                    const ch = struct {
-                        fn f(x: f32) u32 {
-                            return @intFromFloat(@round(@as(f64, std.math.clamp(x, 0, 1)) * @as(f64, std.math.maxInt(u32))));
-                        }
-                    }.f;
-                    const lin = gpu.color.srgbToLinear(rgba); // the surface is linear
-                    l.solid_buffer = c.wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(l.rt.display.globals.wp_single_pixel_buffer_manager_v1, ch(lin[0]), ch(lin[1]), ch(lin[2]), ch(lin[3])).?;
-                }
-                l.surface.stageBuffer(.{ .plain = l.solid_buffer.? });
+                l.surface.stageSolid(gpu.color.srgbToLinear(rgba)); // the surface is linear
                 l.mapped = true;
             },
         }
@@ -800,23 +797,21 @@ pub const Layer = struct {
     fn drawSwapchain(l: *Layer) !?Drawn {
         const rt = l.rt;
         const d = l.device;
-        if (l.content == .views and l.surface.scale120 != l.scale120) l.scale120 = l.surface.scale120;
+        if (l.content == .views and l.surface.scale120() != l.scale120) l.scale120 = l.surface.scale120();
         const want = l.bufferExtent() orelse return null;
         if (l.swapchain) |sc| {
-            if (sc.extent.width != want.width or sc.extent.height != want.height) try l.retire();
+            if (sc.extent().width != want.width or sc.extent().height != want.height) try l.retire();
         }
         if (l.swapchain == null) {
-            const sc = try rt.gpa.create(present.Swapchain);
-            errdefer rt.gpa.destroy(sc);
-            try sc.init(rt.gpa, &d.ctx, &rt.display, &rt.loop, d.drm, l.surface, want);
+            const sc = try rt.platform.createSwapchain(&d.ctx, d.drm, l.surface, want);
             l.swapchain = sc;
-            if (l.content == .custom) for (&l.swapchain_views, sc.images) |*i, img| {
+            if (l.content == .custom) for (&l.swapchain_views, sc.images()) |*i, img| {
                 i.* = try d.heap.image(&d.ctx, .storage, img.handle, img.format);
             };
         }
         const sc = l.swapchain.?;
         if (!sc.ready()) {
-            l.traceState(if (l.surface.frame_wanted) .no_free_buffer else .waiting_frame_callback);
+            l.traceState(if (l.surface.frameWanted()) .no_free_buffer else .waiting_frame_callback);
             return null;
         }
 
@@ -830,7 +825,7 @@ pub const Layer = struct {
         };
         l.traceState(.drew);
         const cmd = try d.rec.begin(&d.ctx);
-        const f = try sc.next(&d.ctx, cmd);
+        const f = try sc.next(cmd);
         d.heap.bind(cmd);
         // The custom content's waits (a compositor's: one per lane) and ours.
         var waits: [@typeInfo(@FieldType(Waits, "items")).array.len + 4]vk.SemaphoreSubmitInfo = undefined;
@@ -838,7 +833,7 @@ pub const Layer = struct {
         switch (l.content) {
             .views => |v| scene.compose(.{ .ctx = &d.ctx, .heap = &d.heap, .rec = &d.rec, .cmd = cmd, .target = f.image, .scale120 = l.scale120, .background = v.background }, l.views.items),
             .custom => |cu| {
-                const w = try cu.record(cu.ctx, .{ .device = d, .cmd = cmd, .image = f.image, .image_index = l.swapchain_views[f.slot], .extent = sc.extent });
+                const w = try cu.record(cu.ctx, .{ .device = d, .cmd = cmd, .image = f.image, .image_index = l.swapchain_views[f.slot], .extent = sc.extent() });
                 for (w.items[0..w.len]) |x| {
                     waits[nw] = x;
                     nw += 1;
@@ -846,12 +841,13 @@ pub const Layer = struct {
             },
             .solid => unreachable,
         }
-        for (f.waits()) |x| {
+        if (f.wait) |x| {
             waits[nw] = x;
             nw += 1;
         }
-        const value = try d.rec.submit(&d.ctx, waits[0..nw], &.{f.signal});
-        try sc.present(&d.ctx, f, &d.rec.timeline, value);
+        const signals: []const vk.SemaphoreSubmitInfo = if (f.signal) |*x| x[0..1] else &.{};
+        const value = try d.rec.submit(&d.ctx, waits[0..nw], signals);
+        try sc.present(f, &d.rec.timeline, value);
         l.mapped = true;
         return .{ .at = now, .tag = tag };
     }
@@ -888,9 +884,8 @@ pub const Layer = struct {
         var i: usize = 0;
         while (i < l.retired.items.len) {
             const sc = l.retired.items[i];
-            if (sc.released(&l.device.ctx)) {
-                sc.destroyReleased(&l.device.ctx);
-                l.rt.gpa.destroy(sc);
+            if (sc.released()) {
+                sc.destroyReleased();
                 _ = l.retired.swapRemove(i);
             } else i += 1;
         }
@@ -899,7 +894,8 @@ pub const Layer = struct {
 
 pub const Window = struct {
     rt: *Runtime,
-    wl_window: wl.Window,
+    /// The platform's toplevel (its root surface is `root`'s).
+    surface: platform.Window,
     root: *Layer,
     /// From the latest applied configure.
     fullscreen: bool = false,
@@ -910,11 +906,10 @@ pub const Window = struct {
         try rt.windows.ensureUnusedCapacity(rt.gpa, 1);
         const w = try rt.gpa.create(Window);
         errdefer rt.gpa.destroy(w);
-        w.* = .{ .rt = rt, .wl_window = undefined, .root = undefined };
-        w.wl_window.init(&rt.display, title, @intCast(o.width), @intCast(o.height));
-        errdefer w.wl_window.deinit();
+        w.* = .{ .rt = rt, .surface = try rt.platform.createWindow(title, o.width, o.height), .root = undefined };
+        errdefer w.surface.destroy();
         // The first configure is applied (and acked) by the first tick like any other.
-        w.root = try Layer.create(rt, null, &w.wl_window.root, o);
+        w.root = try Layer.create(rt, null, w.surface.root(), o);
         rt.windows.appendAssumeCapacity(w);
         return w;
     }
@@ -936,12 +931,20 @@ pub const Window = struct {
         w.root.teardown();
         for (w.drops.items) |p| rt.gpa.free(p);
         w.drops.deinit(rt.gpa);
-        w.wl_window.deinit();
+        w.surface.destroy();
         rt.gpa.destroy(w);
     }
 
     pub fn shouldClose(w: *const Window) bool {
-        return w.wl_window.close_requested;
+        return w.surface.closeRequested();
+    }
+
+    pub fn setTitle(w: *Window, t: [:0]const u8) void {
+        w.surface.setTitle(t);
+    }
+
+    pub fn setFullscreen(w: *Window, on: bool) void {
+        w.surface.setFullscreen(on);
     }
 };
 
@@ -969,7 +972,7 @@ const Probe = struct {
 
 test "layer tree: views, solid, restack, move, hide, remove, sync child, feedback" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
 
     var a: Probe = .{};
@@ -1033,7 +1036,7 @@ test "layer tree: views, solid, restack, move, hide, remove, sync child, feedbac
 
 test "input routes to the view under the pointer, in view-local buffer pixels" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     var left: Probe = .{};
     defer left.events.deinit(gpa);
@@ -1051,19 +1054,19 @@ test "input routes to the view under the pointer, in view-local buffer pixels" {
     sub.scale120 = 180; // pretend the child's buffers are at 1.5x
 
     rt.syncSeats();
-    const q = &rt.seats.items[0].input.events;
+    const h = rt.platform.headless;
     // The window gets keyboard focus (wl keyboard enter on its root surface): keys go
     // to the root layer's focused view — the first one until something is clicked.
-    try q.append(gpa, .{ .focus = .{ .surface = w.root.surface.surface, .keyboard = true, .entered = true } });
+    try h.inject(.{ .focus = .{ .target = w.root, .keyboard = true, .entered = true } });
     // Pointer over the root's right view.
-    try q.append(gpa, .{ .focus = .{ .surface = w.root.surface.surface, .keyboard = false, .entered = true } });
-    try q.append(gpa, .{ .pointer_motion = .{ .surface = w.root.surface.surface, .x = 150, .y = 40 } });
-    try q.append(gpa, .{ .pointer_button = .{ .button = 272, .pressed = true } });
-    try q.append(gpa, .{ .key = .{ .keysym = 0x61, .codepoint = 'a', .pressed = true } });
+    try h.inject(.{ .focus = .{ .target = w.root, .keyboard = false, .entered = true } });
+    try h.inject(.{ .pointer_motion = .{ .target = w.root, .x = 150, .y = 40 } });
+    try h.inject(.{ .pointer_button = .{ .button = 272, .pressed = true } });
+    try h.inject(.{ .key = .{ .keysym = 0x61, .codepoint = 'a', .pressed = true } });
     // Then into the subsurface.
-    try q.append(gpa, .{ .focus = .{ .surface = w.root.surface.surface, .keyboard = false, .entered = false } });
-    try q.append(gpa, .{ .focus = .{ .surface = sub.surface.surface, .keyboard = false, .entered = true } });
-    try q.append(gpa, .{ .pointer_motion = .{ .surface = sub.surface.surface, .x = 10, .y = 20 } });
+    try h.inject(.{ .focus = .{ .target = w.root, .keyboard = false, .entered = false } });
+    try h.inject(.{ .focus = .{ .target = sub, .keyboard = false, .entered = true } });
+    try h.inject(.{ .pointer_motion = .{ .target = sub, .x = 10, .y = 20 } });
     rt.routeInput();
 
     // left: had keyboard focus first, lost it to the click on the right view.
@@ -1085,7 +1088,7 @@ test "input routes to the view under the pointer, in view-local buffer pixels" {
 
 test "one runtime device per usable GPU; layers can target any of them" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     try std.testing.expectEqual(rt.instance.usable.len, rt.devices.len);
     var p: Probe = .{};
@@ -1105,7 +1108,7 @@ test "one runtime device per usable GPU; layers can target any of them" {
 
 test "video: frame queue presents on vsync, blending mismatched rates" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     const w = try Window.create(rt, "video test", .{ .width = 640, .height = 360, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer w.destroy();
@@ -1127,17 +1130,17 @@ test "video: frame queue presents on vsync, blending mismatched rates" {
 
 test "player: audio-master A/V sync measured at scanout" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     const w = try Window.create(rt, "av sync test", .{ .width = 640, .height = 360, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer w.destroy();
     const p = try Player.create(rt, w.root, .{ .path = @import("test_media").av, .x = 80, .y = 45, .width = 480, .height = 270, .looping = false });
-    const t0 = sys.time.monotonicNs();
-    while (!p.finished() and sys.time.monotonicNs() - t0 < 6 * std.time.ns_per_s) try rt.tick();
-    for (0..20) |_| try rt.tick(); // last frames' feedback
-    const v = p.view;
+    // Measured while it plays (the clock stops at the end): near the end, once
+    // the frames presented so far have their feedback.
+    while (p.status().phase != .playing or p.status().playhead < 1900 * std.time.ns_per_ms) try rt.tick();
+    const st = p.view.syncStats().?;
+    while (!p.finished()) try rt.tick();
     try std.testing.expectEqual(@as(u64, 60), p.video.received); // 2 s at 30 fps, none lost
-    const st = v.syncStats().?;
     try std.testing.expect(st.samples >= 40);
     // Within one 75 Hz refresh on average, never more than ~2 refreshes.
     try std.testing.expect(@abs(st.mean_ns) < 14 * std.time.ns_per_ms);
@@ -1148,7 +1151,7 @@ test "player: audio-master A/V sync measured at scanout" {
 
 test "resizing a views window rebuilds buffers without unmapping it" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     var pr: Probe = .{};
     defer pr.events.deinit(gpa);
@@ -1166,7 +1169,7 @@ test "resizing a views window rebuilds buffers without unmapping it" {
         const before = pr.frames;
         try rt.pumpUntil(@as(struct { *Probe, u32 }, .{ &pr, before + 3 }), Frames.f);
         try std.testing.expect(w.root.mapped);
-        try std.testing.expectEqual(@as(u32, @intFromFloat(sz[0])), w.root.swapchain.?.extent.width);
+        try std.testing.expectEqual(@as(u32, @intFromFloat(sz[0])), w.root.swapchain.?.extent().width);
     }
     // Old swapchains are freed once the compositor releases their buffers.
     const Retired = struct {
@@ -1180,7 +1183,7 @@ test "resizing a views window rebuilds buffers without unmapping it" {
 
 test "videos are owned by their layer: hiding unmaps, destroying the parent destroys them" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     const w = try Window.create(rt, "ownership test", .{ .width = 640, .height = 360, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer w.destroy();
@@ -1208,7 +1211,7 @@ test "videos are owned by their layer: hiding unmaps, destroying the parent dest
 
 test "player: pause freezes, seek is exact" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     const w = try Window.create(rt, "controls test", .{ .width = 640, .height = 360, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer w.destroy();
@@ -1230,20 +1233,22 @@ test "player: pause freezes, seek is exact" {
     p.setPaused(false);
     try p.seek(1500 * std.time.ns_per_ms, .exact);
     try std.testing.expectEqual(@as(i64, 1500 * std.time.ns_per_ms), p.position()); // until audio resumes
+    // The first frame on screen after the seek (published status).
     const Resumed = struct {
         fn f(x: *Player) bool {
-            return x.view.queue.len > 0 and x.position() > 1500 * std.time.ns_per_ms;
+            return x.status().frame != null;
         }
     };
     try rt.pumpUntil(p, Resumed.f);
-    // Exact seek: the first frame after the seek is at the target (±1 frame).
-    try std.testing.expect(p.view.queue.entries[0].pts >= 1500 * std.time.ns_per_ms - 34 * std.time.ns_per_ms);
-    try std.testing.expect(p.position() < 1900 * std.time.ns_per_ms);
+    // Exact seek: it is the target's frame (±1 frame), and playing goes on from it.
+    const first = p.status().frame.?;
+    try std.testing.expect(first >= 1500 * std.time.ns_per_ms - 34 * std.time.ns_per_ms and first < 1500 * std.time.ns_per_ms + 34 * std.time.ns_per_ms);
+    try std.testing.expectEqual(Player.Status.Phase.playing, p.status().phase);
 }
 
 test "player: scrub landings hold their frame; release resumes playing" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     const w = try Window.create(rt, "scrub test", .{ .width = 640, .height = 360, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer w.destroy();
@@ -1268,17 +1273,24 @@ test "player: scrub landings hold their frame; release resumes playing" {
     try std.testing.expectEqual(at, p.position());
     // Release: an exact seek, and playback resumes as it was before the drag.
     try p.seek(1600 * std.time.ns_per_ms, .exact);
+    errdefer {
+        const so = p.sound.?;
+        const st = &so.master().stream;
+        std.debug.print("after release: {any} state {t} done {} anchors {d} read {d} write {d} ref {any} sink {any} chunk {d}\n", .{ p.status(), p.state, so.done, so.master().anchor_count, st.read, st.write, st.ref, st.sink, so.chunk.len });
+    }
     const Resumed = struct {
         fn f(x: *Player) bool {
-            return x.state == .playing and x.position() > 1700 * std.time.ns_per_ms;
+            const st = x.status();
+            return (st.phase == .playing and st.playhead > 1700 * std.time.ns_per_ms) or st.phase == .ended;
         }
     };
     try rt.pumpUntil(p, Resumed.f);
+    try std.testing.expectEqual(Player.Status.Phase.playing, p.status().phase);
 }
 
 test "one stream, two views: both draw every frame; slots outlive the slower view" {
     const gpa = std.testing.allocator;
-    const rt = try Runtime.create(gpa);
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
     defer rt.destroy();
     const w = try Window.create(rt, "two views", .{ .width = 640, .height = 360, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
     defer w.destroy();
