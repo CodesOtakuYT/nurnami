@@ -147,6 +147,38 @@ pub const Msg = struct {
     pub fn u32_(self: Msg, v: u32) !void {
         _ = try check("append u", c.sd_bus_message_append_basic(self.m, 'u', &v));
     }
+    /// Open a container (`kind` a, r, e, v; `contents` its signature); `close` it.
+    pub fn open(self: Msg, kind: u8, contents: [:0]const u8) !void {
+        _ = try check("open", c.sd_bus_message_open_container(self.m, kind, contents.ptr));
+    }
+    pub fn close(self: Msg) !void {
+        _ = try check("close", c.sd_bus_message_close_container(self.m));
+    }
+    pub fn boolean(self: Msg, v: bool) !void {
+        const x: c_int = @intFromBool(v);
+        _ = try check("append b", c.sd_bus_message_append_basic(self.m, 'b', &x));
+    }
+    /// A byte array (ay).
+    pub fn bytes(self: Msg, b: []const u8) !void {
+        _ = try check("append ay", c.sd_bus_message_append_array(self.m, 'y', b.ptr, b.len));
+    }
+    /// An a{sv} map built by hand: `beginOptions`, then per entry `beginEntry(key,
+    /// value signature)` … value … `endEntry`, then `endOptions`.
+    pub fn beginOptions(self: Msg) !void {
+        try self.open('a', "{sv}");
+    }
+    pub fn beginEntry(self: Msg, key: [:0]const u8, sig: [:0]const u8) !void {
+        try self.open('e', "sv");
+        try self.string(key);
+        try self.open('v', sig);
+    }
+    pub fn endEntry(self: Msg) !void {
+        try self.close();
+        try self.close();
+    }
+    pub fn endOptions(self: Msg) !void {
+        try self.close();
+    }
     /// An a{sv} options map: `entries` is a tuple of .{ key, value } where value is
     /// a [:0]const u8 (s), u32 (u) or bool (b).
     pub fn options(self: Msg, entries: anytype) !void {

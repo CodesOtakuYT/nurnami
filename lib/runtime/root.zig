@@ -33,6 +33,8 @@ pub const VideoStream = @import("VideoStream.zig");
 pub const Player = @import("Player.zig");
 pub const Compositor = @import("Compositor.zig");
 pub const audio = @import("audio");
+pub const dbus = @import("dbus");
+pub const portal = @import("portal");
 const vk = gpu.vk;
 const c = wl.c;
 
@@ -94,6 +96,9 @@ pub const Runtime = struct {
     /// PipeWire on this loop and the session-daemon connection (first audio use).
     pw: ?*audio.pipewire.Context = null,
     pw_session: ?audio.pipewire.Core = null,
+    /// The session D-Bus (desktop portals: file dialogs …), on this loop; opened
+    /// on first use.
+    bus: ?*dbus.Bus = null,
     /// SIGINT/SIGTERM (sys.Signals): apps leave their loop on `stopRequested`.
     signals: sys.Signals = undefined,
     /// Per-seat input focus (one entry per live wl seat).
@@ -146,6 +151,10 @@ pub const Runtime = struct {
         rt.seats.deinit(gpa);
         rt.players.deinit(gpa);
         rt.display.deinit(gpa);
+        if (rt.bus) |b| {
+            b.deinit();
+            gpa.destroy(b);
+        }
         if (rt.pw_session) |core| core.disconnect();
         if (rt.pw) |p| {
             p.deinit();
@@ -175,6 +184,7 @@ pub const Runtime = struct {
             w.fullscreen = cfg.fullscreen;
         };
         if (rt.pw) |p| p.dispatch();
+        if (rt.bus) |b| b.dispatch();
         for (rt.players.items) |p| try p.update();
         for (rt.streams.items) |s| try s.update();
         for (rt.windows.items) |w| try w.root.update();
@@ -186,6 +196,24 @@ pub const Runtime = struct {
     /// SIGINT/SIGTERM arrived: leave the loop and tear down (a second one exits).
     pub fn stopRequested(rt: *const Runtime) bool {
         return rt.signals.stopRequested();
+    }
+
+    /// The session bus (opened and attached to this loop on first use).
+    pub fn sessionBus(rt: *Runtime) !*dbus.Bus {
+        if (rt.bus) |b| return b;
+        const b = try rt.gpa.create(dbus.Bus);
+        errdefer rt.gpa.destroy(b);
+        b.* = try dbus.Bus.openSession();
+        b.attach(&rt.loop);
+        rt.bus = b;
+        return b;
+    }
+
+    /// The desktop's Open / Save dialog (xdg-desktop-portal). Poll the request's
+    /// `done()` (it completes while the runtime ticks), read `paths()`, then
+    /// `deinit` it.
+    pub fn chooseFiles(rt: *Runtime, o: portal.FileChooser.Options) !*portal.FileChooser {
+        return portal.FileChooser.start(rt.gpa, try rt.sessionBus(), o);
     }
 
     pub fn pumpUntil(rt: *Runtime, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) !void {
