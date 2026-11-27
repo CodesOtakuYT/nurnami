@@ -1,0 +1,59 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Radix-2 FFT, one workgroup per transform, in shared memory (in place: inputs
+// loaded in bit-reversed order, then log2(n) decimation-in-time stages) — up to
+// 4096 points (32 KB of complex f32). Batches and strides address rows or
+// columns of a 2D array; real input can be Hann-windowed on load; the inverse
+// conjugates the twiddles and scales by 1/n.
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, scalar) readonly buffer Real { float v[]; };
+layout(buffer_reference, scalar) buffer Complex { vec2 v[]; };
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t src; uint64_t dst;
+    uint n; uint log2n;
+    uint in_stride; uint in_batch;   // elements between samples / transforms
+    uint out_stride; uint out_batch;
+    uint real_in;                    // 1: src is real f32
+    uint window;                     // 1: Hann window on load
+    uint inverse;
+} p;
+
+shared vec2 buf[4096];
+
+uint reverseBits(uint x, uint bits) { return bitfieldReverse(x) >> (32u - bits); }
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+void main() {
+    uint batch = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    const float pi = 3.14159265358979;
+    for (uint i = t; i < p.n; i += gl_WorkGroupSize.x) {
+        uint at = batch * p.in_batch + i * p.in_stride;
+        vec2 x = p.real_in == 1u ? vec2(Real(p.src).v[at], 0.0) : Complex(p.src).v[at];
+        if (p.window == 1u) x *= 0.5 - 0.5 * cos(2.0 * pi * float(i) / float(p.n - 1u));
+        buf[reverseBits(i, p.log2n)] = x;
+    }
+    barrier();
+    float sign = p.inverse == 1u ? 1.0 : -1.0;
+    for (uint s = 1u; s <= p.log2n; s++) {
+        uint m = 1u << s, half_m = m >> 1u;
+        for (uint k = t; k < p.n / 2u; k += gl_WorkGroupSize.x) {
+            uint group = k / half_m, j = k % half_m;
+            uint i0 = group * m + j, i1 = i0 + half_m;
+            float a = sign * 2.0 * pi * float(j) / float(m);
+            vec2 w = cmul(vec2(cos(a), sin(a)), buf[i1]);
+            vec2 u = buf[i0];
+            buf[i0] = u + w;
+            buf[i1] = u - w;
+        }
+        barrier();
+    }
+    float scale = p.inverse == 1u ? 1.0 / float(p.n) : 1.0;
+    for (uint i = t; i < p.n; i += gl_WorkGroupSize.x)
+        Complex(p.dst).v[batch * p.out_batch + i * p.out_stride] = buf[i] * scale;
+}

@@ -1,0 +1,19 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// An image's luma (its encoded RGB · weights), resampled to n×n, into a complex
+// array (row-major, imaginary 0): the 2D FFT's input.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(descriptor_heap) uniform texture2D frames[];
+layout(descriptor_heap) uniform sampler samplers[];
+layout(buffer_reference, scalar) writeonly buffer Complex { vec2 v[]; };
+layout(push_constant, scalar) uniform Push { uint64_t dst; uint n; uint src; uint smp; vec3 luma; } p;
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, uvec2(p.n)))) return;
+    vec3 c = texture(sampler2D(frames[p.src], samplers[p.smp]), (vec2(id) + 0.5) / float(p.n)).rgb;
+    Complex(p.dst).v[id.y * p.n + id.x] = vec2(dot(c, p.luma), 0.0);
+}

@@ -1,0 +1,20 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// A 2D spectrum for display: log magnitude, zero frequency in the centre
+// (fftshift), scaled so the DC of a full-white image is 1.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(descriptor_heap) uniform writeonly image2D images[];
+layout(buffer_reference, scalar) readonly buffer Complex { vec2 v[]; };
+layout(push_constant, scalar) uniform Push { uint64_t src; uint n; uint dst; } p;
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, uvec2(p.n)))) return;
+    uvec2 k = (id + p.n / 2u) % p.n;
+    float m = length(Complex(p.src).v[k.y * p.n + k.x]);
+    float v = log(1.0 + m) / log(1.0 + float(p.n) * float(p.n));
+    imageStore(images[p.dst], ivec2(id), vec4(vec3(v), 1.0));
+}

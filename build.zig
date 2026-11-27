@@ -80,6 +80,7 @@ const libs = [_]Lib{
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp" } },
     .{ .name = "annotate", .deps = &.{ "gpu", "media", "vector" }, .c_from = "container" },
     .{ .name = "ml", .deps = &.{"gpu"} },
+    .{ .name = "fft", .deps = &.{"gpu"}, .shaders = &.{ "fft.comp", "fft_load.comp", "fft_spectrum.comp" } },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
     .{ .name = "scene", .deps = &.{ "flex", "gpu", "geom" } },
