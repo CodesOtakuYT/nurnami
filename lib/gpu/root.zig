@@ -14,7 +14,7 @@ pub const SyncFileSemaphore = @import("SyncFileSemaphore.zig");
 pub const Buffer = @import("Buffer.zig");
 pub const Resources = @import("Resources.zig");
 pub const Shaders = @import("Shaders.zig");
-pub const Counters = @import("Counters.zig");
+pub const Trace = @import("Trace.zig");
 /// This library's embedded shaders (tools enumerate them).
 pub const spirv = @import("spirv");
 pub const ImageId = Resources.ImageId;
@@ -305,11 +305,51 @@ test "counters: recorded commands are counted through the dispatch table" {
     const ctx = &single.ctx;
     var rec = try Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
-    const before = Counters.snapshot();
+    const before = Trace.snapshot();
     const cmd = try rec.begin(ctx);
     barrier(cmd, Scope.compute_write, Scope.compute_write);
     try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
-    const after = Counters.snapshot();
+    const after = Trace.snapshot();
     try std.testing.expectEqual(@as(u64, 1), after.get(.submits) - before.get(.submits));
     try std.testing.expectEqual(@as(u64, 1), after.get(.barrier_calls) - before.get(.barrier_calls));
+}
+
+test "trace capture: commands with arguments, nesting, submissions, GPU times" {
+    const gpa = std.testing.allocator;
+    var single: Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var rec = try Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    const img_id = try ctx.resources.createImage(ctx, "test: trace target", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = 64, .height = 64 }, .usage = .{ .color_attachment = true, .transfer_dst = true } });
+    defer ctx.resources.destroy(ctx, .image, img_id);
+    const img = ctx.resources.get(.image, img_id);
+
+    Trace.beginCapture();
+    const cmd = try rec.begin(ctx);
+    barrier(cmd, Scope.compute_write, Scope.render_target);
+    beginRendering(cmd, img.view, .{ .width = 64, .height = 64 }, .{ 0, 0, 0, 1 });
+    cmd.endRendering();
+    _ = try rec.submit(ctx, &.{}, &.{});
+    const f = try Trace.endCapture(gpa);
+    defer Trace.freeFrame(gpa, f);
+
+    var saw: struct { barrier: bool = false, begin: bool = false, end: bool = false } = .{};
+    for (f.commands) |c| switch (c.what) {
+        .barrier => |b| {
+            saw.barrier = true;
+            try std.testing.expectEqual(@as(u32, 1), b.memory);
+            try std.testing.expect(b.src_stages != 0 and b.dst_stages != 0);
+        },
+        .begin_rendering => |r| {
+            saw.begin = true;
+            try std.testing.expectEqual(@as(u32, 64), r.w);
+            try std.testing.expect(r.clears);
+        },
+        .end_rendering => saw.end = true,
+        else => {},
+    };
+    try std.testing.expect(saw.barrier and saw.begin and saw.end);
+    try std.testing.expect(f.submits.len >= 1 and f.submits[f.submits.len - 1].n_cmds == 1);
 }

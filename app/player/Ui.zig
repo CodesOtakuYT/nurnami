@@ -344,6 +344,7 @@ pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
         0xff50 => .{ .seek_to = .{ .frac = 0 } }, // Home
         0xff57 => .{ .seek_to = .{ .frac = 0.999 } }, // End
         'd' => if (repeat) null else .debug_page,
+        'g' => if (repeat) null else .capture_frame,
         0xff1b => .exit_fullscreen, // Esc (closes a menu first, see App.act)
         'q' => .quit,
         else => null,

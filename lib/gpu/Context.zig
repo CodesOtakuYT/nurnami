@@ -91,7 +91,8 @@ pub fn init(gpa: std.mem.Allocator, inst: *const Instance, physical: vk.Physical
 
     self.vkd = try gpa.create(vk.DeviceWrapper);
     self.vkd.* = vk.DeviceWrapper.load(device, self.instance.wrapper.dispatch.vkGetDeviceProcAddr.?);
-    @import("Counters.zig").install(self.vkd); // every command we record is counted
+    // Every command we record is observed (counters; frame capture on demand).
+    try @import("Trace.zig").install(self.vkd, device, self.props.limits.timestamp_period);
     self.device = vk.DeviceProxy.init(device, self.vkd);
     self.retire = try gpa.create(Retire);
     self.retire.* = Retire.init(gpa);
@@ -166,6 +167,7 @@ pub fn deinit(self: *Context, gpa: std.mem.Allocator) void {
     gpa.destroy(self.arena);
     self.memory.deinit();
     gpa.destroy(self.memory);
+    @import("Trace.zig").uninstall(self.vkd, self.device.handle);
     self.device.destroyDevice(null);
     gpa.destroy(self.vkd);
     gpa.destroy(self.enabled);

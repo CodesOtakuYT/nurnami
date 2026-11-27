@@ -16,7 +16,7 @@ const sys = rtm.sys;
 const vk = G.vk;
 const App = @import("App.zig");
 
-pub const Page = enum { hidden, playback, gpu, shaders };
+pub const Page = enum { hidden, playback, gpu, shaders, frame };
 pub const panel_width: f32 = 560;
 const media_slots = 8;
 
@@ -64,9 +64,14 @@ bucket_start: i64 = 0,
 rate_at: i64 = 0,
 rate_base: [3]u64 = @splat(0),
 rates: [3]f32 = @splat(0),
-/// GPU command counters (gpu.Counters) per second, over the same window.
-cmd_base: G.Counters.Snapshot = .initFill(0),
-cmd_rates: std.EnumArray(G.Counters.Kind, f32) = .initFill(0),
+/// The last frame capture (gpu.Trace), shader names at capture time, selection.
+frame: ?G.Trace.Frame = null,
+shader_names: std.ArrayList(struct { handle: vk.ShaderEXT, name: []const u8 }) = .empty,
+selected: ?usize = null,
+
+/// GPU command counters (gpu.Trace) per second, over the same window.
+cmd_base: G.Trace.Snapshot = .initFill(0),
+cmd_rates: std.EnumArray(G.Trace.Kind, f32) = .initFill(0),
 
 // GPU-side snapshot (every owner's stats), refreshed with the rates
 gpu: ?Gpu = null,
@@ -121,6 +126,26 @@ fn eventsTick(d: *Debug, p: *rtm.Player, now: i64, clock_ok: bool) void {
     }
 }
 
+pub fn setFrame(d: *Debug, gpa: std.mem.Allocator, f: G.Trace.Frame, ctx: *const G.Context) void {
+    if (d.frame) |old| G.Trace.freeFrame(gpa, old);
+    d.frame = f;
+    d.selected = null;
+    d.shader_names.clearRetainingCapacity();
+    const all = ctx.resources.shaders(gpa) catch return;
+    defer gpa.free(all);
+    for (all) |e| d.shader_names.append(gpa, .{ .handle = e.handle, .name = e.info.name }) catch {};
+}
+
+pub fn deinit(d: *Debug, gpa: std.mem.Allocator) void {
+    if (d.frame) |f| G.Trace.freeFrame(gpa, f);
+    d.shader_names.deinit(gpa);
+}
+
+fn shaderName(d: *const Debug, h: vk.ShaderEXT) []const u8 {
+    for (d.shader_names.items) |e| if (e.handle == h) return e.name;
+    return "?";
+}
+
 pub fn sample(d: *Debug, p: *rtm.Player) void {
     const v = p.view;
     const vs = p.video;
@@ -152,8 +177,8 @@ pub fn sample(d: *Debug, p: *rtm.Player) void {
     const counters = [3]u64{ vs.source.decoded.load(.monotonic), v.shown, v.layer.tracker.presented };
     if (now - d.rate_at >= 500 * std.time.ns_per_ms) {
         const dt = @as(f32, @floatFromInt(now - d.rate_at)) / 1e9;
-        const cmds = G.Counters.snapshot();
-        if (d.rate_at != 0) for (std.meta.tags(G.Counters.Kind)) |k| d.cmd_rates.set(k, @as(f32, @floatFromInt(cmds.get(k) - d.cmd_base.get(k))) / dt);
+        const cmds = G.Trace.snapshot();
+        if (d.rate_at != 0) for (std.meta.tags(G.Trace.Kind)) |k| d.cmd_rates.set(k, @as(f32, @floatFromInt(cmds.get(k) - d.cmd_base.get(k))) / dt);
         d.cmd_base = cmds;
         if (d.rate_at != 0) for (&d.rates, counters, d.rate_base) |*r, c, b0| {
             r.* = @as(f32, @floatFromInt(c - b0)) / dt;
@@ -241,6 +266,7 @@ pub fn content(u: *Ui, a: *App) void {
             gpuRows(u, a);
         },
         .shaders => shaderTable(u, a),
+        .frame => frameView(u, a),
     }
 }
 
@@ -261,7 +287,7 @@ fn label(u: *Ui, s: []const u8) void {
 fn tabs(u: *Ui, a: *App) void {
     const r = u.row(.{}, .{ .spacing = 6 });
     defer r.end();
-    inline for (.{ Page.playback, Page.gpu, Page.shaders }) |pg| {
+    inline for (.{ Page.playback, Page.gpu, Page.shaders, Page.frame }) |pg| {
         const on = a.page == pg;
         if (w.chip(u, @tagName(pg), if (on) blue else off, if (on) dark else dim, M.init().clickable()).clicked) a.page = pg;
     }
@@ -498,7 +524,7 @@ fn eventList(u: *Ui, a: *App) void {
     }
 }
 
-/// What we record, per presented frame and per second (gpu.Counters: every
+/// What we record, per presented frame and per second (gpu.Trace: every
 /// command through our dispatch tables; FFmpeg's decode commands aren't in it).
 fn commandTable(u: *Ui, a: *App) void {
     const db = &a.dbg;
@@ -510,16 +536,16 @@ fn commandTable(u: *Ui, a: *App) void {
         inline for (.{ "per frame / per second", "frame", "second" }, 0..) |t, i| _ = u.text(M.init().width(cols[i]), t, .{ .color = dim, .face = .label });
     }
     const rows = .{
-        .{ "submissions", G.Counters.Kind.submits },
-        .{ "render passes", G.Counters.Kind.render_passes },
-        .{ "draw calls", G.Counters.Kind.draws },
-        .{ "instances (quads)", G.Counters.Kind.instances },
-        .{ "dispatches", G.Counters.Kind.dispatches },
-        .{ "workgroups", G.Counters.Kind.workgroups },
-        .{ "barrier calls", G.Counters.Kind.barrier_calls },
-        .{ "barriers", G.Counters.Kind.barriers },
-        .{ "copies", G.Counters.Kind.copies },
-        .{ "clears", G.Counters.Kind.clears },
+        .{ "submissions", G.Trace.Kind.submits },
+        .{ "render passes", G.Trace.Kind.render_passes },
+        .{ "draw calls", G.Trace.Kind.draws },
+        .{ "instances (quads)", G.Trace.Kind.instances },
+        .{ "dispatches", G.Trace.Kind.dispatches },
+        .{ "workgroups", G.Trace.Kind.workgroups },
+        .{ "barrier calls", G.Trace.Kind.barrier_calls },
+        .{ "barriers", G.Trace.Kind.barriers },
+        .{ "copies", G.Trace.Kind.copies },
+        .{ "clears", G.Trace.Kind.clears },
     };
     inline for (rows) |row| {
         const per_s = db.cmd_rates.get(row[1]);
@@ -640,3 +666,169 @@ fn planColor(p: rtm.Video.Plan) [4]f32 {
         .finished => blue,
     };
 }
+
+// ── frame inspector ───────────────────────────────────────────────────────
+
+const purple = [4]f32{ 0.65, 0.45, 0.95, 1 };
+
+fn kindColor(w_: G.Trace.What) [4]f32 {
+    return switch (w_) {
+        .draw => blue,
+        .dispatch => purple,
+        .copy => amber,
+        .clear => .{ 0.6, 0.6, 0.65, 1 },
+        .barrier => red,
+        else => dim,
+    };
+}
+
+fn kindName(w_: G.Trace.What) []const u8 {
+    return switch (w_) {
+        .begin_rendering => "render pass",
+        .end_rendering => "end pass",
+        .bind_shaders => "bind",
+        .push_data => "push",
+        .draw => "draw",
+        .dispatch => "dispatch",
+        .barrier => "barrier",
+        .copy => "copy",
+        .clear => "clear",
+    };
+}
+
+/// Names of the set bits of a Vulkan flags value (e.g. stages), "a | b | c".
+fn flagNames(comptime T: type, bits: u64, out: *std.ArrayList(u8), gpa: std.mem.Allocator) void {
+    const v: T = @bitCast(@as(@typeInfo(T).@"struct".backing_integer.?, @truncate(bits)));
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
+        if (@TypeOf(@field(v, name)) == bool and @field(v, name)) {
+            if (out.items.len > 0) out.appendSlice(gpa, " | ") catch {};
+            out.appendSlice(gpa, name) catch {};
+        }
+    }
+}
+
+/// One line describing a command (and the full detail for the selected one).
+fn describe(d: *const Debug, c: G.Trace.Command, full: bool, gpa: std.mem.Allocator) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    switch (c.what) {
+        .begin_rendering => |x| out.print(gpa, "{d}×{d}, {d} attachment{s}{s}", .{ x.w, x.h, x.attachments, if (x.attachments == 1) "" else "s", if (x.clears) ", clears" else "" }) catch {},
+        .end_rendering => {},
+        .bind_shaders => |x| for (x.shaders[0..x.n], 0..) |h, i| out.print(gpa, "{s}{s}", .{ if (i > 0) " + " else "", d.shaderName(h) }) catch {},
+        .push_data => |x| out.print(gpa, "{d} bytes", .{x.bytes}) catch {},
+        .draw => |x| out.print(gpa, "{d} vertices × {d} instance{s}", .{ x.vertices, x.instances, if (x.instances == 1) "" else "s" }) catch {},
+        .dispatch => |x| out.print(gpa, "{d}×{d}×{d} = {d} workgroups", .{ x.x, x.y, x.z, @as(u64, x.x) * x.y * x.z }) catch {},
+        .barrier => |x| {
+            out.print(gpa, "{d} memory, {d} buffer, {d} image ({d} layout change{s})", .{ x.memory, x.buffer, x.image, x.layout_changes, if (x.layout_changes == 1) "" else "s" }) catch {};
+            if (full) {
+                out.appendSlice(gpa, "\nsrc stages: ") catch {};
+                var tmp: std.ArrayList(u8) = .empty;
+                defer tmp.deinit(gpa);
+                flagNames(vk.PipelineStageFlags2, x.src_stages, &tmp, gpa);
+                out.appendSlice(gpa, tmp.items) catch {};
+                tmp.clearRetainingCapacity();
+                flagNames(vk.AccessFlags2, x.src_access, &tmp, gpa);
+                out.print(gpa, "\nsrc access: {s}", .{tmp.items}) catch {};
+                tmp.clearRetainingCapacity();
+                flagNames(vk.PipelineStageFlags2, x.dst_stages, &tmp, gpa);
+                out.print(gpa, "\ndst stages: {s}", .{tmp.items}) catch {};
+                tmp.clearRetainingCapacity();
+                flagNames(vk.AccessFlags2, x.dst_access, &tmp, gpa);
+                out.print(gpa, "\ndst access: {s}", .{tmp.items}) catch {};
+            }
+        },
+        .copy => |x| out.print(gpa, "{t}, {d} region{s}{s}", .{ x.kind, x.regions, if (x.regions == 1) "" else "s", if (x.bytes > 0) (std.fmt.allocPrint(gpa, ", {d} KiB", .{x.bytes / 1024}) catch "") else "" }) catch {},
+        .clear => |x| out.print(gpa, "{d} range{s}", .{ x.ranges, if (x.ranges == 1) "" else "s" }) catch {},
+    }
+    if (full) if (c.gpu) |g| out.print(gpa, "\nGPU: {d:.1} µs, from +{d:.1} µs", .{ @as(f64, @floatFromInt(g.end - g.start)) / 1000, @as(f64, @floatFromInt(g.start)) / 1000 }) catch {};
+    return out.items;
+}
+
+/// The frame inspector: capture one frame's commands (G), see where GPU time went
+/// on a timeline, browse the commands grouped by command buffer, inspect one.
+fn frameView(u: *Ui, a: *App) void {
+    const d = &a.dbg;
+    const fa = u.frameAllocator();
+    {
+        const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 10 });
+        defer head.end();
+        if (w.textButton(u, if (a.capture == .idle) "Capture frame (G)" else "capturing…", .{ .color = u.theme.colors.primary }).clicked) a.act(.capture_frame);
+        if (d.frame) |f| {
+            var timed: usize = 0;
+            for (f.commands) |c| timed += @intFromBool(c.gpu != null);
+            u.textf(.{}, .{ .color = dim, .face = .label, .wrap = true }, "{d} commands in {d} submissions · {d} timed · GPU span {d:.2} ms{s}", .{ f.commands.len, f.submits.len, timed, @as(f64, @floatFromInt(f.span_ns)) / 1e6, if (f.dropped > 0) " · some dropped" else "" });
+        } else _ = u.text(.{}, "Records every command of one frame, with GPU time per command.", .{ .color = dim, .face = .label, .wrap = true });
+    }
+    const f = d.frame orelse return;
+
+    // Timeline: each timed command as a bar at its GPU start/end.
+    _ = u.text(.{}, "GPU timeline (draw blue · dispatch purple · copy amber · clear grey)", .{ .color = dim, .face = .label });
+    const tl = fa.create(FrameTimeline) catch return;
+    tl.* = .{ .frame = &d.frame.?, .selected = d.selected };
+    _ = u.canvas(M.init().fillMaxWidth().height(40), .{ .ctx = tl, .draw = FrameTimeline.draw });
+
+    // Command list, grouped by command buffer (in order of first command).
+    const list = u.scrollColumn(M.init().fillMaxWidth().heightIn(0, 320).background(.{ 0, 0, 0, 0.25 }).rounded(6).padding(.all(4)), .{ .spacing = 1 });
+    var buffers: [32]vk.CommandBuffer = undefined;
+    var nb: usize = 0;
+    for (f.commands) |c| {
+        if (std.mem.indexOfScalar(vk.CommandBuffer, buffers[0..nb], c.cmd) == null and nb < buffers.len) {
+            buffers[nb] = c.cmd;
+            nb += 1;
+        }
+    }
+    for (buffers[0..nb], 0..) |cb, bi| {
+        const sub = for (f.submits, 0..) |s, si| {
+            if (std.mem.indexOfScalar(vk.CommandBuffer, s.cmds[0..s.n_cmds], cb) != null) break .{ si, s };
+        } else null;
+        u.key(bi + 10_000);
+        if (sub) |x| u.textf(M.init().padding(.xy(4, 4)), .{ .face = .label, .color = white }, "command buffer {d} → submit {d} ({d} wait{s}, {d} signal{s})", .{ bi + 1, x[0] + 1, x[1].waits, if (x[1].waits == 1) "" else "s", x[1].signals, if (x[1].signals == 1) "" else "s" }) else u.textf(M.init().padding(.xy(4, 4)), .{ .face = .label, .color = amber }, "command buffer {d} (not submitted during the capture)", .{bi + 1});
+        for (f.commands, 0..) |c, ci| {
+            if (c.cmd != cb) continue;
+            u.key(ci + 1);
+            const row = u.row(M.init().fillMaxWidth().height(22).padding(.{ .left = 6 + 14 * @as(f32, @floatFromInt(c.depth)), .right = 6 }).rounded(4).clickable(), .{ .spacing = 8 });
+            defer row.end();
+            if (row.interaction.clicked) d.selected = ci;
+            row.background(if (d.selected == ci) .{ 0.3, 0.55, 0.95, 0.35 } else if (row.interaction.hovered) .{ 1, 1, 1, 0.07 } else .{ 0, 0, 0, 0 });
+            u.spacer(M.init().size(6, 6).circle().background(kindColor(c.what)));
+            _ = u.text(M.init().width(84), kindName(c.what), .{ .face = .label, .color = if (c.what == .barrier) red else white });
+            _ = u.text(M.init().weighted(1), describe(d, c, false, fa), .{ .face = .label, .color = dim });
+            if (c.gpu) |g| u.textf(.{}, .{ .face = .label, .color = white }, "{d:.1} µs", .{@as(f64, @floatFromInt(g.end - g.start)) / 1000});
+        }
+    }
+    list.end();
+
+    // The selected command, in full.
+    if (d.selected) |si| if (si < f.commands.len) {
+        const c = f.commands[si];
+        const box = u.column(M.init().fillMaxWidth().background(.{ 0, 0, 0, 0.25 }).rounded(6).padding(.all(8)), .{ .spacing = 4 });
+        defer box.end();
+        u.textf(.{}, .{ .color = kindColor(c.what) }, "#{d} {s}", .{ c.seq, kindName(c.what) });
+        _ = u.text(M.init().fillMaxWidth(), describe(d, c, true, fa), .{ .face = .label, .wrap = true });
+    };
+}
+
+const FrameTimeline = struct {
+    frame: *const G.Trace.Frame,
+    selected: ?usize,
+    fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+        const t: *const FrameTimeline = @ptrCast(@alignCast(ctx));
+        const f = t.frame;
+        p.rect(r, off, 4);
+        if (f.span_ns == 0) return;
+        const span: f32 = @floatFromInt(f.span_ns);
+        // Lanes: draws/clears on top, dispatches below, copies at the bottom.
+        for (f.commands, 0..) |c, i| {
+            const g = c.gpu orelse continue;
+            const lane: f32 = switch (c.what) {
+                .dispatch => 1,
+                .copy => 2,
+                else => 0,
+            };
+            const x0 = r.x + r.w * @as(f32, @floatFromInt(g.start)) / span;
+            const x1 = r.x + r.w * @as(f32, @floatFromInt(g.end)) / span;
+            const lh = (r.h - 8) / 3;
+            const sel = t.selected == i;
+            p.rect(.{ .x = x0, .y = r.y + 4 + lane * lh, .w = @max(1.5, x1 - x0), .h = lh - 2 }, if (sel) white else kindColor(c.what), 1);
+        }
+    }
+};

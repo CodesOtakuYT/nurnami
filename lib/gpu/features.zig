@@ -52,6 +52,8 @@ pub const Features = struct {
     v12: vk.PhysicalDeviceVulkan12Features = .{
         .buffer_device_address = .true,
         .timeline_semaphore = .true,
+        // Frame capture resets its timestamp queries from the CPU (gpu.Trace).
+        .host_query_reset = .true,
         .vulkan_memory_model = .true,
         .vulkan_memory_model_device_scope = .true,
         .shader_float_16 = .true,

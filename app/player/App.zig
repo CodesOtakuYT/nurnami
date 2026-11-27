@@ -66,6 +66,8 @@ pub const Action = union(enum) {
     toggle_menu: Menu,
     close_menu,
     debug_page,
+    /// Record every command of the next frame (debug overlay, frame page).
+    capture_frame,
     quit,
 };
 
@@ -89,6 +91,8 @@ quads: gpu.Quads,
 // debug overlay
 page: Debug.Page = .hidden,
 dbg: Debug = .{},
+/// Frame capture: requested → recording (one tick) → stored in `dbg.frame`.
+capture: enum { idle, requested, recording } = .idle,
 
 // state
 volume: f32 = 1,
@@ -159,6 +163,7 @@ pub fn deinit(a: *App) void {
     a.resume_store.deinit();
     if (a.subs) |s| s.close();
     if (a.dropped_sub) |d| gpa.free(d);
+    a.dbg.deinit(gpa);
     a.win.destroy(); // the player and the OSD live in its tree
     a.dev.ctx.device.deviceWaitIdle() catch {}; // text resources outlive the frames using them
     a.win_layout.deinit();
@@ -401,7 +406,12 @@ fn actOrFail(a: *App, action: Action) !void {
             .hidden => .playback,
             .playback => .gpu,
             .gpu => .shaders,
-            .shaders => .hidden,
+            .shaders => .frame,
+            .frame => .hidden,
+        },
+        .capture_frame => {
+            a.capture = .requested;
+            a.page = .frame;
         },
         .quit => a.quit = true,
     }
@@ -435,4 +445,18 @@ pub fn update(a: *App) !void {
     }
     Ui.update(a);
     if (a.page != .hidden) a.dbg.sample(a.player);
+    // A capture spans exactly one tick: started before it, ended after it (here,
+    // on the next update).
+    switch (a.capture) {
+        .idle => {},
+        .requested => {
+            gpu.Trace.beginCapture();
+            a.capture = .recording;
+        },
+        .recording => {
+            a.capture = .idle;
+            const f = try gpu.Trace.endCapture(a.rt.gpa);
+            a.dbg.setFrame(a.rt.gpa, f, &a.dev.ctx);
+        },
+    }
 }
