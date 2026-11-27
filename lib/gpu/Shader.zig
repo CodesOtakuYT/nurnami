@@ -57,11 +57,14 @@ pub const Graphics = struct { vs: Ref, fs: Ref };
 /// their statistics come from one pipeline).
 pub fn createGraphics(ctx: *const Context, comptime V: type, comptime F: type) !Graphics {
     comptime std.debug.assert(V.stage == .vertex and F.stage == .fragment);
+    // Each handle is ours to destroy until registered; then the registry's.
     const vs = try createOne(ctx, .vertex, V.code, .{});
-    errdefer ctx.device.destroyShaderEXT(vs, null);
+    var vs_owned = true;
+    errdefer if (vs_owned) ctx.device.destroyShaderEXT(vs, null);
     const fs = try createOne(ctx, .fragment, F.code, .{});
     errdefer ctx.device.destroyShaderEXT(fs, null);
     const v = try register(ctx, vs, .{ .name = V.name, .stage = .vertex, .code = V.code, .partner = F.code });
+    vs_owned = false;
     errdefer ctx.resources.destroy(ctx, .shader, v.id);
     return .{ .vs = v, .fs = try register(ctx, fs, .{ .name = F.name, .stage = .fragment, .code = F.code, .partner = V.code }) };
 }

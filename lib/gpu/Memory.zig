@@ -254,14 +254,19 @@ pub fn importDmabuf(self: *Memory, handle: vk.Image, fd: std.posix.fd_t) !Alloca
     const req = self.device.getImageMemoryRequirements(handle);
     var fd_props: vk.MemoryFdPropertiesKHR = .{ .memory_type_bits = 0 };
     try self.device.getMemoryFdPropertiesKHR(.{ .dma_buf_ext = true }, fd, &fd_props);
-    const dup: std.posix.fd_t = @intCast(std.os.linux.fcntl(fd, std.os.linux.F.DUPFD_CLOEXEC, 3));
+    const r = std.os.linux.fcntl(fd, std.os.linux.F.DUPFD_CLOEXEC, 3);
+    if (std.os.linux.errno(r) != .SUCCESS) return error.DupFailed;
+    const dup: std.posix.fd_t = @intCast(r);
     const import: vk.ImportMemoryFdInfoKHR = .{ .handle_type = .{ .dma_buf_ext = true }, .fd = dup }; // Vulkan owns `dup` on success
     const ded: vk.MemoryDedicatedAllocateInfo = .{ .p_next = &import, .image = handle };
-    const memory = try self.device.allocateMemory(&.{
+    const memory = self.device.allocateMemory(&.{
         .p_next = &ded,
         .allocation_size = req.size,
         .memory_type_index = self.typeIndex(req.memory_type_bits & fd_props.memory_type_bits, .imported),
-    }, null);
+    }, null) catch |e| {
+        _ = std.os.linux.close(dup);
+        return e;
+    };
     errdefer self.device.freeMemory(memory, null);
     try self.device.bindImageMemory(handle, memory, 0);
     self.lock.lock();

@@ -42,9 +42,12 @@ pub fn alloc(self: *Upload, ctx: *const Context, gpa: std.mem.Allocator, timelin
         const reached = try timeline.completed(ctx);
         _ = self.ring.reclaim(reached, done);
         if (try self.ring.alloc(gpa, n, alignment, value)) |off| return .{ .mapped = self.slice.mapped[off..][0..n], .address = self.slice.address + off };
+        const oldest = self.ring.oldest().?;
+        // Full of this very submission's data: waiting would wait for ourselves.
+        if (oldest >= value) std.debug.panic("upload ring: one submission needs more than {d} MB", .{size >> 20});
         self.stalls += 1;
         log.warn("upload ring full ({d} MB in flight): waiting for the GPU", .{size >> 20});
-        try timeline.wait(ctx, self.ring.oldest().?);
+        try timeline.wait(ctx, oldest);
     }
 }
 
