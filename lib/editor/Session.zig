@@ -103,7 +103,7 @@ fn sayf(s: *Session, note: Note, comptime f: []const u8, args: anytype) void {
 /// Source (file) time of the frame on screen.
 pub fn frameSource(s: *const Session) i64 {
     const p = s.player;
-    return p.sourceAt(p.shown() orelse p.position());
+    return p.sourceAt(p.position());
 }
 
 /// A frame's duration (ns), from the stream rate.
@@ -114,7 +114,7 @@ pub fn frameNs(s: *const Session) i64 {
 
 /// Timeline time of the frame on screen.
 pub fn playhead(s: *const Session) i64 {
-    return s.player.shown() orelse s.player.position();
+    return s.player.position();
 }
 
 /// The clip under the playhead.

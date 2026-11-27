@@ -38,7 +38,7 @@ pub fn scrollbar(u: *Ui, s: *const ProjectSession, view: *View, header_w: f32) v
     defer row.end();
     const bar = u.box(M.init().weighted(1).fillMaxHeight().rounded(4).background(.{ 1, 1, 1, 0.008 }).clickable(), .{});
     defer bar.end();
-    const dur: f64 = @floatFromInt(@max(s.project.duration(), std.time.ns_per_s));
+    const dur: f64 = @floatFromInt(if (s.project.duration() > 0) s.project.duration() else std.time.ns_per_s);
     const bw = bar.interaction.rect.w;
     if (bw < 1 or view.width < 1) return;
     const span = @as(f64, view.width) * view.ns_per_px;
@@ -152,7 +152,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     // Last frame's layout (0 on the very first: nothing to fit to yet).
     const width = @max(1, it.rect.w);
     view.width = it.rect.w;
-    const dur = @max(p.duration(), std.time.ns_per_s);
+    const dur = if (p.duration() > 0) p.duration() else std.time.ns_per_s;
     if (view.fit and it.rect.w > 1) {
         view.ns_per_px = @as(f64, @floatFromInt(dur)) * 1.02 / width;
         view.start = 0;

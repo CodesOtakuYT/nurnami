@@ -673,8 +673,10 @@ fn fadeNs(sec: f32) i64 {
 /// head on the auxiliary lane, fading in (audio: crossfading).
 fn build(s: *ProjectSession) !Built {
     const gpa = s.gpa;
-    // Every track is the project's length (at least a second: an empty project).
-    const total = @max(s.project.duration(), std.time.ns_per_s);
+    // Every track is the project's length (an empty project plays a second of
+    // nothing; a short one plays exactly as long as it is).
+    const d = s.project.duration();
+    const total = if (d > 0) d else std.time.ns_per_s;
     var video: std.ArrayList(media.EditList) = .empty;
     errdefer {
         for (video.items) |l| l.deinit(gpa);
@@ -766,7 +768,7 @@ fn sync(s: *ProjectSession, at: i64) !void {
 
 /// Timeline time of the frame on screen.
 pub fn playhead(s: *const ProjectSession) i64 {
-    return s.player.shown() orelse s.player.position();
+    return s.player.position();
 }
 
 pub fn frameNs(s: *const ProjectSession) i64 {

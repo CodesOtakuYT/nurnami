@@ -13,6 +13,17 @@
 //! (media.AudioMix). Every lane follows the one clock; a seek lands when every
 //! lane has its frame.
 const Player = @This();
+pub const Status = struct {
+    pub const Phase = enum { landing, playing, paused, ended };
+    phase: Phase = .landing,
+    /// Where the playhead is (timeline time): what a seek lands on while it
+    /// lands, the clock while playing, where it's paused, the end once ended.
+    playhead: i64 = 0,
+    /// The frame on screen (timeline time) — once it's one of the current
+    /// position (not left from before a seek).
+    frame: ?i64 = null,
+    duration: i64 = 0,
+};
 const std = @import("std");
 const sys = @import("sys");
 const rt_mod = @import("root.zig");
@@ -60,6 +71,10 @@ stale_drawn: ?i64 = null,
 /// Where playback last started (media time): the position until the clock
 /// answers (the audio starting up).
 play_from: i64 = 0,
+/// What the player tells the world — computed in one place (`publish`) at
+/// every state change, seek and tick; everyone reads this, nobody derives.
+status_: Status = .{},
+
 /// The video's measured rate (media s per wall s) in unclocked mode, smoothed.
 rate: f32 = 1,
 rate_probe: ?struct { at: i64, pos: i64 } = null,
@@ -432,6 +447,7 @@ pub fn update(p: *Player) !void {
         .paused, .ended => {},
     }
     if (p.state != .landing) if (p.sound) |s| try s.fill();
+    p.publish();
 }
 
 const land_deadline_ns = 250 * std.time.ns_per_ms;
@@ -447,6 +463,7 @@ fn to(p: *Player, s: State) void {
         p.landing_since = sys.time.monotonicNs();
         p.stale_drawn = p.view.last_drawn;
     }
+    defer p.publish();
     log.debug("{t} → {t} (position {d} ms)", .{ p.state, s, @divTrunc(p.position(), std.time.ns_per_ms) });
     p.state = s;
 }
@@ -479,9 +496,9 @@ pub fn paused(p: *const Player) bool {
 /// with increasing timestamps (media time: the clocks stay continuous, joins and
 /// loops have no gap). Everything the player exposes — position, the frame shown,
 /// seek targets — is timeline time within a pass; media time stays inside.
-pub fn position(p: *Player) i64 {
-    if (p.state == .ended) return p.duration();
-    return p.fileTime(p.mediaPosition());
+/// The playhead (the published status's).
+pub fn position(p: *const Player) i64 {
+    return p.status_.playhead;
 }
 
 /// Media time → timeline time (within a pass).
@@ -490,13 +507,43 @@ pub fn fileTime(p: *const Player, media_ns: i64) i64 {
     return if (dur > 0) @mod(media_ns, dur) else media_ns;
 }
 
-/// The frame on screen (timeline time), if one was drawn — while a seek is
-/// landing, where it lands (the frame still shown is from before it).
+/// The player's published status (see `Status`).
+pub fn status(p: *const Player) Status {
+    return p.status_;
+}
+
+/// The frame on screen (timeline time), once it's of the current position.
 pub fn shown(p: *const Player) ?i64 {
-    if (p.state == .landing) return p.fileTime(p.state.landing.target);
-    const t = p.view.last_drawn orelse return null;
-    if (p.stale_drawn) |old| if (old == t) return null; // still the frame from before the seek
-    return p.fileTime(t);
+    return p.status_.frame;
+}
+
+/// Compute the status: the one place the player's state becomes what others see.
+fn publish(p: *Player) void {
+    const dur = p.duration();
+    var st: Status = .{ .duration = dur };
+    switch (p.state) {
+        .landing => |l| {
+            st.phase = .landing;
+            st.playhead = p.fileTime(l.target);
+        },
+        .paused => |at| {
+            st.phase = .paused;
+            st.playhead = p.fileTime(at);
+        },
+        .ended => {
+            st.phase = .ended;
+            st.playhead = dur;
+        },
+        .playing => {
+            st.phase = .playing;
+            st.playhead = std.math.clamp(p.fileTime(p.mediaPosition()), 0, dur);
+        },
+    }
+    if (p.state != .landing) if (p.view.last_drawn) |t| {
+        const fresh = if (p.stale_drawn) |old| old != t else true;
+        if (fresh) st.frame = p.fileTime(t);
+    };
+    p.status_ = st;
 }
 
 /// Timeline time → the file's time (where in the source it plays).
@@ -626,6 +673,7 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
         p.pending = .{ .t = m, .how = how };
         p.state.landing.target = m;
         p.state.landing.then = then;
+        p.publish();
         return;
     }
     p.pending = null;

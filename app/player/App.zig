@@ -618,7 +618,7 @@ pub const Analyser = struct {
 /// The source (file) time of the frame on screen — strokes are keyed to it, and
 /// cuts land on it (the player's timeline may be a cut of the file).
 pub fn frameTime(a: *App) i64 {
-    return a.player.sourceAt(a.player.shown() orelse a.player.position());
+    return a.player.sourceAt(a.player.position());
 }
 
 /// A frame's duration (ns), from the stream rate.

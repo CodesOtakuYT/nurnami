@@ -233,7 +233,12 @@ fn actOrFail(a: *Workspace, action: Action) !void {
         },
         .frame_step => |d| {
             p.setPaused(true);
-            try p.seek(p.position() + d * a.session.frameNs(), .exact);
+            // On the frame grid: the frame nearest the playhead (it may be anywhere
+            // within one, after a pause), the next one over — landed a quarter frame
+            // into it, so that frame and no other is the one shown.
+            const f = a.session.frameNs();
+            const k = @divFloor(a.session.playhead() + @divTrunc(f, 2), f) + d;
+            try p.seek(@max(0, k * f + @divTrunc(f, 4)), .exact);
         },
         .seek_by_s => |s| try p.seek(p.position() + @as(i64, @intFromFloat(s * std.time.ns_per_s)), .exact),
         .seek_to => |f| try p.seek(@intFromFloat(std.math.clamp(f, 0, 1) * @as(f32, @floatFromInt(p.duration()))), .exact),
@@ -294,14 +299,14 @@ fn actOrFail(a: *Workspace, action: Action) !void {
         },
         .source_seek => |sk| if (a.source) |src| try src.player.seek(@intFromFloat(std.math.clamp(sk.frac, 0, 1) * @as(f32, @floatFromInt(src.player.duration()))), if (sk.scrub) .scrub else .exact),
         .source_mark_in => if (a.source) |*src| {
-            src.in = src.player.shown() orelse src.player.position();
+            src.in = src.player.position();
             if (src.out) |o| if (o <= src.in.?) {
                 src.out = null;
             };
         },
         .source_mark_out => if (a.source) |*src| {
             const f = src.player.view.queue.fps_ns;
-            src.out = (src.player.shown() orelse src.player.position()) + @divTrunc(if (f > 0) f else std.time.ns_per_s / 30, 2);
+            src.out = (src.player.position()) + @divTrunc(if (f > 0) f else std.time.ns_per_s / 30, 2);
             if (src.in) |i| if (i >= src.out.?) {
                 src.in = null;
             };
