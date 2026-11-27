@@ -231,7 +231,9 @@ fn playVirtual(self: *Stream) void {
     const take = @min(due, self.write - self.read);
     // Frame `read` started playing at `last` (if there was one to play).
     if (take > 0) self.track(self.read, last);
-    if (take < due) self.ref = null; // ran dry: re-measured with the next audio
+    // Ran dry: an underrun is re-measured with the next audio — but after the
+    // source finished it's the end, and time goes on from the line as it was.
+    if (take < due and !self.finished) self.ref = null;
     self.read += take;
     self.underrun_frames += due - take;
     self.handed += due;
@@ -420,4 +422,28 @@ fn processPlayback(self: *Stream) void {
     d.chunk.*.stride = @intCast(stride);
     d.chunk.*.size = @intCast(frames * stride);
     _ = c.pw_stream_queue_buffer(self.sink.pipewire, pwb);
+}
+
+test "virtual device: after the source finished, running dry ends nothing — the clock goes on" {
+    const gpa = std.testing.allocator;
+    var loop = sys.Loop.init(8);
+    defer loop.deinit();
+    sys.time.useVirtual();
+    defer sys.time.useReal();
+    var s: Stream = undefined;
+    try s.init(gpa, .{ .virtual = &loop }, .{ .name = "t", .ring_frames = 4800 });
+    defer s.deinit();
+    s.start();
+    var frames: [480 * 2]f32 = @splat(0);
+    _ = s.push(&frames); // 10 ms of audio
+    s.finished = true;
+    // A late wake: 50 ms pass at once (far more than is queued).
+    const t0 = sys.time.monotonicNs();
+    sys.time.advanceTo(t0 + 50 * std.time.ns_per_ms);
+    s.pump();
+    const c1 = s.clockAt(sys.time.monotonicNs()).?;
+    sys.time.advanceTo(t0 + 100 * std.time.ns_per_ms);
+    const c2 = s.clockAt(sys.time.monotonicNs()).?;
+    try std.testing.expect(c2.heard > c1.heard); // still running
+    try std.testing.expect(c2.heard >= 4000); // ≈ 100 ms at 48 kHz from the start
 }
