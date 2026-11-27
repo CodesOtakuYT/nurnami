@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_atomic_float : require
+#include "interp_common.glsl"
+// Forward softmax splatting (Niklaus & Liu 2020), as codotaka2 measured best:
+// every estimation pixel of one frame moves along its own vector to time t and
+// adds its (linear) colour to the accumulator with weight exp(z) — where splats
+// collide the most plausible foreground dominates, uncovered background only
+// gets splats from the frame that shows it. Run for a (mode 0) and b (mode 1).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+void splat(Accum acc, vec2 x, vec3 color, float w) {
+    ivec2 size = ivec2(p.est);
+    vec2 q = x - 0.5;
+    ivec2 i0 = ivec2(floor(q));
+    vec2 f = fract(q);
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 i = i0 + o;
+        if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i, size))) continue;
+        float bw = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * w;
+        if (bw <= 0.0) continue;
+        uint idx = uint(i.y * size.x + i.x);
+        atomicAdd(acc.v[idx].x, color.r * bw);
+        atomicAdd(acc.v[idx].y, color.g * bw);
+        atomicAdd(acc.v[idx].z, color.b * bw);
+        atomicAdd(acc.v[idx].w, bw);
+    }
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, ivec2(p.est)))) return;
+    vec2 x = vec2(id) + 0.5;
+    float t = p.t;
+    bool from_a = p.mode == 0u;
+    // This frame's motion toward the other, the way back, and the camera's.
+    vec2 v = from_a ? flowAt(p.f01, x) : flowAt(p.f10, x);
+    vec2 back = from_a ? flowAt(p.f10, x + v) : flowAt(p.f01, x + v);
+    vec2 g = vectorAt(p.global_v, ivec2(0));
+    vec2 camera = from_a ? -g : g;
+    vec3 own = encodedAt(from_a ? p.a : p.b, x);
+    vec3 other = encodedAt(from_a ? p.b : p.a, x + v);
+    // Importance: brightness constancy along the vector, forward–backward
+    // consistency, motion standing out from the camera's (foreground).
+    float z = -p.z.x * colorDiff(own, other) - p.z.y * min(length(v + back), 8.0) + p.z.z * min(length(v - camera), 20.0);
+    float time_weight = from_a ? 1.0 - t : t;
+    float w = time_weight * exp(clamp(z, -15.0, 6.0));
+    vec2 dest = x + (from_a ? t : 1.0 - t) * v;
+    Accum acc = Accum(p.accum);
+    splat(acc, dest, linearOf(own), w);
+    // Frame-level reliability: pixels whose vector holds (unrelated frames —
+    // dissolves, cuts — have almost none, and the resolve crossfades).
+    if (colorDiff(own, other) < 0.08 && length(v + back) < 1.5) atomicAdd(acc.v[uint(p.est.x * p.est.y)].x, 1.0);
+}

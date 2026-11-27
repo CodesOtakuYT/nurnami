@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "interp_common.glsl"
+// The in-between frame at output size: the splats (bilinear over covered
+// estimation texels) where the vectors show motion, the full-resolution
+// crossfade where nothing moves (the splat, built at the estimation size, would
+// only soften static content) or nothing landed, and the crossfade for the whole
+// frame when few vectors hold (dissolves, cuts). Output as the mixer writes:
+// linear light normalized to the surface's range.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+vec4 splatAt(Accum acc, ivec2 i) {
+    ivec2 size = ivec2(p.est);
+    if (any(lessThan(i, ivec2(0))) || any(greaterThanEqual(i, size))) return vec4(0);
+    vec4 a = acc.v[i.y * size.x + i.x];
+    return a.w > 1e-6 ? vec4(a.rgb / a.w, 1.0) : vec4(0);
+}
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, p.out_size))) return;
+    vec2 uv = (vec2(id) + 0.5) / vec2(p.out_size);
+    vec2 x = uv * vec2(p.est);
+    Accum acc = Accum(p.accum);
+    vec2 q = x - 0.5;
+    ivec2 i0 = ivec2(floor(q));
+    vec2 f = fract(q);
+    vec4 c = splatAt(acc, i0) * (1.0 - f.x) * (1.0 - f.y) + splatAt(acc, i0 + ivec2(1, 0)) * f.x * (1.0 - f.y)
+           + splatAt(acc, i0 + ivec2(0, 1)) * (1.0 - f.x) * f.y + splatAt(acc, i0 + ivec2(1, 1)) * f.x * f.y;
+    vec3 ca = linearOf(texelFetch(frames[p.a], ivec2(id), 0).rgb);
+    vec3 cb = linearOf(texelFetch(frames[p.b], ivec2(id), 0).rgb);
+    vec3 crossfade = mix(ca, cb, p.t);
+    float motion = max(length(flowAt(p.f10, x)), length(flowAt(p.f01, x)));
+    float moving = smoothstep(0.25, 1.0, motion);
+    vec3 col = c.w > 1e-3 ? mix(crossfade, c.rgb / c.w, moving) : crossfade;
+    float reliable = acc.v[uint(p.est.x * p.est.y)].x / (2.0 * float(p.est.x * p.est.y));
+    col = mix(crossfade, col, smoothstep(0.25, 0.5, reliable));
+    imageStore(images[p.dst], ivec2(id), vec4(col, 1.0));
+}

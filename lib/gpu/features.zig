@@ -15,6 +15,7 @@ pub const extensions = [_][*:0]const u8{
     vk.device_extensions.nv_cooperative_matrix_2.name,
     vk.device_extensions.khr_shader_bfloat_16.name,
     vk.device_extensions.nv_optical_flow.name,
+    vk.device_extensions.ext_shader_atomic_float.name,
     vk.device_extensions.khr_external_memory_fd.name,
     vk.device_extensions.ext_external_memory_dma_buf.name,
     // Imported dmabufs (screencast frames) are acquired from their producer's queue.
@@ -103,6 +104,8 @@ pub const Features = struct {
         .shader_b_float_16_cooperative_matrix = .true,
     },
     optical_flow: vk.PhysicalDeviceOpticalFlowFeaturesNV = .{ .optical_flow = .true },
+    /// Float atomic add on buffers (softmax splatting accumulates colors).
+    atomic_float: vk.PhysicalDeviceShaderAtomicFloatFeaturesEXT = .{ .shader_buffer_float_32_atomic_add = .true },
     video_maintenance1: vk.PhysicalDeviceVideoMaintenance1FeaturesKHR = .{ .video_maintenance_1 = .true },
 
     /// All-false copy with the same chain, for querying.
