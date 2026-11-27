@@ -16,11 +16,12 @@ void main() {
     if (i >= p.n_shapes) return;
     Shape s = p.shapes.s[i];
     if (s.stroke_paint == none) return;
+    uint stroke_segs = p.outs.s[i].stroke_segs;
     uint run_start = 0u;
     float at = 0.0;
     uint sub_start = 0u; // first segment of the current subpath
-    for (uint k = 0; k <= s.stroke_segs; k++) {
-        bool end = k == s.stroke_segs;
+    for (uint k = 0; k <= stroke_segs; k++) {
+        bool end = k == stroke_segs;
         vec4 sg = end ? vec4(0) : p.segs.s[s.seg_start + k];
         bool gap = k != 0u && !end && distance(sg.xy, p.segs.s[s.seg_start + k - 1u].zw) > 1e-3;
         if (k != 0u && (gap || end)) {

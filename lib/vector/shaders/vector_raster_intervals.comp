@@ -1,0 +1,7 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+// Strokes with dashes and trims: the arc-length interval loops.
+#define STROKE_INTERVALS
+#include "vector_raster.glsl"

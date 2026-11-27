@@ -78,15 +78,17 @@ pub const Shape = extern struct {
     pt_count: u32,
     curve_start: u32,
     curve_count: u32,
+    /// Reserved segment range (worst case); the GPU flattens adaptively into it and
+    /// reports the count used in ShapeOut.
     seg_start: u32,
-    seg_count: u32,
+    seg_cap: u32,
     fill_paint: u32,
     stroke_paint: u32,
     fill_rule: u32,
     stroke_width: f32,
     opacity: f32,
-    /// Leading segments a stroke follows (the rest close open subpaths for the fill).
-    stroke_segs: u32,
+    /// Leading curves a stroke follows (the rest close open subpaths for the fill).
+    stroke_curves: u32,
     /// Stroke trim (fractions of length; per subpath when trim_each ≠ 0).
     trim_begin: f32,
     trim_end: f32,
@@ -100,7 +102,7 @@ pub const Shape = extern struct {
     dash_count: u32,
     dash_offset: f32,
 };
-const ShapeOut = extern struct { bbox: [4]f32, inv: [6]f32, stroke_half: f32 };
+const ShapeOut = extern struct { bbox: [4]f32, inv: [6]f32, stroke_half: f32, seg_count: u32, stroke_segs: u32 };
 pub const Curve = extern struct { shape: u32, kind: u32, p: u32, seg: u32 };
 pub const Paint = extern struct {
     kind: u32,
@@ -121,7 +123,8 @@ pub const op_draw: u32 = 0;
 pub const max_depth = 8;
 
 pub const none: u32 = std.math.maxInt(u32);
-pub const cubic_segments = 16; // matches vector_flatten.comp
+/// Segments reserved per cubic: the most adaptive flattening emits (vector_common.glsl).
+pub const max_cubic_segments = 64;
 
 /// One frame of a document, ready to upload.
 pub const Scene = struct {
@@ -135,6 +138,9 @@ pub const Scene = struct {
     ops: std.ArrayList(Op) = .empty,
     segments: u32 = 0,
     depth: u32 = 0,
+    /// Some stroke is dashed or trimmed: the raster variant with the arc-length
+    /// interval loops (the plain one skips them and their register cost).
+    intervals: bool = false,
 
     pub fn deinit(s: *Scene) void {
         s.shapes.deinit(s.gpa);
@@ -217,7 +223,7 @@ pub const Scene = struct {
         if (cur != null and start != null and cur.? != start.?) try closes.append(s.gpa, .{ cur.?, start.? });
         // Fills close every subpath implicitly (winding needs closed loops); strokes
         // must not follow those edges, so they come last.
-        const stroke_segs = s.segments - seg_start;
+        const stroke_curves: u32 = @as(u32, @intCast(s.curves.items.len)) - curve_start;
         for (closes.items) |cl| {
             try s.points.append(s.gpa, s.points.items[cl[0]]);
             try s.points.append(s.gpa, s.points.items[cl[1]]);
@@ -230,13 +236,13 @@ pub const Scene = struct {
             .curve_start = curve_start,
             .curve_count = @as(u32, @intCast(s.curves.items.len)) - curve_start,
             .seg_start = seg_start,
-            .seg_count = s.segments - seg_start,
+            .seg_cap = s.segments - seg_start,
             .fill_paint = try s.addPaint(sh.fill, false),
             .stroke_paint = if (sh.stroke_width > 0) try s.addPaint(sh.stroke, false) else none,
             .fill_rule = sh.fill_rule,
             .stroke_width = sh.stroke_width,
             .opacity = sh.opacity,
-            .stroke_segs = stroke_segs,
+            .stroke_curves = stroke_curves,
             .trim_begin = sh.trim_begin,
             .trim_end = sh.trim_end,
             .trim_each = sh.trim_each,
@@ -248,11 +254,12 @@ pub const Scene = struct {
             .dash_offset = sh.dash_offset,
         });
         if (sh.n_dash > 0) try s.dashes.appendSlice(s.gpa, sh.dash[0..sh.n_dash]);
+        if (sh.stroke_width > 0 and (sh.n_dash > 0 or sh.trim_begin > 0.0001 or sh.trim_end < 0.9999)) s.intervals = true;
     }
 
     fn addCurve(s: *Scene, shape: u32, kind: u32, p: u32) !void {
         try s.curves.append(s.gpa, .{ .shape = shape, .kind = kind, .p = p, .seg = s.segments });
-        s.segments += if (kind == 3) cubic_segments else 1;
+        s.segments += if (kind == 3) max_cubic_segments else 1;
     }
 };
 
@@ -298,6 +305,7 @@ pub const Renderer = struct {
     flatten: gpu.Shader.Ref,
     measure: gpu.Shader.Ref,
     raster: gpu.Shader.Ref,
+    raster_intervals: gpu.Shader.Ref,
 
     pub fn init(ctx: *const gpu.Context) !Renderer {
         return .{
@@ -305,6 +313,7 @@ pub const Renderer = struct {
             .flatten = try gpu.Shader.create(ctx, spirv.@"vector_flatten.comp"),
             .measure = try gpu.Shader.create(ctx, spirv.@"vector_measure.comp"),
             .raster = try gpu.Shader.create(ctx, spirv.@"vector_raster.comp"),
+            .raster_intervals = try gpu.Shader.create(ctx, spirv.@"vector_raster_intervals.comp"),
         };
     }
 
@@ -313,6 +322,7 @@ pub const Renderer = struct {
         gpu.Shader.destroy(ctx, r.flatten);
         gpu.Shader.destroy(ctx, r.measure);
         gpu.Shader.destroy(ctx, r.raster);
+        gpu.Shader.destroy(ctx, r.raster_intervals);
     }
 
     /// Document → pixel mapping: scale then offset.
@@ -393,6 +403,7 @@ pub const Renderer = struct {
         gpu.Shader.bindCompute(cmd, r.bounds);
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((n_shapes + 63) / 64, 1, 1);
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read); // curve offsets
         gpu.Shader.bindCompute(cmd, r.flatten);
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((n_curves + 63) / 64, 1, 1);
@@ -401,7 +412,7 @@ pub const Renderer = struct {
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((n_shapes + 63) / 64, 1, 1);
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read);
-        gpu.Shader.bindCompute(cmd, r.raster);
+        gpu.Shader.bindCompute(cmd, if (s.intervals) r.raster_intervals else r.raster);
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((size[0] + 15) / 16, (size[1] + 15) / 16, 1);
     }
@@ -486,7 +497,7 @@ test "svg → scene: shapes, curves, paints" {
     try std.testing.expectEqual(@as(usize, 3), s.shapes.items.len);
     try std.testing.expect(s.shapes.items[0].fill_paint != none and s.shapes.items[0].stroke_paint == none);
     try std.testing.expect(s.shapes.items[1].stroke_paint != none);
-    try std.testing.expect(s.segments > 4 + 4 * cubic_segments - 1); // rect edges + circle cubics
+    try std.testing.expect(s.segments > 4 + 4 * max_cubic_segments - 1); // rect edges + circle cubics
 }
 
 /// Render `d`'s current frame on the GPU and compare it with ThorVG's CPU reference,
@@ -684,6 +695,10 @@ test "heavy scene: GPU time per pass (tiled raster)" {
         total += g.end - g.start;
         k += 1;
     };
+    if (ctx.resources.shaders(gpa)) |all| {
+        defer gpa.free(all);
+        for (all) |*e| if (std.mem.startsWith(u8, e.info.name, "vector")) std.debug.print("{s}: {d} registers ({?} warps/SM), {d} bytes local memory\n", .{ e.info.name, e.get("Register Count") orelse -1, e.warpsByRegisters(), e.get("Local Memory Size") orelse -1 });
+    } else |_| {}
     std.debug.print("heavy scene ({d} shapes, {d} segments) at {d}²: bounds {d:.3} ms, flatten {d:.3} ms, measure {d:.3} ms, raster {d:.3} ms, total {d:.3} ms\n", .{ s.shapes.items.len, s.segments, n, @as(f64, @floatFromInt(passes[0])) / 1e6, @as(f64, @floatFromInt(passes[1])) / 1e6, @as(f64, @floatFromInt(passes[2])) / 1e6, @as(f64, @floatFromInt(passes[3])) / 1e6, @as(f64, @floatFromInt(total)) / 1e6 });
     try std.testing.expect(total < 50 * std.time.ns_per_ms);
 }

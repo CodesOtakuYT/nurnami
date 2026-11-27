@@ -147,7 +147,10 @@ pub fn capture(ctx: *const Context, e: *Entry) !void {
             out.value = switch (st.format) {
                 .bool32_khr => @floatFromInt(@intFromEnum(st.value.b_32)),
                 .int64_khr => @floatFromInt(st.value.i_64),
-                .uint64_khr => @floatFromInt(st.value.u_64),
+                // NVIDIA sets bit 36 of "Local Memory Size" on every executable
+                // (2^36 with no local memory, 2^36 + 128 for a 128-byte spilled
+                // array): the size is the low 32 bits.
+                .uint64_khr => @floatFromInt(if (std.mem.eql(u8, nm, "Local Memory Size")) st.value.u_64 & 0xffff_ffff else st.value.u_64),
                 .float64_khr => st.value.f_64,
                 _ => 0,
             };
