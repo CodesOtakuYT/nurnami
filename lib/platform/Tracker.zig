@@ -1,5 +1,5 @@
 //! Commit → scanout tracking for one surface: pairs each commit (by the feedback
-//! sequence number `wl.Surface.requestFeedback` returned) with its presentation
+//! sequence number the surface's `commit` returned) with its presentation
 //! result, learns the commit→scanout latency, and keeps (tag, scanout time) samples
 //! so callers can measure e.g. A/V error against a media clock.
 //!
@@ -8,7 +8,7 @@
 const Tracker = @This();
 const std = @import("std");
 const sys = @import("sys");
-const wl = @import("wl");
+const platform = @import("root.zig");
 
 pub const Sample = struct { tag: i64, scanout_ns: i64 };
 
@@ -22,6 +22,8 @@ samples: [256]Sample = undefined,
 samples_total: u64 = 0,
 presented: u64 = 0,
 discarded: u64 = 0,
+/// Commits the surface could not ask feedback for (too many in flight).
+dropped: u64 = 0,
 
 /// Record a commit made with feedback sequence `seq` (null = no feedback this time).
 /// `tag` is caller data, e.g. the media time the frame represents.
@@ -34,10 +36,13 @@ pub fn committed(t: *Tracker, seq: ?u64, commit_ns: i64, tag: i64) void {
 
 /// Consume new feedback from a surface's feedback ring (`total` results so far;
 /// call once per tick).
-pub fn update(t: *Tracker, log: *const [wl.Surface.log_len]wl.Surface.Feedback, total: u64) void {
-    if (total > t.log_seen + wl.Surface.log_len) t.log_seen = total - wl.Surface.log_len;
+pub fn update(t: *Tracker, fl: platform.FeedbackLog) void {
+    const log = fl.log;
+    const total = fl.total;
+    t.dropped = fl.dropped;
+    if (total > t.log_seen + platform.log_len) t.log_seen = total - platform.log_len;
     while (t.log_seen < total) : (t.log_seen += 1) {
-        const ev = log[t.log_seen % wl.Surface.log_len];
+        const ev = log[t.log_seen % platform.log_len];
         // Feedback arrives in commit order; skip pending commits it doesn't answer
         // (commits made by others without going through this tracker).
         while (t.pending_head < t.pending_tail and t.pending[t.pending_head % t.pending.len].seq < ev.seq) t.pending_head += 1;
@@ -65,17 +70,15 @@ pub fn recent(t: *const Tracker) []const Sample {
 
 test "matches feedback by sequence, ignoring foreign commits" {
     var t: Tracker = .{};
-    var s: wl.Surface = undefined;
-    s.log_total = 0;
+    var log: [platform.log_len]platform.Feedback = undefined;
     t.committed(1, 1000, 11);
     t.committed(3, 2000, 33);
     // seq 2 was someone else's commit; 1 presented, 2 presented, 3 discarded
-    const pr = wl.Surface.Presented{ .time_ns = 21000, .refresh_ns = 0, .seq = 0, .flags = 0 };
-    s.log[0] = .{ .seq = 1, .presented = pr };
-    s.log[1] = .{ .seq = 2, .presented = pr };
-    s.log[2] = .{ .seq = 3, .presented = null };
-    s.log_total = 3;
-    t.update(&s.log, s.log_total);
+    const pr = platform.Presented{ .time_ns = 21000, .refresh_ns = 0, .seq = 0, .flags = 0 };
+    log[0] = .{ .seq = 1, .presented = pr };
+    log[1] = .{ .seq = 2, .presented = pr };
+    log[2] = .{ .seq = 3, .presented = null };
+    t.update(.{ .log = &log, .total = 3 });
     try std.testing.expectEqual(@as(u64, 1), t.presented);
     try std.testing.expectEqual(@as(u64, 1), t.discarded);
     try std.testing.expectEqual(@as(i64, 11), t.recent()[0].tag);

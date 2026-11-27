@@ -57,6 +57,12 @@ pub fn init(self: *Window, d: *Display, title: [:0]const u8, width: i32, height:
     while (self.pending == null) d.roundtrip();
 }
 
+/// A close asked for since the last call (cleared: declining it is allowed).
+pub fn takeCloseRequest(self: *Window) bool {
+    defer self.close_requested = false;
+    return self.close_requested;
+}
+
 pub fn setFullscreen(self: *Window, on: bool) void {
     if (on) c.xdg_toplevel_set_fullscreen(self.toplevel, null) else c.xdg_toplevel_unset_fullscreen(self.toplevel);
 }

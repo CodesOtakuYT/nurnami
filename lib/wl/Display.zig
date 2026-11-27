@@ -8,6 +8,7 @@ const Input = @import("Input.zig");
 const Dmabuf = @import("Dmabuf.zig");
 const Output = @import("Output.zig");
 const Color = @import("Color.zig");
+const Surface = @import("Surface.zig");
 
 pub const Globals = struct {
     wl_compositor: *c.struct_wl_compositor,
@@ -61,6 +62,8 @@ dmabuf: Dmabuf,
 gpa: std.mem.Allocator,
 /// Live outputs (hotplug-aware).
 outputs: std.ArrayList(*Output) = .empty,
+/// Live surfaces (they track the outputs they're on; a removed output leaves them).
+surfaces: std.ArrayList(*Surface) = .empty,
 /// What the compositor's color management supports (wp_color_manager_v1 events).
 color: ColorCaps = .{},
 /// Image descriptions (created once per distinct color space).
@@ -69,6 +72,9 @@ descriptions: Color = undefined,
 presentation_clock: u32 = 0,
 seen: [global_names.len]bool = @splat(false),
 poll_op: sys.Op = .{ .callback = onReadable },
+/// The socket was full: armed for POLLOUT, the flush retried when writable.
+out_op: sys.Op = .{ .callback = onWritable },
+out_polling: bool = false,
 loop: ?*sys.Loop = null,
 /// We hold libwayland's read intent (prepare_read) between `flush` and the fd
 /// becoming readable. Never across user code: roundtrips would deadlock on it.
@@ -105,6 +111,8 @@ pub fn deinit(self: *Display, gpa: std.mem.Allocator) void {
     self.descriptions.deinit(gpa);
     for (self.outputs.items) |o| o.destroy(gpa);
     self.outputs.deinit(gpa);
+    std.debug.assert(self.surfaces.items.len == 0);
+    self.surfaces.deinit(gpa);
     self.dmabuf.deinit(gpa);
     for (self.seats.items) |i| i.destroy(gpa);
     self.seats.deinit(gpa);
@@ -139,11 +147,31 @@ pub fn flush(self: *Display) void {
         }
         self.prepared = true;
     }
-    if (c.wl_display_flush(self.display) < 0) std.debug.panic("wl: flush failed", .{});
+    self.send();
     if (!self.polling) {
         self.loop.?.poll(&self.poll_op, c.wl_display_get_fd(self.display), std.os.linux.POLL.IN);
         self.polling = true;
     }
+}
+
+/// Write queued requests. A full socket (EAGAIN: a burst of requests — many layers,
+/// a restack, a resize storm) is normal: the rest goes when the fd is writable
+/// (POLLOUT through the loop). Any other error is a dead connection.
+fn send(self: *Display) void {
+    if (c.wl_display_flush(self.display) >= 0) return;
+    const e: std.posix.E = @enumFromInt(std.c._errno().*);
+    if (e != .AGAIN) std.debug.panic("wl: flush failed: {t}", .{e});
+    if (!self.out_polling) {
+        self.loop.?.poll(&self.out_op, c.wl_display_get_fd(self.display), std.os.linux.POLL.OUT);
+        self.out_polling = true;
+    }
+}
+
+fn onWritable(op: *sys.Op, res: i32) void {
+    const self: *Display = @fieldParentPtr("out_op", op);
+    self.out_polling = false;
+    if (res < 0) std.debug.panic("wl: poll errno {d}", .{-res});
+    self.send();
 }
 
 fn onReadable(op: *sys.Op, res: i32) void {
@@ -193,6 +221,7 @@ fn onGlobal(data: ?*anyopaque, reg: ?*c.struct_wl_registry, name: u32, iface: [*
 fn onGlobalRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callconv(.c) void {
     const self: *Display = @ptrCast(@alignCast(data));
     for (self.outputs.items, 0..) |o, i| if (o.global == name) {
+        for (self.surfaces.items) |s| s.outputGone(o.output);
         o.destroy(self.gpa);
         _ = self.outputs.swapRemove(i);
         return;

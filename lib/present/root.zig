@@ -2,7 +2,6 @@
 //! The only layer that knows both Vulkan and Wayland.
 pub const Buffer = @import("Buffer.zig");
 pub const Swapchain = @import("Swapchain.zig");
-pub const Tracker = @import("Tracker.zig");
 
 const std = @import("std");
 const gpu = @import("gpu");
@@ -64,9 +63,10 @@ test "swapchain: 60 frames with presentation feedback" {
     while (sc.frames < 60) {
         if (sc.ready()) {
             const cmd = try e.rec.begin(ctx);
-            const f = try sc.next(ctx, cmd);
+            const f = try sc.next(ctx, cmd, ctx.main.family);
             const t: f32 = @as(f32, @floatFromInt(sc.frames)) / 60.0;
             cmd.clearColorImage(f.image.handle, gpu.Image.layout, &.{ .float_32 = .{ t, 0.2, 1 - t, 1 } }, &.{gpu.Image.range()});
+            sc.finish(f, cmd, ctx.main.family);
             const v = try e.rec.submit(ctx, f.waits(), &.{f.signal});
             try sc.present(ctx, f, &e.rec.timeline, v);
             _ = e.w.root.commit();
@@ -125,8 +125,10 @@ test "external buffers: producer-owned dmabuf images shown on a cropped subsurfa
         const k = i % 2;
         while (!bufs[k].idle) e.pump();
         const cmd = try e.rec.begin(ctx);
-        imgs[k].initBarrier(cmd, gpu.Scope.transfer_write);
+        // Ours on first use, then taken back from the compositor's queue each time.
+        if (imgs[k].needs_init) imgs[k].initBarrier(cmd, gpu.Scope.transfer_write) else imgs[k].acquireForeign(cmd, ctx.main.family, gpu.Scope.transfer_write);
         cmd.clearColorImage(imgs[k].handle, gpu.Image.layout, &.{ .float_32 = .{ 0, @floatFromInt(k), 1, 1 } }, &.{gpu.Image.range()});
+        imgs[k].releaseForeign(cmd, ctx.main.family, gpu.Scope.transfer_write);
         // Producer protocol: wait the release sync_file, signal its own fence.
         const rel = bufs[k].releaseSyncFile();
         var v: u64 = undefined;

@@ -191,6 +191,13 @@ fn pick(self: *Recorder, ctx: *const Context) !usize {
     return oldest;
 }
 
+/// The timeline value by which everything recorded so far has run: the open
+/// command buffer's (it may be recording right now, e.g. a UI callback inside a
+/// frame), else the last submission's. Retire resources used so far after it.
+pub fn horizon(self: *const Recorder) u64 {
+    return self.open orelse self.timeline.value;
+}
+
 pub fn wait(self: *const Recorder, ctx: *const Context, value: u64) !void {
     try self.timeline.wait(ctx, value);
 }

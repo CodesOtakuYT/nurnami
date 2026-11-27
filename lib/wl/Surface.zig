@@ -117,6 +117,9 @@ next_seq: u64 = 1,
 /// Feedback objects in flight (with their sequence numbers); destroyed with the
 /// surface so late events can't reach freed memory.
 feedbacks: [8]?struct { fb: *c.struct_wp_presentation_feedback, seq: u64 } = @splat(null),
+/// Commits that asked for feedback while all `feedbacks` were in flight (the
+/// compositor far behind): they get none.
+feedback_dropped: u64 = 0,
 
 pub const Feedback = struct { seq: u64, presented: ?Presented };
 
@@ -133,6 +136,7 @@ pub fn init(self: *Surface, d: *Display) void {
     };
     _ = c.wl_surface_add_listener(s, &surface_l, self);
     _ = c.wp_fractional_scale_v1_add_listener(self.fractional, &fractional_l, self);
+    d.surfaces.append(d.gpa, self) catch @panic("oom");
 }
 
 /// The Surface for a wl_surface proxy we created (its listener data is the Surface).
@@ -141,6 +145,11 @@ pub fn of(s: *c.struct_wl_surface) *Surface {
 }
 
 pub fn deinit(self: *Surface) void {
+    const list = &self.display.surfaces;
+    for (list.items, 0..) |x, i| if (x == self) {
+        _ = list.swapRemove(i);
+        break;
+    };
     if (self.frame_cb) |cb| c.wl_callback_destroy(cb);
     for (self.feedbacks) |f| if (f) |e| c.wp_presentation_feedback_destroy(e.fb);
     if (self.subsurface) |ss| c.wl_subsurface_destroy(ss);
@@ -213,14 +222,16 @@ pub fn commit(self: *Surface) ?u64 {
         }
     }
     if (!std.meta.eql(d.geometry, self.sent.geometry)) if (d.geometry) |g| c.xdg_surface_set_window_geometry(self.xdg.?, g[0], g[1], g[2], g[3]);
-    if (d.description != self.sent.description) if (d.description) |desc| {
-        const cs = self.color orelse blk: {
-            const x = c.wp_color_manager_v1_get_surface(self.display.globals.wp_color_manager_v1, self.surface).?;
-            self.color = x;
-            break :blk x;
-        };
-        c.wp_color_management_surface_v1_set_image_description(cs, desc, c.WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
-    };
+    if (d.description != self.sent.description) {
+        if (d.description) |desc| {
+            const cs = self.color orelse blk: {
+                const x = c.wp_color_manager_v1_get_surface(self.display.globals.wp_color_manager_v1, self.surface).?;
+                self.color = x;
+                break :blk x;
+            };
+            c.wp_color_management_surface_v1_set_image_description(cs, desc, c.WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+        } else if (self.color) |cs| c.wp_color_management_surface_v1_unset_image_description(cs);
+    }
     self.sent = d;
 
     const st = self.staged;
@@ -235,6 +246,13 @@ pub fn commit(self: *Surface) ?u64 {
             c.wl_surface_damage_buffer(self.surface, 0, 0, std.math.maxInt(i32), std.math.maxInt(i32));
         },
         .plain => |buf| {
+            // An implicitly synced buffer on a surface with explicit sync is a
+            // protocol error (it has no acquire point): drop the sync object first.
+            // Points already committed stay valid; the next dmabuf makes a new one.
+            if (self.syncobj) |so| {
+                c.wp_linux_drm_syncobj_surface_v1_destroy(so);
+                self.syncobj = null;
+            }
             c.wl_surface_attach(self.surface, buf, 0, 0);
             c.wl_surface_damage_buffer(self.surface, 0, 0, std.math.maxInt(i32), std.math.maxInt(i32));
         },
@@ -309,7 +327,10 @@ pub fn placeBelow(self: *Surface, other: *const Surface) void {
 fn requestFeedback(self: *Surface) ?u64 {
     const slot = for (&self.feedbacks) |*f| {
         if (f.* == null) break f;
-    } else return null;
+    } else {
+        self.feedback_dropped += 1;
+        return null;
+    };
     const fb = c.wp_presentation_feedback(self.display.globals.wp_presentation, self.surface).?;
     _ = c.wp_presentation_feedback_add_listener(fb, &feedback_l, self);
     const seq = self.next_seq;
@@ -325,6 +346,13 @@ fn finishFeedback(self: *Surface, fb: ?*c.struct_wp_presentation_feedback, prese
         f.* = null;
     };
     c.wp_presentation_feedback_destroy(fb);
+}
+
+/// `output` was removed: this surface is no longer on it.
+pub fn outputGone(self: *Surface, output: *c.struct_wl_output) void {
+    for (&self.outputs) |*o| if (o.* == output) {
+        o.* = null;
+    };
 }
 
 pub fn isOn(self: *const Surface, output: *c.struct_wl_output) bool {

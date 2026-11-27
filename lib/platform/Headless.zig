@@ -2,7 +2,10 @@
 //! stack above runs unchanged (tests, renders on a server).
 //!
 //!   * one virtual output: size, scale and refresh chosen at creation;
-//!   * surfaces keep their state; a commit takes effect at once;
+//!   * surfaces keep their state; a commit takes effect at once, except a
+//!     synchronized subsurface's (it or an ancestor in `sync` mode): its content,
+//!     frame request and feedback are cached until the parent's commit applies,
+//!     as on Wayland;
 //!   * vsync on the monotonic clock: a frame request made by a commit is answered,
 //!     and its presentation reported, at the first vblank after the commit (the
 //!     loop is woken for it);
@@ -56,11 +59,13 @@ pub fn create(gpa: std.mem.Allocator, loop: *sys.Loop, o: Options) !*Headless {
 fn gpuBusy(ctx: *anyopaque) bool {
     const h: *Headless = @ptrCast(@alignCast(ctx));
     for (h.surfaces.items) |s| {
-        const im = switch (s.content) {
-            .image => |x| x,
-            else => continue,
-        };
-        if (!im.swapchain.done(im.slot)) return true;
+        for ([_]?Content{ s.content, if (s.cached) |c| c.content else null }) |maybe| {
+            const im = switch (maybe orelse continue) {
+                .image => |x| x,
+                else => continue,
+            };
+            if (!im.swapchain.done(im.slot)) return true;
+        }
     }
     return false;
 }
@@ -89,6 +94,19 @@ pub fn seatCount(h: *const Headless) usize {
 /// Queue input as if the compositor sent it (to the first seat).
 pub fn inject(h: *Headless, e: platform.Event) !void {
     try h.seats.items[0].events.append(h.gpa, e);
+}
+
+/// Another seat (a second pointer, a remote desktop): `injectTo` it.
+pub fn addSeat(h: *Headless) !*Seat {
+    const seat = try h.gpa.create(Seat);
+    errdefer h.gpa.destroy(seat);
+    seat.* = .{};
+    try h.seats.append(h.gpa, seat);
+    return seat;
+}
+
+pub fn injectTo(h: *Headless, seat: *Seat, e: platform.Event) !void {
+    try seat.events.append(h.gpa, e);
 }
 
 /// The first vblank strictly after `t`.
@@ -152,6 +170,8 @@ pub const Surface = struct {
     /// What the surface shows (applied by `commit`) and what the next commit brings.
     content: Content = .none,
     staged: ?Content = null,
+    /// A synchronized subsurface's commits since its parent's last applied one.
+    cached: ?Applied = null,
     staged_frame: bool = false,
     staged_feedback: bool = false,
     /// State changed since the last commit.
@@ -165,6 +185,9 @@ pub const Surface = struct {
     log_total: u64 = 0,
     next_seq: u64 = 1,
     commits: u64 = 0,
+
+    /// What one commit applies (or what cached commits will).
+    const Applied = struct { content: ?Content = null, frame: bool = false, feedback: ?u64 = null };
 
     fn init(s: *Surface, h: *Headless) !void {
         s.* = .{ .platform = h };
@@ -219,6 +242,14 @@ pub const Surface = struct {
     pub fn setMode(s: *Surface, m: platform.Mode) void {
         s.mode = m;
         s.parent.?.changed = true;
+        // Desynchronized: what was cached applies now (as on Wayland).
+        if (!s.synchronized()) s.applyCached();
+    }
+
+    /// It or an ancestor is a `sync` subsurface: commits wait for the parent's.
+    fn synchronized(s: *const Surface) bool {
+        const p = s.parent orelse return false;
+        return s.mode == .sync or p.synchronized();
     }
     pub fn placeAbove(s: *Surface, o: *Surface) void {
         s.restack(o, true);
@@ -253,29 +284,63 @@ pub const Surface = struct {
         return s.changed or s.staged != null or s.staged_frame or s.staged_feedback;
     }
     pub fn commit(s: *Surface) ?u64 {
-        const h = s.platform;
-        const now = sys.time.monotonicNs();
-        if (s.staged) |c| s.content = c;
-        s.staged = null;
+        var st: Applied = .{ .content = s.staged, .frame = s.staged_frame };
         if (s.staged_frame) {
-            std.debug.assert(s.frame_due == null);
+            // One outstanding frame request (cached or answered at a vblank).
+            std.debug.assert(s.frame_due == null and !(if (s.cached) |c| c.frame else false));
             s.frame_wanted = false;
-            s.frame_due = h.nextVblank(now);
         }
-        var seq: ?u64 = null;
         if (s.staged_feedback) {
-            seq = s.next_seq;
+            st.feedback = s.next_seq;
             s.next_seq += 1;
-            s.pending.append(h.gpa, .{ .seq = seq.?, .at = h.nextVblank(now) }) catch @panic("oom");
         }
+        s.staged = null;
         s.staged_frame = false;
         s.staged_feedback = false;
         s.changed = false;
         s.commits += 1;
-        if (s.parent) |p| if (s.mode == .sync) {
-            p.changed = true;
-        };
-        return seq;
+        if (s.synchronized()) {
+            s.cache(st);
+            s.parent.?.changed = true;
+        } else {
+            s.apply(st);
+            s.applyChildren();
+        }
+        return st.feedback;
+    }
+
+    /// Merge a commit into the cached state; a newer content replaces the cached
+    /// one, whose feedback is then discarded (it never reaches the screen).
+    fn cache(s: *Surface, st: Applied) void {
+        var c = s.cached orelse Applied{};
+        if (st.content) |x| c.content = x;
+        c.frame = c.frame or st.frame;
+        if (st.feedback) |seq| {
+            if (c.feedback) |old| s.finish(old, null);
+            c.feedback = seq;
+        }
+        s.cached = c;
+    }
+
+    fn apply(s: *Surface, st: Applied) void {
+        const h = s.platform;
+        const now = sys.time.monotonicNs();
+        if (st.content) |c| s.content = c;
+        if (st.frame) s.frame_due = h.nextVblank(now);
+        if (st.feedback) |seq| s.pending.append(h.gpa, .{ .seq = seq, .at = h.nextVblank(now) }) catch @panic("oom");
+    }
+
+    fn applyCached(s: *Surface) void {
+        if (s.cached) |c| {
+            s.cached = null;
+            s.apply(c);
+        }
+        s.applyChildren();
+    }
+
+    /// This surface's state applied: so does its synchronized children's cache.
+    fn applyChildren(s: *Surface) void {
+        for (s.children.items) |ch| ch.applyCached();
     }
     pub fn frameWanted(s: *Surface) bool {
         return s.frame_wanted;
@@ -290,8 +355,9 @@ pub const Surface = struct {
         return .{ .log = &s.log, .total = s.log_total };
     }
 
-    fn finish(s: *Surface, seq: u64, p: platform.Presented) void {
-        s.last = p;
+    /// Feedback for `seq`: presented, or discarded (null).
+    fn finish(s: *Surface, seq: u64, p: ?platform.Presented) void {
+        if (p) |x| s.last = x;
         s.log[s.log_total % platform.log_len] = .{ .seq = seq, .presented = p };
         s.log_total += 1;
     }
@@ -329,9 +395,11 @@ pub const Window = struct {
     pending: ?platform.Configure,
     close_requested: bool = false,
     serial: u32 = 1,
-    /// What the app asked of the window manager (tests read these).
+    /// What the app asked of the window manager (tests read these): moves and
+    /// resizes started, and the seat whose press started the latest.
     moves: u32 = 0,
     last_edge: ?platform.Edge = null,
+    grab_seat: ?*Seat = null,
     minimized: bool = false,
 
     pub fn destroy(w: *Window) void {
@@ -360,6 +428,10 @@ pub const Window = struct {
     pub fn closeRequested(w: *const Window) bool {
         return w.close_requested;
     }
+    pub fn takeCloseRequest(w: *Window) bool {
+        defer w.close_requested = false;
+        return w.close_requested;
+    }
     pub fn setMaximized(w: *Window, on: bool) void {
         const o = w.platform.o.size;
         w.serial += 1;
@@ -367,6 +439,22 @@ pub const Window = struct {
             .{ .serial = w.serial, .width = @intCast(o[0]), .height = @intCast(o[1]), .constrained = true, .maximized = true }
         else
             .{ .serial = w.serial, .width = w.size[0], .height = w.size[1] };
+    }
+    /// Move/resize with `seat`'s pointer: only during its press (like a
+    /// compositor, which ignores a request without a live grab serial).
+    pub fn grabMove(w: *Window, seat: *Seat) void {
+        if (!seat.grab) return;
+        w.moves += 1;
+        w.grab_seat = seat;
+    }
+    pub fn grabResize(w: *Window, seat: *Seat, edge: platform.Edge) void {
+        if (!seat.grab) return;
+        w.last_edge = edge;
+        w.grab_seat = seat;
+    }
+    /// As if the user asked the window manager to close the window.
+    pub fn requestClose(w: *Window) void {
+        w.close_requested = true;
     }
     /// As if the user resized the window.
     pub fn resize(w: *Window, width: u32, height: u32) void {
@@ -390,7 +478,8 @@ pub fn createWindow(h: *Headless, title: [:0]const u8, width: u32, height: u32) 
 pub const Swapchain = struct {
     platform: *Headless,
     ctx: *const gpu.Context,
-    surface: *Surface,
+    /// Null once orphaned (the surface is gone).
+    surface: ?*Surface,
     ext: vk.Extent2D,
     ids: [platform.slots]gpu.ImageId,
     images_: [platform.slots]*gpu.Image,
@@ -403,7 +492,8 @@ pub const Swapchain = struct {
                 return x == .image and x.image.swapchain == sc and x.image.slot == i;
             }
         }.f;
-        return on(s.surface.content, s, slot) or on(s.surface.staged, s, slot);
+        const surface = s.surface orelse return false;
+        return on(surface.content, s, slot) or on(surface.staged, s, slot) or on(if (surface.cached) |c| c.content else null, s, slot);
     }
 
     fn done(s: *const Swapchain, slot: usize) bool {
@@ -417,13 +507,10 @@ pub const Swapchain = struct {
         return null;
     }
 
-    pub fn destroy(s: *Swapchain) void {
-        // Final teardown (GPU idle): what the surface shows of ours goes away.
-        if (s.surface.content == .image and s.surface.content.image.swapchain == s) s.surface.content = .none;
-        if (s.surface.staged) |c| if (c == .image and c.image.swapchain == s) {
-            s.surface.staged = null;
-        };
-        s.freeImages();
+    /// The surface is going away (its owner committed the unmap): forget it.
+    pub fn orphan(s: *Swapchain) void {
+        if (s.surface) |surface| std.debug.assert(surface.staged == null or surface.staged.? != .image or surface.staged.?.image.swapchain != s);
+        s.surface = null;
     }
     pub fn released(s: *Swapchain) bool {
         for (0..platform.slots) |i| if (s.onSurface(i) or !s.done(i)) return false;
@@ -444,18 +531,21 @@ pub const Swapchain = struct {
         return s.images_;
     }
     pub fn ready(s: *Swapchain) bool {
-        return s.surface.frame_wanted and s.free() != null;
+        return s.surface.?.frame_wanted and s.free() != null;
     }
-    pub fn next(s: *Swapchain, cmd: vk.CommandBufferProxy) !platform.Frame {
+    /// Device images never leave our queue: no ownership transfers.
+    pub fn next(s: *Swapchain, cmd: vk.CommandBufferProxy, _: u32) !platform.Frame {
         const i = s.free().?; // callers check ready()
         s.images_[i].initBarrier(cmd, gpu.Scope.render_target);
         return .{ .slot = i, .image = s.images_[i] };
     }
+    pub fn finish(_: *Swapchain, _: platform.Frame, _: vk.CommandBufferProxy, _: u32) void {}
     pub fn present(s: *Swapchain, f: platform.Frame, timeline: *const gpu.Timeline, submitted: u64) !void {
         s.last_submit[f.slot] = .{ .timeline = timeline, .value = submitted };
-        s.surface.staged = .{ .image = .{ .swapchain = s, .slot = f.slot } };
-        s.surface.staged_frame = true;
-        s.surface.staged_feedback = true;
+        const surface = s.surface.?;
+        surface.staged = .{ .image = .{ .swapchain = s, .slot = f.slot } };
+        surface.staged_frame = true;
+        surface.staged_feedback = true;
     }
 };
 
@@ -483,6 +573,28 @@ pub fn createSwapchain(h: *Headless, ctx: *const gpu.Context, surface: *Surface,
 pub const Seat = struct {
     events: std.ArrayList(platform.Event) = .empty,
     cursor: platform.Cursor = .default,
+    /// A press is held (pointer button or pen tip): the implicit grab a window
+    /// move/resize names. Follows the events as they are drained.
+    grab: bool = false,
+    buttons: u32 = 0,
+
+    /// Move the queued events to `out` (appended).
+    pub fn drain(s: *Seat, gpa: std.mem.Allocator, out: *std.ArrayList(platform.Event)) !void {
+        try out.appendSlice(gpa, s.events.items);
+        for (s.events.items) |e| switch (e) {
+            .pointer_button => |b| {
+                if (b.pressed) s.buttons += 1 else s.buttons -|= 1;
+                s.grab = s.buttons > 0;
+            },
+            .pen => |p| s.grab = p.down,
+            .focus => |f| if (!f.keyboard and !f.entered) {
+                s.buttons = 0;
+                s.grab = false;
+            },
+            else => {},
+        };
+        s.events.clearRetainingCapacity();
+    }
 };
 
 test "vsync answers a frame request and feedback at the next vblank" {
@@ -502,6 +614,14 @@ test "vsync answers a frame request and feedback at the next vblank" {
     const seq = child.commit().?;
     try std.testing.expect(!child.frameWanted());
     try std.testing.expect(w.root.dirty()); // a sync child's commit waits for the parent
+    try std.testing.expect(child.content == .none); // cached, not shown
+    for (0..3) |_| {
+        h.flush();
+        loop.run(1);
+    }
+    try std.testing.expect(!child.frameWanted() and child.feedbackLog().total == 0); // nothing answered yet
+    _ = w.root.commit(); // applies the child's cached state
+    try std.testing.expect(child.content == .solid);
     while (true) {
         h.flush();
         if (child.frameWanted() and child.feedbackLog().total > 0) break;
@@ -511,4 +631,40 @@ test "vsync answers a frame request and feedback at the next vblank" {
     try std.testing.expectEqual(@as(u64, 1), fl.total);
     try std.testing.expectEqual(seq, fl.log[0].seq);
     try std.testing.expect(child.content == .solid);
+}
+
+test "sync subsurfaces: cached until the parent applies; nested; switching to desync applies" {
+    const gpa = std.testing.allocator;
+    var loop = sys.Loop.init(8);
+    defer loop.deinit();
+    const h = try create(gpa, &loop, .{});
+    defer h.destroy();
+    const w = try h.createWindow("t", 320, 200);
+    defer w.destroy();
+    _ = w.takeConfigure();
+    const mid = try h.createSurface(&w.root, .sync);
+    defer mid.destroy();
+    // desync, but under a sync parent: effectively synchronized
+    const leaf = try h.createSurface(mid, .desync);
+    defer leaf.destroy();
+    leaf.stageSolid(.{ 1, 0, 0, 1 });
+    _ = leaf.commit();
+    try std.testing.expect(leaf.content == .none);
+    mid.stageSolid(.{ 0, 1, 0, 1 });
+    _ = mid.commit();
+    try std.testing.expect(mid.content == .none and leaf.content == .none);
+    _ = w.root.commit();
+    try std.testing.expect(mid.content == .solid and leaf.content == .solid);
+    // A newer cached commit replaces the older one, whose feedback is discarded.
+    mid.stageSolid(.{ 0, 0, 1, 1 });
+    mid.staged_feedback = true;
+    const first = mid.commit().?;
+    mid.staged_feedback = true;
+    _ = mid.commit();
+    try std.testing.expectEqual(@as(u64, 1), mid.feedbackLog().total);
+    try std.testing.expectEqual(first, mid.feedbackLog().log[0].seq);
+    try std.testing.expect(mid.feedbackLog().log[0].presented == null);
+    // Desync: the cache applies at once.
+    mid.setMode(.desync);
+    try std.testing.expect(mid.content.solid[2] == 1);
 }

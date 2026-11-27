@@ -169,11 +169,7 @@ pub fn record(v: *Video, dev: *rt_mod.Device, cmd: vk.CommandBufferProxy) !rt_mo
 
 /// Destroys the view's layer, which destroys the view (an off-screen view: now).
 pub fn destroy(v: *Video) void {
-    const l = v.layer orelse {
-        v.stream.device.ctx.device.deviceWaitIdle() catch {};
-        destroyFn(v);
-        return;
-    };
+    const l = v.layer orelse return destroyFn(v);
     l.destroy();
 }
 
@@ -368,23 +364,25 @@ fn setSpace(v: *Video, space: gpu.color.Space) void {
     if (v.target) |*t| t.space = space;
 }
 
-/// Layer teardown (GPU already idle): give back what we hold, leave the stream.
+/// Layer teardown (or an off-screen view going): give back what we hold, leave
+/// the stream. Frames that drew with our resources may still be in flight: they
+/// go through the device's retire queue.
 fn destroyFn(ctx: *anyopaque) void {
     const v: *Video = @ptrCast(@alignCast(ctx));
     const s = v.stream;
     const gpa = s.rt.gpa;
+    const d = s.device;
     v.queue.reset(&v.culled, gpa) catch {};
     v.releaseCulled();
     v.culled.deinit(gpa);
-    const gctx = &s.device.ctx; // GPU idle (layer teardown)
-    if (v.spectrum_fft) |*f| f.deinit(gctx);
-    if (v.spectrum_work) |w| gctx.resources.destroy(gctx, .buffer, w);
-    v.mixer.deinit(&s.device.ctx);
+    if (v.spectrum_fft) |f| for ([_]gpu.Shader.Ref{ f.fft, f.load, f.spectrum }) |sh| d.retire(.{ .shader = sh.id });
+    if (v.spectrum_work) |w| d.retire(.{ .buffer = w });
+    d.retire(.{ .shader = v.mixer.shader.id });
     if (v.letterbox) |n| n.deinit(); // the layer is gone; so is its item
     if (v.target) |t| {
-        s.device.heap.release(t.storage);
-        s.device.heap.release(t.sampled);
-        gctx.resources.destroy(gctx, .image, t.id);
+        d.retire(.{ .heap_slot = .{ .heap = &d.heap, .index = t.storage } });
+        d.retire(.{ .heap_slot = .{ .heap = &d.heap, .index = t.sampled } });
+        d.retire(.{ .image = t.id });
     }
     s.detach(v);
     gpa.destroy(v);

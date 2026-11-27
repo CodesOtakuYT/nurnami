@@ -67,8 +67,6 @@ view_zoom: f32 = 1,
 fitted: bool = true,
 /// The held image's size (it follows the output's).
 held_size: [2]u32 = .{ 0, 0 },
-/// Held images outgrown (freed with the compositor: a frame may still read them).
-retired: std.ArrayList(Held) = .empty,
 /// Called when the layer goes (its owner tears the lanes down).
 on_destroy: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque) void } = null,
 
@@ -227,7 +225,7 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     const gctx = &d.device.ctx;
     const size: [2]u32 = .{ d.extent.width, d.extent.height };
     if (c.held != null and !std.meta.eql(c.held_size, size)) {
-        try c.retired.append(c.rt.gpa, c.held.?);
+        c.freeHeld(c.held.?); // after the frames that read it
         c.held = null;
         c.dirty = true;
     }
@@ -277,19 +275,20 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     return waits;
 }
 
+/// Frames that read it may still be in flight: through the retire queue.
 fn freeHeld(c: *Compositor, h: Held) void {
-    c.device.heap.release(h.storage);
-    c.device.heap.release(h.sampled);
-    c.device.ctx.resources.destroy(&c.device.ctx, .image, h.id);
+    const d = c.device;
+    d.retire(.{ .heap_slot = .{ .heap = &d.heap, .index = h.storage } });
+    d.retire(.{ .heap_slot = .{ .heap = &d.heap, .index = h.sampled } });
+    d.retire(.{ .image = h.id });
 }
 
 fn destroyFn(ctx: *anyopaque) void {
     const c: *Compositor = @ptrCast(@alignCast(ctx));
     if (c.on_destroy) |cb| cb.f(cb.ctx);
     if (c.held) |h| c.freeHeld(h);
-    for (c.retired.items) |h| c.freeHeld(h);
-    c.retired.deinit(c.rt.gpa);
-    c.composite.deinit(&c.device.ctx);
+    c.device.retire(.{ .shader = c.composite.shader.id });
+    c.device.retire(.{ .buffer = c.composite.layers });
     c.lanes.deinit(c.rt.gpa);
     c.letterbox.deinit();
     c.rt.gpa.destroy(c);

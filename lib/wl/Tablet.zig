@@ -29,6 +29,8 @@ pub const Pen = struct {
     eraser: bool,
     /// Stylus buttons held: bit 0 the lower (BTN_STYLUS), bit 1 the upper (BTN_STYLUS2).
     buttons: u2 = 0,
+    /// While down: the serial of the tip-down (a window move/resize names it).
+    down_serial: ?u32 = null,
 };
 
 pub const Sink = struct {
@@ -48,6 +50,7 @@ const Tool = struct {
     tilt: [2]f32 = .{ 0, 0 },
     distance: f32 = 0,
     down: bool = false,
+    down_serial: u32 = 0,
     buttons: u2 = 0,
     /// Left proximity in this frame: the frame's event says so (near = false).
     leaving: bool = false,
@@ -120,8 +123,10 @@ const tool_l = listener.fill(c.struct_zwp_tablet_tool_v2_listener, struct {
     pub fn proximity_out(data: ?*anyopaque, _: ?*c.struct_zwp_tablet_tool_v2) callconv(.c) void {
         of(data).leaving = true;
     }
-    pub fn down(data: ?*anyopaque, _: ?*c.struct_zwp_tablet_tool_v2, _: u32) callconv(.c) void {
-        of(data).down = true;
+    pub fn down(data: ?*anyopaque, _: ?*c.struct_zwp_tablet_tool_v2, serial: u32) callconv(.c) void {
+        const t = of(data);
+        t.down = true;
+        t.down_serial = serial;
     }
     pub fn up(data: ?*anyopaque, _: ?*c.struct_zwp_tablet_tool_v2) callconv(.c) void {
         of(data).down = false;
@@ -163,6 +168,7 @@ const tool_l = listener.fill(c.struct_zwp_tablet_tool_v2_listener, struct {
             .near = !t.leaving,
             .eraser = t.eraser,
             .buttons = t.buttons,
+            .down_serial = if (t.down and !t.leaving) t.down_serial else null,
         });
         if (t.leaving) {
             t.surface = null;
