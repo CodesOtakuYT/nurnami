@@ -25,6 +25,8 @@ sound: ?*Sound,
 /// `media` was at monotonic `at`.
 system: ?struct { at: i64, media: i64 } = null,
 looping: bool,
+/// What plays (see `position`); owned.
+list: media.EditList,
 path: []const u8,
 /// The file's audio and subtitle streams (labels for menus).
 tracks: media.tracks.List,
@@ -96,19 +98,22 @@ pub fn create(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: Options) !*Player {
     try rt.players.ensureUnusedCapacity(rt.gpa, 1);
     const p = try rt.gpa.create(Player);
     errdefer rt.gpa.destroy(p);
-    const sound = try Sound.open(rt, o.path, o.looping, o.output, o.audio_track);
-    errdefer if (sound) |s| s.close();
     var tracks = try media.tracks.list(rt.gpa, o.path);
     errdefer tracks.deinit();
     const path = try rt.gpa.dupe(u8, o.path);
     errdefer rt.gpa.free(path);
-    p.* = .{ .rt = rt, .video = undefined, .view = undefined, .sound = sound, .looping = o.looping, .path = path, .tracks = tracks };
+    p.* = .{ .rt = rt, .video = undefined, .view = undefined, .sound = null, .looping = o.looping, .path = path, .tracks = tracks, .list = undefined };
     p.video = try VideoStream.create(rt, parent.device, .{ .path = o.path, .looping = o.looping, .free_running = false });
     p.video.on_destroy = .{ .ctx = p, .f = videoGone };
     errdefer {
         p.video.on_destroy = null; // the errdefers above free the rest
         p.video.destroy();
     }
+    // The whole file plays (the container's duration: one length for every stream).
+    p.list = try media.EditList.whole(rt.gpa, p.video.durationNs());
+    errdefer p.list.deinit(rt.gpa);
+    p.sound = try Sound.open(rt, o.path, o.looping, p.list, o.output, o.audio_track);
+    errdefer if (p.sound) |s| s.close();
     p.view = try p.video.addView(parent, .{ .x = o.x, .y = o.y, .width = o.width, .height = o.height, .layer_mode = o.mode, .letterbox = o.letterbox });
     rt.players.appendAssumeCapacity(p);
     return p;
@@ -126,6 +131,7 @@ fn videoGone(ctx: *anyopaque) void {
         break;
     };
     if (p.sound) |s| s.close();
+    p.list.deinit(rt.gpa);
     p.tracks.deinit();
     rt.gpa.free(p.path);
     rt.gpa.destroy(p);
@@ -217,33 +223,67 @@ pub fn paused(p: *const Player) bool {
     };
 }
 
-/// File time (ns) on screen / in the ears now.
+/// Timeline time (ns) on screen / in the ears now.
 ///
-/// Looping, decoding goes on past the end with increasing timestamps (media
-/// time: the clocks stay continuous, the loop has no gap). Everything the player
-/// exposes — position, the frame shown, seek targets — is file time; media time
-/// stays inside.
+/// What plays is an edit list (`list`: spans of the file end to end; the whole
+/// file by default), on a timeline from 0. Looping, decoding goes on past the end
+/// with increasing timestamps (media time: the clocks stay continuous, joins and
+/// loops have no gap). Everything the player exposes — position, the frame shown,
+/// seek targets — is timeline time within a pass; media time stays inside.
 pub fn position(p: *Player) i64 {
     if (p.state == .ended) return p.duration();
     return p.fileTime(p.mediaPosition());
 }
 
-/// Media time → file time.
+/// Media time → timeline time (within a pass).
 pub fn fileTime(p: *const Player, media_ns: i64) i64 {
     const dur = p.duration();
     return if (dur > 0) @mod(media_ns, dur) else media_ns;
 }
 
-/// The frame on screen (file time), if one was drawn.
+/// The frame on screen (timeline time), if one was drawn.
 pub fn shown(p: *const Player) ?i64 {
     return if (p.view.last_drawn) |t| p.fileTime(t) else null;
+}
+
+/// Timeline time → the file's time (where in the source it plays).
+pub fn sourceAt(p: *const Player, t: i64) i64 {
+    return p.list.locate(t).source;
+}
+
+/// Play `spans` of the file (the timeline changes: durations, positions, seeks
+/// are in it from now on), landing at timeline time `at`. No gaps at its joins
+/// (media.VideoSource prerolls each next span).
+pub fn setEditList(p: *Player, spans: []const media.EditList.Span, at: i64) !void {
+    const list = try media.EditList.init(p.rt.gpa, spans);
+    errdefer list.deinit(p.rt.gpa);
+    try p.video.source.setEditList(list);
+    if (p.sound) |s| try s.setEditList(list);
+    p.list.deinit(p.rt.gpa);
+    p.list = list;
+    // A landing at `at` in the new timeline's first pass (media time restarts
+    // there); whatever was in flight is moot.
+    const then: @FieldType(@FieldType(State, "landing"), "then") = if (p.paused()) .paused else .playing;
+    const t = std.math.clamp(at, 0, p.list.total - 1);
+    p.pending = null;
+    p.refining = false;
+    p.scrub_then = null;
+    p.scrub_target = null;
+    if (p.sound) |snd| snd.stop();
+    try p.video.seek(t, .exact);
+    p.to(.{ .landing = .{ .target = t, .then = then } });
+}
+
+/// The whole file again.
+pub fn clearEditList(p: *Player, at: i64) !void {
+    try p.setEditList(&.{.{ .in = 0, .out = @max(1, p.video.durationNs()) }}, at);
 }
 
 /// Loop on/off, any time: seamless (the decoders rewind and decode on; no seek).
 pub fn setLooping(p: *Player, on: bool) !void {
     p.looping = on;
     p.video.source.looping.store(on, .release);
-    if (p.sound) |s| s.looping = on;
+    if (p.sound) |s| s.play.looping = on;
     // Already ended (both decoders stopped): start over.
     if (on and p.state == .ended) try p.seek(0, .exact);
 }
@@ -267,8 +307,9 @@ pub fn heardSamples(p: *const Player, out: []f32) bool {
     return s.outs.items[0].stream.recent(sys.time.monotonicNs(), out);
 }
 
+/// The timeline's length (the whole file's by default).
 pub fn duration(p: *const Player) i64 {
-    return if (p.sound) |s| s.adec.durationNs() else p.video.durationNs();
+    return p.list.total;
 }
 
 pub fn setPaused(p: *Player, on: bool) void {
@@ -421,8 +462,8 @@ pub fn audioTrack(p: *const Player) ?u32 {
 pub fn setAudioTrack(p: *Player, index: u32) !void {
     if (p.audioTrack() == index) return;
     const old = p.sound;
-    const at = p.position();
-    const s = (try Sound.open(p.rt, p.path, p.looping, .{}, index)) orelse return error.NoAudio;
+    const at = p.mediaPosition();
+    const s = (try Sound.open(p.rt, p.path, p.looping, p.list, .{}, index)) orelse return error.NoAudio;
     errdefer s.close();
     s.speed = p.speed;
     s.setVolume(p.volume);

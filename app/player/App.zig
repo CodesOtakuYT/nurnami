@@ -326,7 +326,7 @@ fn openSubs(a: *App, p: *rtm.Player, choice: SubChoice) void {
 
 fn rememberPosition(a: *App) void {
     const p = a.player;
-    a.resume_store.put(p.path, p.position(), p.duration()) catch {};
+    a.resume_store.put(p.path, p.sourceAt(p.position()), p.video.durationNs()) catch {};
 }
 
 /// Switch the playlist to entry `i`.
@@ -410,11 +410,6 @@ fn actOrFail(a: *App, action: Action) !void {
     const p = a.player;
     switch (action) {
         .toggle_pause => {
-            if (a.edit.atEnd(a)) {
-                try a.edit.apply(a, .{ .seek = .{ .t = 0 } });
-                p.setPaused(false);
-                return a.say(icons.play, "Playing the cut from the start", .{});
-            }
             if (p.finished()) {
                 try p.seek(0, .exact); // play again from the start
                 return a.say(icons.play, "Playing", .{});
@@ -430,8 +425,8 @@ fn actOrFail(a: *App, action: Action) !void {
         .frame_step => |d| {
             p.setPaused(true);
             const frame: i64 = if (p.view.queue.fps_ns > 0) p.view.queue.fps_ns else std.time.ns_per_s / 30;
-            // Editing: through the cut (across clip edges, skipping what's cut out).
-            if (a.edit.on) try a.edit.step(a, d) else try p.seek(p.position() + d * frame, .exact);
+            // On the player's timeline: while editing, the cut (clip edges included).
+            try p.seek(p.position() + d * frame, .exact);
             a.say(icons.@"step-forward", "Frame {s}", .{if (d > 0) "→" else "←"});
         },
         .volume_by => |d| {
@@ -620,9 +615,10 @@ pub const Analyser = struct {
     }
 };
 
-/// The presentation time of the frame on screen (strokes are keyed to it).
+/// The source (file) time of the frame on screen — strokes are keyed to it, and
+/// cuts land on it (the player's timeline may be a cut of the file).
 pub fn frameTime(a: *App) i64 {
-    return a.player.shown() orelse a.player.position();
+    return a.player.sourceAt(a.player.shown() orelse a.player.position());
 }
 
 /// A frame's duration (ns), from the stream rate.

@@ -17,10 +17,8 @@ outs: std.ArrayList(*Out) = .empty,
 /// time; every output takes all of it before the next chunk is decoded.
 chunk: []const f32 = &.{},
 chunk_pts: i64 = 0,
-pts_offset: i64 = 0,
-looping: bool,
-/// Audio before this media time is dropped (trims the packet a seek lands in).
-from: i64 = 0,
+/// The edit list's audio in timeline time (spans, trims, silence in gaps, loops).
+play: media.AudioPlayback,
 done: bool = false,
 /// Playback speed; ≠ 1 routes decoded audio through `tempo` (pitch kept). Media
 /// time per output frame is `speed / rate`; anchors carry it.
@@ -97,7 +95,7 @@ pub const Out = struct {
 
 /// The file's audio with one output, or null when the file has no audio track.
 /// `track`: container stream index (null = the best audio stream).
-pub fn open(rt: *rt_mod.Runtime, path: []const u8, looping: bool, first: OutputOptions, stream: ?u32) !?*Sound {
+pub fn open(rt: *rt_mod.Runtime, path: []const u8, looping: bool, list: media.EditList, first: OutputOptions, stream: ?u32) !?*Sound {
     const adec = media.AudioDecoder.open(rt.gpa, path, .{}, stream) catch |e| switch (e) {
         error.NoAudioStream => return null,
         else => return e,
@@ -105,7 +103,8 @@ pub fn open(rt: *rt_mod.Runtime, path: []const u8, looping: bool, first: OutputO
     errdefer adec.close();
     const s = try rt.gpa.create(Sound);
     errdefer rt.gpa.destroy(s);
-    s.* = .{ .rt = rt, .adec = adec, .looping = looping };
+    s.* = .{ .rt = rt, .adec = adec, .play = try media.AudioPlayback.init(rt.gpa, adec, list, looping) };
+    errdefer s.play.deinit();
     _ = try s.addOutput(first, false);
     return s;
 }
@@ -117,6 +116,7 @@ pub fn close(s: *Sound) void {
     }
     s.outs.deinit(s.rt.gpa);
     if (s.tempo) |t| t.deinit();
+    s.play.deinit();
     s.adec.close();
     s.rt.gpa.destroy(s);
 }
@@ -162,13 +162,17 @@ pub fn stop(s: *Sound) void {
     }
 }
 
-/// Decode from media time `at` on (after a seek landed there, or a speed change).
+/// Play `list` from now on (the caller restarts at a time in it).
+pub fn setEditList(s: *Sound, list: media.EditList) !void {
+    try s.play.setList(list);
+}
+
+/// Decode from timeline time `at` on (after a seek landed there, or a speed change).
 pub fn restart(s: *Sound, at: i64) !void {
-    try s.adec.seek(@max(0, at - s.pts_offset));
+    try s.play.restart(at);
     for (s.outs.items) |o| o.reset();
     s.chunk = &.{};
     s.done = false;
-    s.from = at;
     // A fresh stretcher: the old one holds audio from before `at`.
     if (s.tempo) |t| t.deinit();
     s.tempo = null;
@@ -212,27 +216,9 @@ fn nextChunk(s: *Sound) !?media.AudioDecoder.Chunk {
     }
 }
 
-/// Decoded audio in media time (loop offset applied, pre-`from` trimmed).
+/// Decoded audio in timeline time (media.AudioPlayback).
 fn decodeTrimmed(s: *Sound) !?media.AudioDecoder.Chunk {
-    const rate: i64 = s.master().stream.format.rate;
-    const ch = s.master().stream.format.channels;
-    while (true) {
-        const c = try s.adec.next() orelse {
-            if (!s.looping) return null;
-            s.pts_offset += s.adec.durationNs();
-            try s.adec.rewind();
-            continue;
-        };
-        var samples = c.samples;
-        var pts = c.pts_ns + s.pts_offset;
-        if (pts < s.from) {
-            const skip: usize = @intCast(@min(samples.len / ch, @divTrunc((s.from - pts) * rate, std.time.ns_per_s) + 1));
-            samples = samples[skip * ch ..];
-            pts += @intCast(@divTrunc(@as(i64, @intCast(skip)) * std.time.ns_per_s, rate));
-        }
-        if (samples.len == 0) continue;
-        return .{ .samples = samples, .frames = @intCast(samples.len / ch), .pts_ns = pts };
-    }
+    return s.play.next();
 }
 
 /// Decode and distribute: a chunk goes to every output; the next is decoded once all
