@@ -324,33 +324,56 @@ fn vsyncRow(u: *Ui, a: *App) void {
     };
 }
 
-/// Where the queued frames sit relative to the audio clock (−500 … +500 ms).
+/// A/V sync at a glance: the audio you hear now is the centre line; each queued
+/// video frame is a tick at its offset from it, the frame on screen is the green
+/// mark. The legend says it in words: offset of what's on screen (and whether
+/// that's in sync), how many frames are queued and how far ahead decoding is.
 fn timeline(u: *Ui, a: *App) void {
     const p = a.player;
     const v = p.view;
     const vs = p.video;
     const now = sys.time.monotonicNs();
     const clock_now = if (vs.clock) |c| c.at(c.ctx, now) else null;
-    _ = u.text(.{}, "frames vs audio clock  (−500 … +500 ms)", .{ .color = dim, .face = .label });
+    const frame_ns: i64 = if (v.queue.fps_ns > 0) v.queue.fps_ns else std.time.ns_per_s / 30;
+    _ = u.text(.{}, "A/V sync — video frames vs the audio you hear (centre line)", .{ .color = dim, .face = .label });
+
     const d = u.frameAllocator().create(TimelineDraw) catch @panic("oom");
-    d.* = .{ .clock = clock_now, .first = if (v.queue.len > 0) v.queue.entries[0].pts else null, .last = if (v.queue.len > 0) v.queue.entries[v.queue.len - 1].pts else null, .drawn = v.last_drawn };
-    _ = u.canvas(M.init().fillMaxWidth().height(26), .{ .ctx = d, .draw = TimelineDraw.draw });
-    const legend = u.row(.{}, .{ .spacing = 20 });
+    d.* = .{ .clock = clock_now, .drawn = v.last_drawn, .frame_ns = frame_ns };
+    for (v.queue.entries[0..v.queue.len]) |e| {
+        d.queued[d.n] = e.pts;
+        d.n += 1;
+    }
+    _ = u.canvas(M.init().fillMaxWidth().height(28), .{ .ctx = d, .draw = TimelineDraw.draw });
+    {
+        // The axis under it: ms relative to what you hear.
+        const axis = u.row(M.init().fillMaxWidth(), .{ .arrangement = .space_between });
+        defer axis.end();
+        inline for (.{ "−500 ms", "−250", "0 = now", "+250", "+500 ms" }) |t| _ = u.text(.{}, t, .{ .color = dim, .face = .label });
+    }
+    const legend = u.row(.{}, .{ .spacing = 18 });
     defer legend.end();
-    if (clock_now) |c| {
-        const lead = a.dbg.recent(3) orelse 0;
-        u.textf(.{}, .{ .color = blue, .face = .label }, "queued ~{d:.0} ms ahead", .{@round(lead / 10) * 10});
-        _ = u.text(.{}, "on screen", .{ .color = green, .face = .label });
-        const secs: u64 = @intCast(@max(0, @divTrunc(c, std.time.ns_per_s)));
-        u.textf(.{}, .{ .color = white, .face = .label }, "audio clock {d}:{d:0>2}", .{ secs / 60, secs % 60 });
-    } else _ = u.text(.{}, "audio clock not running", .{ .color = red, .face = .label });
+    const c = clock_now orelse {
+        _ = u.text(.{}, "audio clock not running (paused, seeking or no audio)", .{ .color = red, .face = .label });
+        return;
+    };
+    if (v.last_drawn) |t| {
+        const off_ms = @as(f32, @floatFromInt(t - c)) / std.time.ns_per_ms;
+        const frame_ms = @as(f32, @floatFromInt(frame_ns)) / std.time.ns_per_ms;
+        const verdict, const col = if (@abs(off_ms) <= frame_ms) .{ "in sync", green } else if (@abs(off_ms) <= 3 * frame_ms) .{ "off by a frame or two", amber } else .{ "out of sync", red };
+        u.textf(.{}, .{ .color = col, .face = .label }, "on screen {s}{d:.0} ms · {s}", .{ if (off_ms >= 0) "+" else "", off_ms, verdict });
+    }
+    if (v.queue.len > 0) {
+        const ahead = @as(f32, @floatFromInt(v.queue.entries[v.queue.len - 1].pts - c)) / std.time.ns_per_ms;
+        u.textf(.{}, .{ .color = blue, .face = .label }, "{d} frame{s} queued, decoded up to {s}{d:.0} ms ahead", .{ v.queue.len, if (v.queue.len == 1) "" else "s", if (ahead >= 0) "+" else "", ahead });
+    } else _ = u.text(.{}, "queue empty: decoding isn't keeping up", .{ .color = red, .face = .label });
 }
 
 const TimelineDraw = struct {
     clock: ?i64,
-    first: ?i64,
-    last: ?i64,
     drawn: ?i64,
+    frame_ns: i64,
+    queued: [32]i64 = undefined,
+    n: usize = 0,
     const span: f32 = 1000 * std.time.ns_per_ms;
     fn x(r: Ui.Rect, t: i64, c: i64) f32 {
         return r.x + r.w * std.math.clamp(0.5 + @as(f32, @floatFromInt(t - c)) / span, 0, 1);
@@ -358,14 +381,19 @@ const TimelineDraw = struct {
     fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
         const d: *const TimelineDraw = @ptrCast(@alignCast(ctx));
         p.rect(r, off, 4);
-        p.rect(.{ .x = r.x + r.w / 2 - 1, .y = r.y - 3, .w = 2, .h = r.h + 6 }, if (d.clock != null) white else red, 0);
-        const c = d.clock orelse return;
-        if (d.first) |f0| {
-            const x0 = x(r, f0, c);
-            const x1 = x(r, d.last.?, c);
-            p.rect(.{ .x = x0, .y = r.y + 5, .w = @max(3, x1 - x0), .h = r.h - 10 }, blue, 2);
+        // Ticks every 250 ms.
+        for (0..5) |i| {
+            const tx = r.x + r.w * @as(f32, @floatFromInt(i)) / 4;
+            p.rect(.{ .x = tx - 0.5, .y = r.y + r.h - 5, .w = 1, .h = 5 }, dim, 0);
         }
-        if (d.drawn) |t| p.rect(.{ .x = x(r, t, c) - 2, .y = r.y, .w = 4, .h = r.h }, green, 0);
+        const c = d.clock orelse return;
+        // One block per queued frame, as wide as it lasts on screen.
+        const fw = @max(2, r.w * @as(f32, @floatFromInt(d.frame_ns)) / span - 1);
+        for (d.queued[0..d.n]) |t| p.rect(.{ .x = x(r, t, c), .y = r.y + 7, .w = fw, .h = r.h - 14 }, blue, 2);
+        // The frame on screen.
+        if (d.drawn) |t| p.rect(.{ .x = x(r, t, c), .y = r.y + 2, .w = fw, .h = r.h - 4 }, green, 2);
+        // Now: the audio being heard.
+        p.rect(.{ .x = r.x + r.w / 2 - 1, .y = r.y - 3, .w = 2, .h = r.h + 6 }, white, 0);
     }
 };
 
