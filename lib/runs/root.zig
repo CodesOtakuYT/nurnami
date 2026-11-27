@@ -35,7 +35,36 @@ pub const Kind = enum {
     held,
 };
 
-pub const State = enum { running, passed, failed, stalled, timed_out };
+pub const State = enum { queued, running, passed, failed, stalled, timed_out };
+
+/// What a run reserved (nurnami-run --needs): GPU memory and memory in MB,
+/// CPU in cores. Runs start only while the reservations fit the machine.
+pub const Needs = struct {
+    gpu_mb: f64 = 0,
+    cpu: f64 = 0,
+    mem_mb: f64 = 0,
+
+    /// "gpu=1500,cpu=2,mem=2000" (any subset).
+    pub fn parse(text: []const u8) !Needs {
+        var n: Needs = .{};
+        var it = std.mem.tokenizeAny(u8, text, ", ");
+        while (it.next()) |kv| {
+            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.BadNeeds;
+            const v = try std.fmt.parseFloat(f64, kv[eq + 1 ..]);
+            const k = kv[0..eq];
+            if (std.mem.eql(u8, k, "gpu")) n.gpu_mb = v else if (std.mem.eql(u8, k, "cpu")) n.cpu = v else if (std.mem.eql(u8, k, "mem")) n.mem_mb = v else return error.BadNeeds;
+        }
+        return n;
+    }
+
+    pub fn add(a: Needs, b: Needs) Needs {
+        return .{ .gpu_mb = a.gpu_mb + b.gpu_mb, .cpu = a.cpu + b.cpu, .mem_mb = a.mem_mb + b.mem_mb };
+    }
+
+    pub fn any(n: Needs) bool {
+        return n.gpu_mb > 0 or n.cpu > 0 or n.mem_mb > 0;
+    }
+};
 
 pub const Line = struct {
     /// Seconds since the run started.
@@ -68,6 +97,11 @@ pub const Run = struct {
     code: ?u8 = null,
     /// Index of the last failure / supervisor line (to jump to).
     last_failure: ?usize = null,
+    /// Its systemd scope's cgroup (limits, exact accounting, cgroup.kill).
+    cgroup: ?[]const u8 = null,
+    /// What it reserved, and whether it has been let in (else waiting for room).
+    needs: Needs = .{},
+    admitted: bool = true,
     /// A pipeline's stage commands (empty: a single command).
     stages: std.ArrayList([]const u8) = .empty,
     /// The command's process (and group), from "== pid: N".
@@ -155,6 +189,16 @@ pub const Run = struct {
                     if (r.command.len == 0) r.command = cmd;
                 };
                 if (std.mem.startsWith(u8, text, "== pid: ")) r.pid = std.fmt.parseInt(i32, text["== pid: ".len..], 10) catch null;
+                if (std.mem.startsWith(u8, text, "== needs: ")) {
+                    r.needs = Needs.parse(text["== needs: ".len..]) catch .{};
+                    r.admitted = false;
+                    r.state = .queued;
+                }
+                if (std.mem.startsWith(u8, text, "== cgroup: ")) r.cgroup = text["== cgroup: ".len..];
+                if (std.mem.startsWith(u8, text, "== admitted")) {
+                    r.admitted = true;
+                    r.state = .running;
+                }
                 if (std.mem.startsWith(u8, text, "== stall") or std.mem.startsWith(u8, text, "== timeout")) {
                     r.stalls += 1;
                     r.last_failure = r.lines.items.len - 1;
@@ -172,8 +216,9 @@ pub const Run = struct {
         }
     }
 
+    /// Not ended yet (running, or queued for room).
     pub fn running(r: *const Run) bool {
-        return r.state == .running;
+        return r.state == .running or r.state == .queued;
     }
 
     /// Seconds since the log last grew (while running: how long it's been quiet).
@@ -314,6 +359,15 @@ test "a run's status follows its lines, read as they're appended" {
     try std.testing.expectEqual(@as(?u8, 1), r.code);
     try std.testing.expectEqual(Kind.ok, r.lines.items[3].kind);
     try std.testing.expectEqual(Kind.supervisor, r.lines.items[4].kind);
+}
+
+test "needs: parsed, added" {
+    const n = try Needs.parse("gpu=1500,cpu=2");
+    try std.testing.expectEqual(@as(f64, 1500), n.gpu_mb);
+    try std.testing.expectEqual(@as(f64, 2), n.cpu);
+    try std.testing.expectEqual(@as(f64, 0), n.mem_mb);
+    try std.testing.expectEqual(@as(f64, 3000), n.add(n).gpu_mb);
+    try std.testing.expectError(error.BadNeeds, Needs.parse("disk=3"));
 }
 
 test "failures are what the runner and compiler call failures" {

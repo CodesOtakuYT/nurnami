@@ -107,6 +107,30 @@ pub const History = struct {
     }
 };
 
+/// What this machine has (what runs can reserve): cores, memory, GPU memory.
+pub const Capacity = struct { cpus: f64, mem: f64, gpu_mem: f64 };
+
+pub fn capacity() Capacity {
+    var c: Capacity = .{ .cpus = @floatFromInt(std.Thread.getCpuCount() catch 1), .mem = 0, .gpu_mem = 0 };
+    var b: [4096]u8 = undefined;
+    if (readFile("/proc/meminfo", &b)) |t| c.mem = @floatFromInt(field(t, "MemTotal:") * 1024);
+    if (Nvml.get()) |nv| for (nv.devices[0..nv.count]) |d| {
+        var m: NvmlMemory = undefined;
+        if (nv.memory(d, &m) == 0) c.gpu_mem += @floatFromInt(m.total);
+    };
+    return c;
+}
+
+fn readFile(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    const n = linux.read(fd, buf.ptr, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    return buf[0..n];
+}
+
 pub const Monitor = struct {
     prev: ?struct { at: i64, ticks: u64, read: u64, written: u64 } = null,
     gpu: ?*Nvml = null,
@@ -197,8 +221,9 @@ fn readProc(pid: i32, what: []const u8, buf: []u8) ?[]const u8 {
 
 fn field(text: []const u8, key: []const u8) u64 {
     const at = std.mem.indexOf(u8, text, key) orelse return 0;
-    const rest = text[at + key.len ..];
-    const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    const rest = std.mem.trimStart(u8, text[at + key.len ..], " ");
+    var end: usize = 0; // the number ("32768 kB": the digits)
+    while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
     return std.fmt.parseInt(u64, rest[0..end], 10) catch 0;
 }
 
@@ -246,11 +271,14 @@ fn monotonic() i64 {
 
 // ── NVML (NVIDIA's management library), loaded when present ──
 
+const NvmlMemory = extern struct { total: u64, free: u64, used: u64 };
+
 const Nvml = struct {
     lib: std.DynLib,
     devices: [8]?*anyopaque = @splat(null),
     count: u32 = 0,
     utilization: *const fn (?*anyopaque, ?[*]ProcSample, *u32, u64) callconv(.c) c_int,
+    memory: *const fn (?*anyopaque, *NvmlMemory) callconv(.c) c_int,
     graphics: *const fn (?*anyopaque, *u32, ?[*]ProcInfo) callconv(.c) c_int,
     compute: *const fn (?*anyopaque, *u32, ?[*]ProcInfo) callconv(.c) c_int,
 
@@ -279,6 +307,7 @@ const Nvml = struct {
         var n: Nvml = .{
             .lib = lib,
             .utilization = lib.lookup(@FieldType(Nvml, "utilization"), "nvmlDeviceGetProcessUtilization") orelse return error.Nvml,
+            .memory = lib.lookup(@FieldType(Nvml, "memory"), "nvmlDeviceGetMemoryInfo") orelse return error.Nvml,
             .graphics = lib.lookup(@FieldType(Nvml, "graphics"), "nvmlDeviceGetGraphicsRunningProcesses_v3") orelse return error.Nvml,
             .compute = lib.lookup(@FieldType(Nvml, "compute"), "nvmlDeviceGetComputeRunningProcesses_v3") orelse return error.Nvml,
         };

@@ -21,6 +21,7 @@
 const std = @import("std");
 const runs = @import("runs");
 const sysmon = @import("sysmon");
+const sched = @import("sched");
 const linux = std.os.linux;
 const posix = std.posix;
 
@@ -42,6 +43,12 @@ const Options = struct {
     yes: bool = false,
     retry: bool = false,
     events: bool = false,
+    /// What the run reserves (admitted only while it fits; its scope's limits).
+    needs: runs.Needs = .{},
+    /// Set by main: the run's log, the runs directory, the process's io.
+    log_path: []const u8 = "",
+    dir: []const u8 = "",
+    io: ?std.Io = null,
     /// Further runs named after the first (--events).
     more: std.ArrayList([]const u8) = .empty,
     log: []const u8 = "",
@@ -98,6 +105,12 @@ pub fn main(init: std.process.Init) !u8 {
             o.retry = true;
         } else if (std.mem.eql(u8, a, "--events")) {
             o.events = true;
+        } else if (std.mem.eql(u8, a, "--needs")) {
+            i += 1;
+            o.needs = runs.Needs.parse(args[i]) catch {
+                std.debug.print("--needs: gpu=MB,cpu=CORES,mem=MB\n", .{});
+                return 2;
+            };
         } else if (std.mem.eql(u8, a, "--wait")) {
             o.wait = true;
         } else if (std.mem.eql(u8, a, "--follow")) {
@@ -142,6 +155,9 @@ pub fn main(init: std.process.Init) !u8 {
         break :blk try std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ d, o.log, if (std.mem.endsWith(u8, o.log, ".log")) "" else ".log" });
     };
     const logz = try arena.dupeSentinel(u8, log_path, 0);
+    o.log_path = log_path;
+    o.dir = try runs.dir(arena, init.environ_map);
+    o.io = init.io;
     if (o.wait) return waitFor(arena, logz, o.cap_s);
     if (o.follow) return follow(arena, logz, o.cap_s, o.from_start);
     if (o.show) return show(arena, logz, o.query);
@@ -233,7 +249,23 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
         };
         if (many) head.note("== stage {d}: {s}", .{ k, line.items }) else head.note("== run: {s}", .{line.items});
     }
+    // Room: wait (queued) until what it needs fits beside the runs going.
+    if (o.needs.any()) {
+        head.note("== needs: gpu={d:.0},cpu={d},mem={d:.0}", .{ o.needs.gpu_mb, o.needs.cpu, o.needs.mem_mb });
+        try sched.admit(arena, o.io.?, o.dir, o.log_path, o.needs, &head, struct {
+            fn wait(h: *Out, why: []const u8) void {
+                h.note("== queued: waiting for {s}", .{why});
+            }
+        }.wait, struct {
+            fn go(h: *Out) void {
+                h.note("== admitted", .{});
+            }
+        }.go);
+    }
+    const run_start = now();
     // Spawn: one process group (the first stage's), stdin closed for the first.
+    // Each stage stops itself before running anything: it goes into the run's
+    // systemd scope first, then is continued.
     var pgid: i32 = 0;
     for (stages.items, 0..) |*st, k| {
         var ofd: [2]i32 = undefined;
@@ -249,6 +281,7 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
             } else _ = linux.dup2(ifd[0], 0);
             _ = linux.dup2(ofd[1], 1);
             _ = linux.dup2(ofd[1], 2);
+            _ = linux.kill(linux.getpid(), linux.SIG.STOP);
             for (st.candidates) |c| _ = linux.execve(c, @ptrCast(st.argv.ptr), @ptrCast(env.ptr));
             linux.exit(127);
         }
@@ -265,8 +298,22 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
         }
     }
     head.note("== pid: {d}", .{pgid});
+    // Into the scope (limits, exact accounting, cgroup.kill), then go.
+    var pids: std.ArrayList(i32) = .empty;
+    for (stages.items) |st| {
+        var ws: i32 = 0;
+        _ = linux.wait4(st.pid, &ws, linux.W.UNTRACED, null); // stopped
+        try pids.append(arena, st.pid);
+    }
+    const scope = sched.startScope(arena, std.fs.path.stem(o.log_path), pids.items, o.needs) catch |e| {
+        head.note("== end: no systemd scope ({t}), code 125", .{e});
+        _ = linux.kill(-pgid, linux.SIG.KILL);
+        return 125;
+    };
+    head.note("== cgroup: {s}", .{scope.cgroup});
+    for (pids.items) |p| _ = linux.kill(p, linux.SIG.CONT);
 
-    var last_output = start;
+    var last_output = run_start;
     var stalls: u32 = 0;
     var kill_at: ?i64 = null;
     var why: []const u8 = "exited";
@@ -275,8 +322,8 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
     while (true) {
         const t = now();
         // Stall / timeout: stacks first, the group a little later.
-        if (kill_at == null and (t - last_output > o.stall_s * std.time.ns_per_s or t - start > o.timeout_s * std.time.ns_per_s)) {
-            const timed_out = t - start > o.timeout_s * std.time.ns_per_s;
+        if (kill_at == null and (t - last_output > o.stall_s * std.time.ns_per_s or t - run_start > o.timeout_s * std.time.ns_per_s)) {
+            const timed_out = t - run_start > o.timeout_s * std.time.ns_per_s;
             stalls += 1;
             head.note("== {s}: no output for {d} s — SIGSEGV for a stack trace", .{ if (timed_out) "timeout" else "stall", @divTrunc(t - last_output, std.time.ns_per_s) });
             why = if (timed_out) "timed out" else "stalled";
@@ -354,8 +401,12 @@ fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd:
             st.in = -1;
         };
     }
-    // Whatever the commands left running in the group goes too.
+    // Whatever the commands left running goes too: the group, and everything
+    // in the scope (even what left the group).
+    // Held to its limits? (the kernel says so in the scope's events)
+    if (sched.oomKills(scope.cgroup) > 0) why = "killed at its memory limit";
     _ = linux.kill(-pgid, linux.SIG.KILL);
+    _ = sched.kill(scope.cgroup);
     // The pipeline's code: the first stage that failed, else the last's.
     var code: u8 = 0;
     var codes: std.ArrayList(u8) = .empty;
@@ -472,6 +523,19 @@ fn groupAlive(pgid: i32) usize {
 /// run recorded, never by a name pattern.
 fn killRun(arena: std.mem.Allocator, log: []const u8) !u8 {
     const r = try load(arena, log);
+    if (r.cgroup) |cg| {
+        // Its scope: every process in it, at once.
+        if (!sched.populated(cg)) {
+            std.debug.print("{s}: nothing running\n", .{std.fs.path.stem(log)});
+            return 0;
+        }
+        _ = sched.kill(cg);
+        var w: u32 = 0;
+        while (sched.populated(cg) and w < 50) : (w += 1) sleepMs(100);
+        const left = sched.populated(cg);
+        std.debug.print("{s}: scope {s}\n", .{ std.fs.path.stem(log), if (left) "still has processes" else "emptied" });
+        return if (left) 1 else 0;
+    }
     const pgid = r.pid orelse {
         std.debug.print("{s}: no process recorded\n", .{log});
         return 1;

@@ -32,9 +32,13 @@ pub const Dashboard = struct {
     selected: usize = 0,
     /// The output view follows new lines (until scrolled up).
     follow: bool = true,
+    /// The output's scroll offset last frame (scrolling up is seen against it).
+    last_offset: f32 = 0,
     /// A pipeline's stage shown (null: every line).
     stage: ?u8 = null,
     scanned_at: i64 = 0,
+    /// Runs present at start don't take the focus; ones that start later do.
+    scanned_once: bool = false,
     sampled_at: i64 = 0,
 
     /// In place (the shell's views point back at it).
@@ -83,6 +87,7 @@ pub const Dashboard = struct {
             d.gpa.free(paths);
         }
         const keep = if (d.list.items.len > 0) d.list.items[d.selected] else null;
+        var newest: ?*runs.Run = null;
         for (paths) |p| {
             const known = for (d.list.items) |r| {
                 if (std.mem.eql(u8, r.path, p)) break true;
@@ -95,6 +100,9 @@ pub const Dashboard = struct {
             };
             _ = r.update() catch {};
             d.list.append(d.gpa, r) catch {};
+            // A run that just started takes the focus (the newest one wins);
+            // picking another holds until the next one starts.
+            if (r.running() and d.scanned_once) newest = r;
         }
         // Newest (most recently grown) first; the selection stays on its run.
         std.mem.sort(*runs.Run, d.list.items, {}, struct {
@@ -103,9 +111,11 @@ pub const Dashboard = struct {
                 return a.read > b.read and a.grew_at >= b.grew_at;
             }
         }.f);
-        if (keep) |k| for (d.list.items, 0..) |r, i| if (r == k) {
-            d.selected = i;
+        const focus = newest orelse keep;
+        if (focus) |k| for (d.list.items, 0..) |r, i| if (r == k) {
+            if (newest != null) d.select(i) else d.selected = i;
         };
+        d.scanned_once = true;
     }
 
     fn current(d: *Dashboard) ?*runs.Run {
@@ -131,6 +141,7 @@ pub const Dashboard = struct {
         if (d.list.items.len == 0) return;
         d.selected = @min(i, d.list.items.len - 1);
         d.follow = true;
+        d.last_offset = 0;
         d.stage = null;
     }
 
@@ -162,6 +173,7 @@ pub const Dashboard = struct {
     fn stateColor(s: runs.State) [4]f32 {
         return switch (s) {
             .running => .{ 0.98, 0.56, 0.12, 1 },
+            .queued => .{ 0.62, 0.66, 0.80, 1 },
             .passed => .{ 0.30, 0.78, 0.42, 1 },
             .failed => .{ 0.92, 0.30, 0.30, 1 },
             .stalled, .timed_out => .{ 0.95, 0.78, 0.20, 1 },
@@ -171,6 +183,7 @@ pub const Dashboard = struct {
     fn stateIcon(s: runs.State) Ui.Icon {
         return switch (s) {
             .running => icons.@"loader-circle",
+            .queued => icons.@"list-ordered",
             .passed => icons.@"circle-check",
             .failed => icons.@"circle-x",
             .stalled => icons.hourglass,
@@ -264,9 +277,12 @@ pub const Dashboard = struct {
         };
         const lz = u.lazyColumn(M.init().fillMaxWidth().weighted(1), shown.items.len, row_h);
         const st = lz.scroll.state;
-        // Following: pinned to the end; scrolling up lets go, back down takes it.
-        if (d.follow) st.offset = st.max();
-        if (st.offset < st.max() - row_h) d.follow = false else if (st.max() > 0 and st.offset >= st.max() - 1) d.follow = true;
+        // Following: pinned to the end. Scrolling up (the offset went back since
+        // last frame — not the content growing) lets go; reaching the end again
+        // (or F) follows again.
+        if (st.offset < d.last_offset - 0.5) d.follow = false;
+        if (d.follow) st.offset = st.max() else if (st.max() > 0 and st.offset >= st.max() - 1) d.follow = true;
+        d.last_offset = st.offset;
         const rg = lz.range();
         var i = rg.i;
         while (i < rg.end) : (i += 1) {

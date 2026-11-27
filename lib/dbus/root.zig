@@ -154,6 +154,9 @@ pub const Msg = struct {
     pub fn close(self: Msg) !void {
         _ = try check("close", c.sd_bus_message_close_container(self.m));
     }
+    pub fn u64_(self: Msg, v: u64) !void {
+        _ = try check("append t", c.sd_bus_message_append_basic(self.m, 't', &v));
+    }
     pub fn boolean(self: Msg, v: bool) !void {
         const x: c_int = @intFromBool(v);
         _ = try check("append b", c.sd_bus_message_append_basic(self.m, 'b', &x));
