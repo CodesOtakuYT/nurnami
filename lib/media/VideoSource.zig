@@ -287,6 +287,7 @@ pub fn timeline(s: *const VideoSource) *const gpu.Timeline {
 fn run(s: *VideoSource) void {
     defer s.busy.stop();
     s.loop() catch |e| {
+        if (e == error.Stopped) return; // destroy() while a Ready was waiting for room
         log.err("decode thread: {t}", .{e});
         s.failed.store(true, .release);
         s.ready_ev.poke();
@@ -375,8 +376,7 @@ fn loop(s: *VideoSource) !void {
             p.dropPreroll();
             s.flow_cut = true;
             try s.enter(&p, l.pass, l.span, target, s.seek_exact.load(.acquire));
-            while (!s.ready.push(.{ .pts = target, .slot = 0, .value = gen, .flush = true })) std.atomic.spinLoopHint();
-            s.ready_ev.poke();
+            try s.publish(.{ .pts = target, .slot = 0, .value = gen, .flush = true });
         }
         const fr = s.free.pop() orelse {
             // Slots full: preroll the next span meanwhile, else sleep until a slot
@@ -586,8 +586,7 @@ fn prerollStep(s: *VideoSource, p: *Play) !bool {
 /// The end (not looping): say so, then idle until stopped or a seek (seeking back
 /// after the end is allowed).
 fn ended(s: *VideoSource, ring: *sys.Loop, seen_gen: u32) !void {
-    while (!s.ready.push(.{ .pts = 0, .slot = 0, .value = 0, .eof = true })) std.atomic.spinLoopHint();
-    s.ready_ev.poke();
+    try s.publish(.{ .pts = 0, .slot = 0, .value = 0, .eof = true });
     while (!s.stop.load(.acquire) and s.seek_gen.load(.acquire) == seen_gen and !s.looping.load(.acquire)) {
         s.wake_ev.wait(ring);
     }
@@ -619,7 +618,16 @@ fn deliverBlank(s: *VideoSource, fr: Free, pts: i64) !void {
     const value = try s.rec.submit(s.ctx, waits[0..nw], &.{});
     if (s.interp) |*it| it.slot_flow[fr.slot] = .{};
     s.flow_cut = true;
-    while (!s.ready.push(.{ .pts = pts, .slot = fr.slot, .value = value })) std.atomic.spinLoopHint();
+    try s.publish(.{ .pts = pts, .slot = fr.slot, .value = value });
+}
+
+/// Hand `r` to the consumer; while the ring is full (it isn't polling), wait for
+/// room — but give up when stopped (destroy must not wait on a consumer that's gone).
+fn publish(s: *VideoSource, r: Ready) !void {
+    while (!s.ready.push(r)) {
+        if (s.stop.load(.acquire)) return error.Stopped;
+        std.atomic.spinLoopHint();
+    }
     s.ready_ev.poke();
 }
 
@@ -643,11 +651,11 @@ fn scratchFor(s: *VideoSource, cmd: vk.CommandBufferProxy, f: Decoder.Frame) !@T
     const fmt = slotFormat(f);
     if (s.scratch) |sc| {
         if (sc.size[0] == f.width and sc.size[1] == f.height and sc.format == fmt) return sc;
-        // A different size: everything that read the old one is done first.
-        try s.rec.wait(s.ctx, s.rec.timeline.value);
-        s.heap.release(sc.sampled);
-        s.heap.release(sc.storage);
-        s.ctx.resources.destroy(s.ctx, .image, sc.id);
+        // A different size: the old one goes once the work recorded so far is done.
+        const done = s.rec.timeline.value;
+        s.ctx.retire.after(&s.rec.timeline, done, .{ .heap_slot = .{ .heap = s.heap, .index = sc.sampled } });
+        s.ctx.retire.after(&s.rec.timeline, done, .{ .heap_slot = .{ .heap = s.heap, .index = sc.storage } });
+        s.ctx.retire.after(&s.rec.timeline, done, .{ .image = sc.id });
         s.scratch = null;
     }
     const id = try s.ctx.resources.createImage(s.ctx, "media: frame before fitting", .{ .format = fmt, .extent = .{ .width = f.width, .height = f.height }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
@@ -666,7 +674,12 @@ fn deliver(s: *VideoSource, f: Decoder.Frame, fr: Free, pts: i64) !void {
     const cmd = try s.rec.begin(s.ctx);
     p.image.initBarrier(cmd, gpu.Scope.compute_write);
     s.heap.bind(cmd);
-    const sync = if (s.canvas != null) blk: {
+    // Fitted when there's a canvas, or when the frame doesn't match the slots made
+    // for the first one (another file, or a mid-stream size or depth change): the
+    // slots and the published extent stay as they are, never written out of
+    // bounds or in another format.
+    const fit = s.canvas != null or f.width != s.extent.width or f.height != s.extent.height or slotFormat(f) != p.image.format;
+    const sync = if (fit) blk: {
         const sc = try s.scratchFor(cmd, f);
         const sy = try s.converter.record(cmd, s.heap, f, sc.storage);
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
@@ -680,7 +693,10 @@ fn deliver(s: *VideoSource, f: Decoder.Frame, fr: Free, pts: i64) !void {
         waits[1] = .{ .semaphore = s.consumer_timeline.semaphore, .value = fr.after, .stage_mask = gpu.Scope.compute_write.stage, .device_index = 0 }; // the conversion overwrites the slot
         nw = 2;
     }
-    var value = try s.rec.submit(s.ctx, waits[0..nw], &.{sync.signal});
+    var value = s.rec.submit(s.ctx, waits[0..nw], &.{sync.signal}) catch |e| {
+        s.converter.abandon(f);
+        return e;
+    };
     s.converter.submitted(f);
     if (s.interpolate.load(.acquire)) {
         if (s.interp == null) s.interp = try Interpolator.init(s.gpa, s.ctx, s.heap, .{ .width = s.extent.width, .height = s.extent.height, .slots = slots });
@@ -691,8 +707,7 @@ fn deliver(s: *VideoSource, f: Decoder.Frame, fr: Free, pts: i64) !void {
         s.flow_cut = true;
     }
     _ = s.decoded.fetchAdd(1, .monotonic);
-    while (!s.ready.push(.{ .pts = pts, .slot = fr.slot, .value = value })) std.atomic.spinLoopHint();
-    s.ready_ev.poke();
+    try s.publish(.{ .pts = pts, .slot = fr.slot, .value = value });
 }
 
 /// 8-bit sources fit RGBA8 exactly; deeper ones (10/12-bit, HDR) keep their
@@ -714,11 +729,20 @@ fn canvasFormat(s: *const VideoSource) vk.Format {
 }
 
 fn setupSize(s: *VideoSource, ext: vk.Extent2D, format: vk.Format) !void {
+    var made: usize = 0;
+    errdefer for (s.pool[0..made]) |*p| {
+        s.heap.release(p.sampled);
+        s.heap.release(p.storage);
+        s.ctx.resources.destroy(s.ctx, .image, p.image_id);
+    };
     for (s.pool[0..s.ring]) |*p| {
-        p.image_id = try s.ctx.resources.createImage(s.ctx, "media: decoded RGBA slot", .{ .format = format, .extent = ext, .usage = .{ .storage = true, .sampled = true, .transfer_src = true }, .tiling = .device }); // transfer_src: screenshots (Video.capture)
-        p.image = s.ctx.resources.get(.image, p.image_id);
-        p.sampled = try s.heap.image(s.ctx, .sampled, p.image.handle, p.image.format);
-        p.storage = try s.heap.image(s.ctx, .storage, p.image.handle, p.image.format);
+        const id = try s.ctx.resources.createImage(s.ctx, "media: decoded RGBA slot", .{ .format = format, .extent = ext, .usage = .{ .storage = true, .sampled = true, .transfer_src = true }, .tiling = .device }); // transfer_src: screenshots (Video.capture)
+        errdefer s.ctx.resources.destroy(s.ctx, .image, id);
+        const img = s.ctx.resources.get(.image, id);
+        const sampled = try s.heap.image(s.ctx, .sampled, img.handle, img.format);
+        errdefer s.heap.release(sampled);
+        p.* = .{ .image_id = id, .image = img, .sampled = sampled, .storage = try s.heap.image(s.ctx, .storage, img.handle, img.format) };
+        made += 1;
     }
     // Publish the extent last: the consumer reads pool/extent after its first Ready.
     s.extent = ext;

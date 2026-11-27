@@ -184,8 +184,12 @@ fn work(t: *Thumbnails) !void {
         cmd.dispatch((tw + 15) / 16, (th + 7) / 8, 1);
         // Ready for sampling by anyone (the UI draws on the main queue).
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.fragment_sample);
-        try rec.wait(ctx, try rec.submit(ctx, &.{sync.wait}, &.{sync.signal}));
+        const point = rec.submit(ctx, &.{sync.wait}, &.{sync.signal}) catch |e| {
+            conv.abandon(f);
+            return e;
+        };
         conv.submitted(f);
+        try rec.wait(ctx, point);
         slot.id = tid;
         slot.thumb = .{ .sampled = tsampled, .pts = f.pts_ns, .size = .{ tw, th } };
         slot.ready.store(true, .release);

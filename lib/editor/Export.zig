@@ -586,7 +586,7 @@ fn muxWithAudio(e: *Export, video: []const u8) !void {
     while (try src.read(pkt)) {
         if (pkt.stream_index != vi) continue;
         const ts = if (pkt.dts != c.AV_NOPTS_VALUE) pkt.dts else pkt.pts;
-        if (ts != c.AV_NOPTS_VALUE) try audio.pull(c.av_rescale_q(ts, vst.time_base, container.Demux.ns_base));
+        if (ts != c.AV_NOPTS_VALUE) try audio.pull(src.toNs(vi, ts));
         try audio.drain(apkt);
         try mux.write(v_out, pkt);
         if (e.cancel.load(.acquire)) break;

@@ -29,12 +29,14 @@ pub fn transcode(gpa: std.mem.Allocator, dev: *Device, in_path: []const u8, out_
     const mux = try container.Mux.create(gpa, out_path);
     defer mux.destroy();
     const p = vst.params;
+    try Encoder.checkSource(p); // planes are copied as they are
     const enc = try Encoder.open(gpa, dev, .{
         .codec = o.codec,
         .width = @intCast(p.width),
         .height = @intCast(p.height),
-        // Planes are copied: the signal (and its tags) is the source's.
+        // Planes are copied: the signal and its tags are the source's.
         .signal = Encoder.signalOf(p),
+        .tags_from = p,
         .time_base = vst.time_base,
         .framerate = fr,
         .qp = o.qp,
@@ -78,9 +80,8 @@ pub fn transcode(gpa: std.mem.Allocator, dev: *Device, in_path: []const u8, out_
                     have.* = false;
                     continue;
                 };
-                const tb = sd.fmt.streams[@intCast(sp.stream_index)].*.time_base;
                 const ts = if (sp.dts != c.AV_NOPTS_VALUE) sp.dts else sp.pts;
-                if (ts != c.AV_NOPTS_VALUE and c.av_rescale_q(ts, tb, container.Demux.ns_base) > until_ns) return;
+                if (ts != c.AV_NOPTS_VALUE and sd.toNs(@intCast(sp.stream_index), ts) > until_ns) return;
                 try mx.write(o_idx, sp);
                 have.* = false;
                 st.copied += 1;
@@ -93,7 +94,7 @@ pub fn transcode(gpa: std.mem.Allocator, dev: *Device, in_path: []const u8, out_
         try enc.encode(f);
         stats.frames += 1;
         while (try enc.receive(pkt)) {
-            const ns = c.av_rescale_q(pkt.dts, vst.time_base, container.Demux.ns_base);
+            const ns = dec.demux.toNs(@intCast(dec.stream), pkt.dts);
             try Side.pump(side, mux, map, side_pkt, &have_side, &side_done, ns, &stats);
             try mux.write(vout, pkt);
         }

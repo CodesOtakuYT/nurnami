@@ -27,6 +27,11 @@ pub const Stream = struct {
 gpa: std.mem.Allocator,
 file: *File,
 fmt: *c.AVFormatContext,
+/// The file's start (its first video/audio timestamp, ns; see `origin`).
+/// Every time this API takes or hands out is ns from here ("ns from stream start"):
+/// MPEG-TS, camera and cut files often don't start at 0. Streams keep their offsets
+/// to each other (A/V sync); only the common start is removed.
+origin_ns: i64,
 
 pub fn open(gpa: std.mem.Allocator, path: []const u8) !*Demux {
     const self = try gpa.create(Demux);
@@ -42,8 +47,22 @@ pub fn open(gpa: std.mem.Allocator, path: []const u8) !*Demux {
     errdefer c.avformat_close_input(&fmt);
     r = c.avformat_find_stream_info(fmt, null);
     if (r < 0) return averr("avformat_find_stream_info", r);
-    self.* = .{ .gpa = gpa, .file = file, .fmt = fmt };
+    self.* = .{ .gpa = gpa, .file = file, .fmt = fmt, .origin_ns = origin(fmt) };
     return self;
+}
+
+/// The earliest start of the video and audio streams (what playback starts at); 0
+/// for files with neither (an external subtitle file's times are absolute).
+fn origin(fmt: *const c.AVFormatContext) i64 {
+    var o: ?i64 = null;
+    for (fmt.streams[0..fmt.nb_streams]) |st| {
+        const t = st.*.codecpar.*.codec_type;
+        if (t != c.AVMEDIA_TYPE_VIDEO and t != c.AVMEDIA_TYPE_AUDIO) continue;
+        if (st.*.start_time == c.AV_NOPTS_VALUE) continue;
+        const s = c.av_rescale_q(st.*.start_time, st.*.time_base, ns_base);
+        o = if (o) |x| @min(x, s) else s;
+    }
+    return o orelse 0;
 }
 
 pub fn close(self: *Demux) void {
@@ -115,11 +134,30 @@ pub fn read(self: *Demux, pkt: *c.AVPacket) !bool {
     return true;
 }
 
+/// A timestamp of `stream_index` (its time base) as ns from the file's start.
+/// The one stream-time → ns conversion: decoders, cutters and remuxers use it.
+pub fn toNs(self: *const Demux, stream_index: u32, ts: i64) i64 {
+    return c.av_rescale_q(ts, self.fmt.streams[stream_index].*.time_base, ns_base) - self.origin_ns;
+}
+
+/// ns from the file's start as a timestamp of `stream_index` (inverse of `toNs`).
+pub fn fromNs(self: *const Demux, stream_index: u32, ns: i64) i64 {
+    return c.av_rescale_q(ns + self.origin_ns, ns_base, self.fmt.streams[stream_index].*.time_base);
+}
+
 /// Seek `stream_index` to the keyframe at or before `ns` (ns from stream start).
 pub fn seek(self: *Demux, stream_index: u32, ns: i64) !void {
-    const st = self.fmt.streams[stream_index];
-    const ts = c.av_rescale_q(ns, ns_base, st.*.time_base);
-    const r = c.av_seek_frame(self.fmt, @intCast(stream_index), ts, c.AVSEEK_FLAG_BACKWARD);
+    const ts = self.fromNs(stream_index, ns);
+    const first = self.fmt.streams[stream_index].*.start_time;
+    // Byte-stream formats (MPEG-TS/PS: discontinuous timestamps, no index).
+    const byte_stream = self.fmt.iformat.*.flags & c.AVFMT_TS_DISCONT != 0;
+    // At or before the stream's first timestamp: the start of the data. Demuxers
+    // that search by byte position (MPEG-TS, whose index takes every packet for a
+    // keyframe) would otherwise land inside the first GOP and lose it.
+    const r = if (first != c.AV_NOPTS_VALUE and ts <= first and byte_stream)
+        c.av_seek_frame(self.fmt, -1, 0, c.AVSEEK_FLAG_BYTE)
+    else
+        c.av_seek_frame(self.fmt, @intCast(stream_index), ts, c.AVSEEK_FLAG_BACKWARD);
     if (r < 0) return averr("av_seek_frame", r);
 }
 

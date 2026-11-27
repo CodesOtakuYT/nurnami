@@ -16,6 +16,7 @@ const c = @import("c");
 const Demux = @import("container").Demux;
 const Frames = @import("Frames.zig");
 const Device = @import("Device.zig");
+const av_color = @import("av_color.zig");
 const averr = Device.averr;
 const vk = gpu.vk;
 
@@ -63,7 +64,6 @@ demux: *Demux,
 stream: c_int,
 codec: *c.AVCodecContext,
 packet: *c.AVPacket,
-time_base: c.AVRational,
 eof_sent: bool = false,
 /// Pools we gave FFmpeg (one per frames context; streams can reinit). FFmpeg never
 /// uninits a caller-supplied pool, so `close` does; each pool then frees itself when
@@ -102,7 +102,6 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, path: []const u8) !*Decoder
         .stream = stream,
         .codec = codec,
         .packet = c.av_packet_alloc(),
-        .time_base = st.*.time_base,
     };
     r = c.avcodec_open2(codec, codec_desc, null);
     if (r < 0) return averr("avcodec_open2", r);
@@ -154,13 +153,6 @@ pub fn seek(self: *Decoder, ns: i64) !void {
 /// never shown, and nothing else depends on non-reference ones).
 pub fn skipNonRef(self: *Decoder, on: bool) void {
     self.codec.skip_frame = if (on) c.AVDISCARD_NONREF else c.AVDISCARD_DEFAULT;
-}
-
-/// Back to the start of the stream (for looping).
-pub fn rewind(self: *Decoder) !void {
-    try self.demux.seek(@intCast(self.stream), 0);
-    c.avcodec_flush_buffers(self.codec);
-    self.eof_sent = false;
 }
 
 /// Next decoded frame in presentation order, or null at end of stream.
@@ -239,16 +231,11 @@ fn wrap(self: *Decoder, frame: *c.AVFrame) Frame {
         .frames_ctx = hwfc,
         .width = @intCast(frame.width),
         .height = @intCast(frame.height),
-        .pts_ns = c.av_rescale_q(pts, self.time_base, .{ .num = 1, .den = 1_000_000_000 }),
+        .pts_ns = self.demux.toNs(@intCast(self.stream), pts),
         .color = .{
             .space = spaceOf(frame),
-            .matrix = switch (frame.colorspace) {
-                c.AVCOL_SPC_BT709 => .bt709,
-                c.AVCOL_SPC_BT2020_NCL, c.AVCOL_SPC_BT2020_CL => .bt2020,
-                c.AVCOL_SPC_UNSPECIFIED => if (frame.height > 576) .bt709 else .bt601,
-                else => .bt601,
-            },
-            .full_range = frame.color_range == c.AVCOL_RANGE_JPEG,
+            .matrix = av_color.matrix(frame.colorspace, frame.height),
+            .full_range = av_color.range(frame.color_range) == .full,
             .bit_depth = @intCast(desc.*.comp[0].depth),
             .chroma = switch (frame.chroma_location) {
                 c.AVCHROMA_LOC_LEFT, c.AVCHROMA_LOC_BOTTOMLEFT => .left,
@@ -303,24 +290,11 @@ fn setupFrames(self: *Decoder, avctx: [*c]c.AVCodecContext) !void {
     avctx.*.hw_frames_ctx = frames_ref;
 }
 
-/// Color space of a decoded frame; unspecified fields follow the height convention
-/// (HD and up: BT.709) like the matrix does.
+/// Color space of a decoded frame (unspecified: `av_color`'s defaults).
 fn spaceOf(frame: *const c.AVFrame) gpu.color.Space {
     var s: gpu.color.Space = .{
-        .primaries = switch (frame.color_primaries) {
-            c.AVCOL_PRI_BT2020 => .bt2020,
-            c.AVCOL_PRI_BT470BG => .bt601_625,
-            c.AVCOL_PRI_SMPTE170M, c.AVCOL_PRI_SMPTE240M => .bt601_525,
-            c.AVCOL_PRI_SMPTE432 => .display_p3,
-            c.AVCOL_PRI_BT709 => .bt709,
-            else => if (frame.height > 576) .bt709 else .bt601_625,
-        },
-        .transfer = switch (frame.color_trc) {
-            c.AVCOL_TRC_SMPTE2084 => .pq,
-            c.AVCOL_TRC_ARIB_STD_B67 => .hlg,
-            c.AVCOL_TRC_LINEAR => .linear,
-            else => .gamma22, // every SDR transfer (see gpu.color)
-        },
+        .primaries = av_color.primaries(frame.color_primaries, frame.height),
+        .transfer = av_color.transfer(frame.color_trc),
     };
     if (c.av_frame_get_side_data(frame, c.AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) |sd| {
         const m: *const c.AVMasteringDisplayMetadata = @ptrCast(@alignCast(sd.*.data));
