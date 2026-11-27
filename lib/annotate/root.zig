@@ -64,6 +64,9 @@ pub const Stroke = struct {
 pub const Track = struct {
     frames: []i64,
     at: [][2]f32,
+    /// Where tracking found the target gone (a scene cut, or it left the frame):
+    /// the stroke ends there (Annotations.setTrack).
+    lost_at: ?i64 = null,
 
     pub fn deinit(t: Track, gpa: std.mem.Allocator) void {
         gpa.free(t.frames);
@@ -73,7 +76,7 @@ pub const Track = struct {
     pub fn clone(t: Track, gpa: std.mem.Allocator) !Track {
         const frames = try gpa.dupe(i64, t.frames);
         errdefer gpa.free(frames);
-        return .{ .frames = frames, .at = try gpa.dupe([2]f32, t.at) };
+        return .{ .frames = frames, .at = try gpa.dupe([2]f32, t.at), .lost_at = t.lost_at };
     }
 };
 
@@ -207,15 +210,12 @@ pub const Annotations = struct {
     /// Attach a finished track to stroke `id` (ownership moves; dropped if the
     /// stroke is gone — undone or cleared meanwhile).
     pub fn setTrack(a: *Annotations, id: u64, track: Track) void {
-        for (a.strokes.items) |*s| if (s.id == id) {
+        for ([_]*std.ArrayList(Stroke){ &a.strokes, &a.undone }) |list| for (list.items) |*s| if (s.id == id) {
             if (s.track) |old| old.deinit(a.gpa);
+            // Its target is gone there: the stroke ends with it.
+            if (track.lost_at) |t| s.t1 = @min(s.t1, t);
             s.track = track;
             a.version += 1;
-            return;
-        };
-        for (a.undone.items) |*s| if (s.id == id) {
-            if (s.track) |old| old.deinit(a.gpa);
-            s.track = track;
             return;
         };
         track.deinit(a.gpa);
