@@ -77,7 +77,7 @@ const libs = [_]Lib{
     // path rasterizer.
     .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_bin.comp", "vector_flatten.comp", "vector_measure.comp", "vector_stroke.comp", "vector_raster.comp" } },
     .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
-    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp" } },
+    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp" } },
     .{ .name = "annotate", .deps = &.{ "gpu", "media", "vector" }, .c_from = "container" },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
@@ -274,6 +274,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "nurnami-probe", .path = "tools/probe/main.zig", .step = "probe", .desc = "What's in a media file (container only): zig build probe -- <file>", .deps = &.{ "container", "sys" } },
         .{ .name = "nurnami-record", .path = "tools/record/main.zig", .step = "record", .desc = "Record the screen + audio on the GPU: zig build record -- <out.mkv>", .deps = &.{ "sys", "dbus", "portal", "pipewire", "capture", "audio", "gpu", "media", "container" } },
         .{ .name = "nurnami-transcode", .path = "tools/transcode/main.zig", .step = "transcode", .desc = "GPU transcode (Vulkan decode→encode): zig build transcode -- <in> <out>", .deps = &.{ "container", "media", "gpu", "sys" } },
+        .{ .name = "nurnami-eval", .path = "tools/eval/main.zig", .step = "eval", .desc = "Frame interpolation quality (PSNR vs dropped frames): zig build eval -- <file>", .deps = &.{ "media", "gpu", "sys" } },
         .{ .name = "nurnami-remux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
     };
     const pix = b.createModule(.{ .root_source_file = b.path("tools/common/pix.zig"), .target = target, .optimize = optimize });

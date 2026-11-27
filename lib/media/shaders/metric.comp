@@ -1,0 +1,56 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "color.glsl"
+// Interpolation quality (media.Eval): squared errors against the true frame,
+// summed over the image, in the display encoding (what PSNR is reported in).
+//   mode 0: sums[0] ours, sums[1] crossfade (linear mix of a and b at t), sums[2]
+//           nearest (a or b) — ours is linear light (the interpolator's output);
+//   mode 1: sums[3] the endpoints a vs b (cut detection).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(descriptor_heap) uniform texture2D frames[];
+layout(buffer_reference, scalar) buffer Sums { float s[]; };
+layout(push_constant, scalar) uniform Push {
+    uint64_t sums; uvec2 size; uint truth; uint a; uint b; uint ours; float t; uint mode;
+    uint tf; float lmin; float lmax;
+} p;
+
+float sq(vec3 x, vec3 y) { vec3 d = x - y; return dot(d, d); }
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    bool inside = all(lessThan(id, p.size));
+    vec4 e = vec4(0);
+    if (inside) {
+        ivec2 i = ivec2(id);
+        vec3 a = texelFetch(frames[p.a], i, 0).rgb;
+        vec3 b = texelFetch(frames[p.b], i, 0).rgb;
+        if (p.mode == 1u) {
+            e.w = sq(a, b);
+        } else {
+            vec3 truth = texelFetch(frames[p.truth], i, 0).rgb;
+            vec3 ours = from_linear(texelFetch(frames[p.ours], i, 0).rgb, p.tf, p.lmin, p.lmax);
+            vec3 cross = from_linear(mix(to_linear(a, p.tf, p.lmin, p.lmax), to_linear(b, p.tf, p.lmin, p.lmax), p.t), p.tf, p.lmin, p.lmax);
+            e.x = sq(ours, truth);
+            e.y = sq(cross, truth);
+            e.z = sq(p.t < 0.5 ? a : b, truth);
+        }
+    }
+    vec4 s = subgroupAdd(e);
+    if (subgroupElect()) {
+        Sums sums = Sums(p.sums);
+        if (p.mode == 1u) atomicAdd(sums.s[3], s.w);
+        else {
+            atomicAdd(sums.s[0], s.x);
+            atomicAdd(sums.s[1], s.y);
+            atomicAdd(sums.s[2], s.z);
+        }
+    }
+}

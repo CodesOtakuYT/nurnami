@@ -20,6 +20,7 @@ pub const TranscodeOptions = @import("transcode.zig").Options;
 pub const smart_render = @import("smart_render.zig");
 pub const nal = @import("nal.zig");
 pub const Interpolator = @import("Interpolator.zig");
+pub const Eval = @import("Eval.zig");
 
 const std = @import("std");
 /// This library's embedded shaders (tools enumerate them).
