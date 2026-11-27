@@ -23,6 +23,9 @@ pub const Transform = struct {
     x: f32 = 0,
     y: f32 = 0,
     scale: f32 = 1,
+    /// Width and height factors on top of `scale`.
+    stretch_x: f32 = 1,
+    stretch_y: f32 = 1,
     /// Degrees, clockwise.
     rotation: f32 = 0,
     opacity: f32 = 1,
@@ -87,7 +90,7 @@ pub fn layerMatrix(xf: Transform, canvas: [2]u32) Affine {
     const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
     return Affine.translate(c[0] + xf.x * cs[0], c[1] + xf.y * cs[1])
         .mul(Affine.rotate(xf.rotation * std.math.pi / 180))
-        .mul(Affine.scale(xf.scale, xf.scale))
+        .mul(Affine.scale(xf.scale * xf.stretch_x, xf.scale * xf.stretch_y))
         .mul(Affine.translate(-c[0], -c[1]));
 }
 

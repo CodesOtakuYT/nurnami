@@ -30,7 +30,7 @@ const Img = struct {
 /// Everything a drawing depends on.
 const Key = struct {
     shape: ?Project.ShapeStyle = null,
-    xf: [4]f32 = .{ 0, 0, 0, 0 },
+    xf: [6]f32 = .{ 0, 0, 0, 0, 0, 0 },
     camera: media.Composite.Camera = .{},
     view: [3]f32 = .{ 0, 0, 0 },
 };
@@ -67,7 +67,7 @@ pub fn image(v: *const VectorLayers, lane: usize) ?gpu.Heap.Index {
 /// into an output of `size` (recorded on `cmd`; readable by compute shaders
 /// after). Skipped when nothing changed since its last drawing.
 pub fn draw(v: *VectorLayers, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy, lane: usize, shape: Project.ShapeStyle, xf: Project.Transform, view: media.Composite.View, size: [2]u32) !void {
-    const key: Key = .{ .shape = shape, .xf = .{ xf.x, xf.y, xf.scale, xf.rotation }, .camera = view.camera, .view = .{ view.centre[0], view.centre[1], view.zoom } };
+    const key: Key = .{ .shape = shape, .xf = .{ xf.x, xf.y, xf.scale, xf.rotation, xf.stretch_x, xf.stretch_y }, .camera = view.camera, .view = .{ view.centre[0], view.centre[1], view.zoom } };
     if (v.images.getPtr(lane)) |m| {
         if (std.meta.eql(m.size, size) and std.meta.eql(m.key, key)) return; // as it is
         if (!std.meta.eql(m.size, size)) {
@@ -114,7 +114,7 @@ const Map = struct {
     /// The compositor's maps (media.Composite): the clip's, the camera's, the
     /// view's.
     fn matrix(m: Map) media.Composite.Affine {
-        return media.Composite.sceneToOutput(m.view, m.size).mul(media.Composite.layerMatrix(.{ .x = m.xf.x, .y = m.xf.y, .scale = m.xf.scale, .rotation = m.xf.rotation }, m.view.canvas));
+        return media.Composite.sceneToOutput(m.view, m.size).mul(media.Composite.layerMatrix(.{ .x = m.xf.x, .y = m.xf.y, .scale = m.xf.scale, .stretch_x = m.xf.stretch_x, .stretch_y = m.xf.stretch_y, .rotation = m.xf.rotation }, m.view.canvas));
     }
 
     fn apply(m: Map, q: [2]f32) [2]f32 {

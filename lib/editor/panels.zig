@@ -393,40 +393,42 @@ fn pictureArea(u: *Ui, a: *App) void {
                 // The pointer's travel in the shape's own frame (unrotated,
                 // unscaled canvas pixels): the dragged edges follow it, the
                 // opposite ones stay put.
+                // In the shape's own frame (unrotated, unstretched canvas
+                // pixels) the dragged edges follow the pointer and the opposite
+                // ones stay put: a stretch (animatable, keyed like position)
+                // and the centre moved by half the growth.
                 const st = h.start_shape.?;
-                const m0 = s.windowFromScene(pl).mul(s.clipMatrix(h.start_xf));
-                const inv = m0.invert();
+                const inv = s.windowFromScene(pl).mul(s.clipMatrix(h.start_xf)).invert();
                 const p0 = inv.apply(h.start_ptr);
                 const p1 = inv.apply(ptr);
                 const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
                 const w0 = st.w * cs[0];
                 const h0 = st.h * cs[1];
-                var nw = @max(2, w0 + h.edge[0] * (p1[0] - p0[0]));
-                var nh = @max(2, h0 + h.edge[1] * (p1[1] - p0[1]));
+                // New size over old along each dragged axis (opposite edge fixed).
+                var fx = if (h.edge[0] == 0) 1 else @max(0.02, (w0 + h.edge[0] * (p1[0] - p0[0])) / w0);
+                var fy = if (h.edge[1] == 0) 1 else @max(0.02, (h0 + h.edge[1] * (p1[1] - p0[1])) / h0);
                 // Shift on a corner: keep the proportions.
                 if (h.mode == .corner and u.mods.shift) {
-                    const f = @max(nw / w0, nh / h0);
-                    nw = w0 * f;
-                    nh = h0 * f;
+                    const f = @max(fx, fy);
+                    fx = f;
+                    fy = f;
                 }
-                const shift: [2]f32 = .{ h.edge[0] * (nw - w0) / 2, h.edge[1] * (nh - h0) / 2 };
+                // The centre moves half the growth, toward the dragged side.
+                const shift: [2]f32 = .{ h.edge[0] * w0 * (fx - 1) / 2, h.edge[1] * h0 * (fy - 1) / 2 };
+                n.stretch_x = h.start_xf.stretch_x * fx;
+                n.stretch_y = h.start_xf.stretch_y * fy;
+                // The new centre: the start's, plus the shift in the start frame.
                 const lm = s.clipMatrix(h.start_xf);
                 const c0 = lm.apply(.{ cs[0] / 2, cs[1] / 2 });
                 const c1 = lm.apply(.{ cs[0] / 2 + shift[0], cs[1] / 2 + shift[1] });
                 n.x = h.start_xf.x + (c1[0] - c0[0]) / cs[0];
                 n.y = h.start_xf.y + (c1[1] - c0[1]) / cs[1];
-                var ns = st;
-                ns.w = nw / cs[0];
-                ns.h = nh / cs[1];
-                s.previewShape(id, ns, n);
             },
         }
-        if (h.mode != .side and h.mode != .corner) s.preview(id, n);
+        s.preview(id, n);
     };
     if (released) {
-        if (s.live_shape) |ls| {
-            if (s.live) |l| a.act(.{ .edit = .{ .resize_shape = .{ .clip = ls.clip, .style = ls.style, .xf = l.xf } } });
-        } else if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
+        if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
         a.handle = null;
     }
     // Double-click a title: edit its words right there.
@@ -662,6 +664,8 @@ fn inspector(u: *Ui, a: *App) void {
                 .{ "Position X", "x", -1.0, 1.0, "{d:.3}" },
                 .{ "Position Y", "y", -1.0, 1.0, "{d:.3}" },
                 .{ "Scale", "scale", 0.05, 2.0, "{d:.2}×" },
+                .{ "Width", "stretch_x", 0.1, 4.0, "{d:.2}×" },
+                .{ "Height", "stretch_y", 0.1, 4.0, "{d:.2}×" },
                 .{ "Rotation", "rotation", -180.0, 180.0, "{d:.1}°" },
                 .{ "Opacity", "opacity", 0.0, 1.0, "{d:.2}" },
             }, 0..) |f, i| {
@@ -684,6 +688,8 @@ fn inspector(u: *Ui, a: *App) void {
                 r.x = 0;
                 r.y = 0;
                 r.scale = 1;
+                r.stretch_x = 1;
+                r.stretch_y = 1;
                 r.rotation = 0;
                 r.opacity = 1;
                 a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = r } } });

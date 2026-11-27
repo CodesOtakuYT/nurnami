@@ -102,9 +102,6 @@ pub const Op = union(enum) {
     add_shape: Project.ShapeKind,
     /// A shape clip's look.
     set_shape: struct { clip: Project.ClipId, style: Project.ShapeStyle },
-    /// A shape resized on the picture: its size and where it now sits (one
-    /// edit).
-    resize_shape: struct { clip: Project.ClipId, style: Project.ShapeStyle, xf: Project.Transform },
     /// A text clip's words and look.
     set_text: struct { clip: Project.ClipId, words: []const u8, style: Project.TextStyle },
     /// Select a clip (null: none).
@@ -169,8 +166,6 @@ export_path: ?[]u8 = null,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
-/// A shape being resized on the picture: its look as dragged (drawn so).
-live_shape: ?struct { clip: Project.ClipId, source: Project.SourceId, style: Project.ShapeStyle } = null,
 /// The camera being dragged (likewise).
 live_camera: ?Project.Transform = null,
 /// Camera mode: the monitor shows the whole scene (no camera), the camera's
@@ -429,14 +424,6 @@ pub fn attach(s: *ProjectSession) void {
 }
 
 /// Show `xf` for `clip` now (a drag in progress), or stop (null).
-/// A shape shown resized (live, while dragged): its look and where it sits.
-pub fn previewShape(s: *ProjectSession, clip: Project.ClipId, style: Project.ShapeStyle, xf: Project.Transform) void {
-    const c = s.project.clip(clip) orelse return;
-    s.live_shape = .{ .clip = clip, .source = c.source, .style = style };
-    s.live = .{ .clip = clip, .xf = xf };
-    s.player.invalidate();
-}
-
 pub fn preview(s: *ProjectSession, clip: ?Project.ClipId, xf: Project.Transform) void {
     s.live = if (clip) |c| .{ .clip = c, .xf = xf } else null;
     s.player.invalidate();
@@ -609,8 +596,7 @@ fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
     for (s.lanes.items, 0..) |ln, i| {
         if (ln.aux) continue;
         const on = sc.clipOn(i, t) orelse continue;
-        const shape0 = s.project.sources.items[on.clip.source].shape orelse continue;
-        const shape = if (s.live_shape) |l| (if (l.clip == on.clip.id) l.style else shape0) else shape0;
+        const shape = s.project.sources.items[on.clip.source].shape orelse continue;
         try s.vectors.draw(p.ctx, p.heap, p.rec, p.cmd, i, shape, sc.xfAt(on.clip, t), p.view, p.size);
     }
 }
@@ -1306,19 +1292,6 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try s.sync(head);
             s.sayf(.moved, "Added a {s}", .{@tagName(kind)});
         },
-        .resize_shape => |x| {
-            s.live_shape = null;
-            s.live = null;
-            if (!x.style.valid()) return s.sayf(.refused, "Not a shape that can be drawn", .{});
-            const c = p.clip(x.clip) orelse return;
-            const src = try s.shapeSource(x.style);
-            var k = c.keys;
-            var base = c.xf;
-            const hc = std.math.clamp(head, c.at, c.end() - 1);
-            splitChange(&base, &k, c.transformAt(hc), x.xf, c.in + (hc - c.at));
-            p.applyAll(&.{ .{ .set_text = .{ .clip = x.clip, .source = src } }, .{ .set_keys = .{ .clip = x.clip, .keys = k } }, .{ .set_transform = .{ .clip = x.clip, .xf = base } } }) catch |e| return s.refused(e);
-            s.player.invalidate();
-        },
         .set_shape => |x| {
             if (!x.style.valid()) return s.sayf(.refused, "Not a shape that can be drawn", .{});
             const src = try s.shapeSource(x.style);
@@ -1730,7 +1703,7 @@ pub fn clipCorners(s: *const ProjectSession, source: Project.SourceId, xf: Proje
 /// A clip's canvas pixels → the scene, under transform `xf` (the compositor's
 /// map: media.Composite.layerMatrix).
 pub fn clipMatrix(s: *const ProjectSession, xf: Project.Transform) media.Composite.Affine {
-    return media.Composite.layerMatrix(.{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation }, s.canvas);
+    return media.Composite.layerMatrix(.{ .x = xf.x, .y = xf.y, .scale = xf.scale, .stretch_x = xf.stretch_x, .stretch_y = xf.stretch_y, .rotation = xf.rotation }, s.canvas);
 }
 
 /// The scene → the program monitor's window units, for the picture placed at
@@ -1747,8 +1720,7 @@ pub fn clipBox(s: *const ProjectSession, source: Project.SourceId, xf: Project.T
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
     // A title: its words' box (drawn at canvas scale, centred).
     // A shape: its own size (and stroke), centred (as being resized, live).
-    if (s.project.sources.items[source].shape) |sh0| {
-        const sh = if (s.live_shape) |l| (if (l.source == source) l.style else sh0) else sh0;
+    if (s.project.sources.items[source].shape) |sh| {
         const sw = sh.stroke_w * cs[1];
         const w = (sh.w * cs[0] + sw) * xf.scale;
         const h = (if (sh.kind == .line or sh.kind == .arrow) @max(sh.h * cs[1] * 0.2, sw * 4) else sh.h * cs[1] + sw) * xf.scale;

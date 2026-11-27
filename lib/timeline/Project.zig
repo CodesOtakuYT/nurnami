@@ -79,6 +79,9 @@ pub const Transform = struct {
     y: f32 = 0,
     scale: f32 = 1,
     rotation: f32 = 0,
+    /// Width and height factors on top of `scale` (a shape dragged by one side).
+    stretch_x: f32 = 1,
+    stretch_y: f32 = 1,
     opacity: f32 = 1,
     brightness: f32 = 0,
     contrast: f32 = 1,
@@ -103,7 +106,7 @@ pub const Transform = struct {
     focus_blur: f32 = 0.01,
 
     pub fn valid(t: Transform) bool {
-        return t.scale > 0.01 and t.scale <= 8 and t.opacity >= 0 and t.opacity <= 1 and @abs(t.x) <= 4 and @abs(t.y) <= 4 and @abs(t.rotation) <= 3600 and
+        return t.scale > 0.01 and t.scale <= 8 and t.stretch_x >= 0.01 and t.stretch_x <= 50 and t.stretch_y >= 0.01 and t.stretch_y <= 50 and t.opacity >= 0 and t.opacity <= 1 and @abs(t.x) <= 4 and @abs(t.y) <= 4 and @abs(t.rotation) <= 3600 and
             @abs(t.brightness) <= 4 and t.contrast >= 0 and t.contrast <= 4 and t.saturation >= 0 and t.saturation <= 4 and @abs(t.temperature) <= 1 and
             t.fade_in >= 0 and t.fade_out >= 0 and t.dissolve >= 0 and t.fade_in <= 600 and t.fade_out <= 600 and t.dissolve <= 30 and
             t.blur >= 0 and t.blur <= 0.2 and t.focus_blur >= 0 and t.focus_blur <= 0.2 and t.focus_w >= 0 and t.focus_h >= 0 and
@@ -113,7 +116,7 @@ pub const Transform = struct {
 
 /// The fields keyframes animate (the timing ones — fades, dissolve — stay the
 /// clip's).
-pub const animated = [_][]const u8{ "x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "temperature", "blur", "focus_x", "focus_y", "focus_w", "focus_h", "focus_feather", "focus_round", "focus_dim", "focus_blur" };
+pub const animated = [_][]const u8{ "x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "temperature", "blur", "focus_x", "focus_y", "focus_w", "focus_h", "focus_feather", "focus_round", "focus_dim", "focus_blur", "stretch_x", "stretch_y" };
 
 /// How a keyframe goes on to the next: a Catmull-Rom spline through its
 /// neighbours, a straight line, or holding until the next.

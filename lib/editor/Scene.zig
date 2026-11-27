@@ -66,6 +66,8 @@ pub fn laneTransform(s: Scene, lane: usize, t: i64) media.Composite.Transform {
         out.x = 0;
         out.y = 0;
         out.scale = 1;
+        out.stretch_x = 1;
+        out.stretch_y = 1;
         out.rotation = 0;
     }
     return out;
