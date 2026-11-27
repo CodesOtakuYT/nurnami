@@ -292,7 +292,6 @@ fn destroyFn(ctx: *anyopaque) void {
     if (c.on_destroy) |cb| cb.f(cb.ctx);
     if (c.held) |h| c.freeHeld(h);
     c.device.retire(.{ .shader = c.composite.shader.id });
-    c.device.retire(.{ .buffer = c.composite.layers });
     c.lanes.deinit(c.rt.gpa);
     c.letterbox.deinit();
     c.rt.gpa.destroy(c);
