@@ -60,6 +60,12 @@ pub const Op = union(enum) {
     toggle_mute: usize,
     undo,
     redo,
+    /// The clip's keyframe at the playhead: added (its transform there) or removed.
+    toggle_key: ?Project.ClipId,
+    /// How the clip's key `index` goes on to the next.
+    key_ease: struct { clip: Project.ClipId, index: usize, ease: Project.Ease },
+    /// The playhead to the selected clip's previous / next keyframe.
+    jump_key: i32,
     /// A title (5 s) at the playhead, on top of every picture.
     add_text: []const u8,
     /// A text clip's words and look.
@@ -244,8 +250,22 @@ pub fn preview(s: *ProjectSession, clip: ?Project.ClipId, xf: Project.Transform)
 
 /// A clip's transform as shown now (the live one while it's being dragged).
 pub fn shownTransform(s: *const ProjectSession, c: Project.Clip) Project.Transform {
+    return s.xfAt(c, s.playhead());
+}
+
+/// A clip's transform at timeline time `t`: the one being dragged, else its own
+/// (animated by its keyframes).
+pub fn xfAt(s: *const ProjectSession, c: Project.Clip, t: i64) Project.Transform {
     if (s.live) |l| if (l.clip == c.id) return l.xf;
-    return c.xf;
+    return c.transformAt(t);
+}
+
+/// Keys within half a frame (60 fps) are the same key.
+pub const key_tol: i64 = std.time.ns_per_s / 120;
+
+/// The selected clip's key index at the playhead, if any.
+pub fn keyHere(s: *const ProjectSession, c: Project.Clip) ?usize {
+    return c.keys.find(c.in + (s.playhead() - c.at), key_tol);
 }
 
 /// The compositor asks: lane `lane` at media time `t` — the transform of the clip
@@ -273,7 +293,7 @@ fn transformAt(ctx: *anyopaque, lane: usize, t: i64) media.Composite.Transform {
         clip = tr.clips.items[i];
     }
     const c = clip.?;
-    const xf = s.shownTransform(c);
+    const xf = s.xfAt(c, tl);
     var op = xf.opacity * ramp;
     const sec = @as(f32, @floatFromInt(tl - c.at)) / 1e9;
     const left = @as(f32, @floatFromInt(c.end() - tl)) / 1e9;
@@ -751,8 +771,52 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             p.apply(.{ .set_text = .{ .clip = x.clip, .source = src } }) catch |e| return s.refused(e);
             s.player.invalidate();
         },
+        .toggle_key => |which| {
+            const id = which orelse s.selected orelse return s.sayf(.refused, "Select a clip first", .{});
+            const c = p.clip(id) orelse return;
+            var k = c.keys;
+            const st = c.in + (head - c.at);
+            if (head < c.at or head >= c.end()) return s.sayf(.refused, "The playhead isn't on this clip", .{});
+            if (k.find(st, key_tol)) |i| k.remove(i) else if (!k.put(.{ .t = st, .xf = c.transformAt(head) }, key_tol)) return s.sayf(.refused, "At most {d} keyframes", .{Project.Keys.max});
+            p.apply(.{ .set_keys = .{ .clip = id, .keys = k } }) catch |e| return s.refused(e);
+            s.player.invalidate();
+        },
+        .key_ease => |x| {
+            const c = p.clip(x.clip) orelse return;
+            if (x.index >= c.keys.n) return;
+            var k = c.keys;
+            k.items[x.index].ease = x.ease;
+            p.apply(.{ .set_keys = .{ .clip = x.clip, .keys = k } }) catch |e| return s.refused(e);
+            s.player.invalidate();
+        },
+        .jump_key => |dir| {
+            const id = s.selected orelse return;
+            const c = p.clip(id) orelse return;
+            var best: ?i64 = null;
+            for (c.keys.slice()) |key| {
+                const tl = c.at + (key.t - c.in);
+                if (tl < c.at or tl >= c.end()) continue;
+                if (dir > 0 and tl > head + key_tol and (best == null or tl < best.?)) best = tl;
+                if (dir < 0 and tl < head - key_tol and (best == null or tl > best.?)) best = tl;
+            }
+            if (best) |t| try s.player.seek(t, .exact) else s.sayf(.nothing, "No keyframe {s}", .{if (dir > 0) "after" else "before"});
+        },
         .transform => |x| {
             s.live = null;
+            // Animated: what changed goes into the key at the playhead (one
+            // there if none yet); the timing fields stay the clip's.
+            if (p.clip(x.clip)) |c| if (c.keys.n > 0) {
+                var k = c.keys;
+                _ = k.put(.{ .t = c.in + (std.math.clamp(head, c.at, c.end() - 1) - c.at), .xf = x.xf }, key_tol);
+                var base = c.xf;
+                base.fade_in = x.xf.fade_in;
+                base.fade_out = x.xf.fade_out;
+                base.dissolve = x.xf.dissolve;
+                const timing = base.fade_in != c.xf.fade_in or base.fade_out != c.xf.fade_out or base.dissolve != c.xf.dissolve;
+                p.applyAll(&.{ .{ .set_keys = .{ .clip = x.clip, .keys = k } }, .{ .set_transform = .{ .clip = x.clip, .xf = base } } }) catch |e| return s.refused(e);
+                if (timing) try s.sync(head) else s.player.invalidate();
+                return;
+            };
             const old = (p.clip(x.clip) orelse return).xf;
             // Fades and the dissolve go to linked clips too (a file's audio follows
             // its picture).

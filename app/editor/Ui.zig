@@ -427,6 +427,7 @@ fn inspector(u: *Ui, a: *App) void {
         if (s.sel.items.len > 1) field(u, "Selected", "{d} clips", .{s.sel.items.len});
     }
     if (pr.sources.items[c.source].text != null) titleCard(u, a, id, c);
+    if (tr.kind == .video) keysCard(u, a, id, c);
     switch (tr.kind) {
         .video => {
             const card = section(u, "Transform");
@@ -516,6 +517,42 @@ fn sliders(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip, title:
         var r = c.xf;
         inline for (list) |f| @field(r, f.field) = @field(@import("timeline").Project.Transform{}, f.field);
         a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = r } } });
+    };
+}
+
+/// Keyframes: one at the playhead (add / remove), the previous / next, and how
+/// the key here (or the one before) goes on — spline, linear, hold. With any,
+/// changing the picture sets the key at the playhead.
+fn keysCard(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip) void {
+    const P = @import("timeline").Project;
+    const s = &a.session;
+    const card = section(u, "Keyframes");
+    defer card.end();
+    const here = s.keyHere(c);
+    field(u, "Keys", "{d}{s}", .{ c.keys.n, if (here != null) " · one here" else "" });
+    if (c.keys.n > 0) _ = u.text(.{}, "Changes set the key at the playhead", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    {
+        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
+        defer row.end();
+        const o: w.IconButtonOptions = .{ .size = 30, .icon_size = 16 };
+        if (w.iconButton(u, icons.@"chevron-left", tip(o, "Previous keyframe ([)")).clicked) a.act(.{ .edit = .{ .jump_key = -1 } });
+        if (w.textButton(u, if (here != null) "Remove key" else "Add key", .{ .icon = if (here != null) icons.minus else icons.plus, .tooltip = "Keyframe at the playhead (Shift+K)" }).clicked) a.act(.{ .edit = .{ .toggle_key = id } });
+        if (w.iconButton(u, icons.@"chevron-right", tip(o, "Next keyframe (])")).clicked) a.act(.{ .edit = .{ .jump_key = 1 } });
+    }
+    // The key whose segment the playhead is in (or on).
+    const st = c.in + (s.playhead() - c.at);
+    var seg: ?usize = null;
+    for (c.keys.slice(), 0..) |k, i| if (k.t <= st + editor.ProjectSession.key_tol) {
+        seg = i;
+    };
+    if (seg) |i| if (i + 1 < c.keys.n or here != null) {
+        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 4 });
+        defer row.end();
+        inline for (.{ P.Ease.spline, P.Ease.linear, P.Ease.hold }, .{ "Spline", "Linear", "Hold" }) |e, label| {
+            const on = c.keys.items[i].ease == e;
+            const chip = w.chip(u, label, if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.08 }, if (on) u.theme.colors.on_primary else u.theme.colors.on_surface, M.init().clickable());
+            if (chip.clicked and !on) a.act(.{ .edit = .{ .key_ease = .{ .clip = id, .index = i, .ease = e } } });
+        }
     };
 }
 
@@ -850,6 +887,9 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         'L' => if (rep) null else .toggle_loop, // Shift+L
         'F' => if (rep) null else .fit_view, // Shift+F
         't' => if (rep) null else .{ .edit = .{ .add_text = "Title" } },
+        'K' => if (rep) null else .{ .edit = .{ .toggle_key = null } }, // Shift+K
+        '[' => .{ .edit = .{ .jump_key = -1 } },
+        ']' => .{ .edit = .{ .jump_key = 1 } },
         'b' => if (rep) null else .{ .edit = .split },
         'i' => if (rep) null else .{ .edit = .trim_in },
         'o' => if (rep) null else .{ .edit = .trim_out },

@@ -81,9 +81,104 @@ pub const Transform = struct {
     }
 };
 
+/// The fields keyframes animate (the timing ones — fades, dissolve — stay the
+/// clip's).
+pub const animated = [_][]const u8{ "x", "y", "scale", "rotation", "opacity", "brightness", "contrast", "saturation", "temperature", "blur", "focus_x", "focus_y", "focus_w", "focus_h", "focus_feather", "focus_round", "focus_dim", "focus_blur" };
+
+/// How a keyframe goes on to the next: a Catmull-Rom spline through its
+/// neighbours, a straight line, or holding until the next.
+pub const Ease = enum(u8) { spline, linear, hold };
+
+pub const Key = struct {
+    /// Source time (ns): keys stay on their footage when the clip is trimmed.
+    t: i64,
+    xf: Transform,
+    ease: Ease = .spline,
+};
+
+/// A clip's keyframes, by time (inline: clips stay plain values).
+pub const Keys = struct {
+    pub const max = 16;
+    n: u8 = 0,
+    items: [max]Key = undefined,
+
+    pub fn slice(k: *const Keys) []const Key {
+        return k.items[0..k.n];
+    }
+
+    /// The key at source time `t` (within `tol`), if any.
+    pub fn find(k: *const Keys, t: i64, tol: i64) ?usize {
+        for (k.slice(), 0..) |x, i| if (@abs(x.t - t) <= tol) return i;
+        return null;
+    }
+
+    /// Set the key at `t` (replacing one within `tol`), kept in time order.
+    /// False if full.
+    pub fn put(k: *Keys, key: Key, tol: i64) bool {
+        if (k.find(key.t, tol)) |i| {
+            k.items[i].xf = key.xf;
+            return true;
+        }
+        if (k.n == max) return false;
+        var i: usize = k.n;
+        while (i > 0 and k.items[i - 1].t > key.t) : (i -= 1) k.items[i] = k.items[i - 1];
+        k.items[i] = key;
+        k.n += 1;
+        return true;
+    }
+
+    pub fn remove(k: *Keys, i: usize) void {
+        std.mem.copyForwards(Key, k.items[i .. k.n - 1], k.items[i + 1 .. k.n]);
+        k.n -= 1;
+    }
+
+    /// The animated fields at source time `t` (over `base`, whose other fields
+    /// stay): before the first key its value, after the last key its value;
+    /// between, by the earlier key's ease — the spline a non-uniform
+    /// Catmull-Rom (tangents from the neighbours over their time span).
+    pub fn eval(k: *const Keys, base: Transform, t: i64) Transform {
+        var out = base;
+        const ks = k.slice();
+        if (ks.len == 0) return out;
+        if (t <= ks[0].t) return withAnimated(out, ks[0].xf);
+        if (t >= ks[ks.len - 1].t) return withAnimated(out, ks[ks.len - 1].xf);
+        var i: usize = 0;
+        while (ks[i + 1].t < t) i += 1;
+        const a = ks[i];
+        const b = ks[i + 1];
+        const dt: f32 = @floatFromInt(b.t - a.t);
+        const u = @as(f32, @floatFromInt(t - a.t)) / dt;
+        inline for (animated) |f| {
+            const p1 = @field(a.xf, f);
+            const p2 = @field(b.xf, f);
+            @field(out, f) = switch (a.ease) {
+                .hold => p1,
+                .linear => p1 + (p2 - p1) * u,
+                .spline => blk: {
+                    // Tangents (per ns), one-sided at the ends.
+                    const m1 = if (i > 0) (p2 - @field(ks[i - 1].xf, f)) / @as(f32, @floatFromInt(b.t - ks[i - 1].t)) else (p2 - p1) / dt;
+                    const m2 = if (i + 2 < ks.len) (@field(ks[i + 2].xf, f) - p1) / @as(f32, @floatFromInt(ks[i + 2].t - a.t)) else (p2 - p1) / dt;
+                    const uu = u * u;
+                    const uuu = uu * u;
+                    break :blk (2 * uuu - 3 * uu + 1) * p1 + (uuu - 2 * uu + u) * dt * m1 + (-2 * uuu + 3 * uu) * p2 + (uuu - uu) * dt * m2;
+                },
+            };
+        }
+        return out;
+    }
+
+    fn withAnimated(base: Transform, from: Transform) Transform {
+        var out = base;
+        inline for (animated) |f| @field(out, f) = @field(from, f);
+        return out;
+    }
+};
+
 pub const Clip = struct {
     id: ClipId,
     xf: Transform = .{},
+    /// Keyframes (none: `xf` throughout).
+    keys: Keys = .{},
     /// Clips sharing a nonzero link move, trim, split and delete together (a
     /// file's video and audio placed at once).
     link: u64 = 0,
@@ -96,6 +191,10 @@ pub const Clip = struct {
 
     pub fn len(c: Clip) i64 {
         return c.out - c.in;
+    }
+    /// Its transform at timeline time `t`: `xf`, animated by its keyframes.
+    pub fn transformAt(c: Clip, t: i64) Transform {
+        return c.keys.eval(c.xf, c.in + (t - c.at));
     }
     pub fn end(c: Clip) i64 {
         return c.at + c.len();
@@ -178,6 +277,8 @@ pub const Edit = union(enum) {
     set_muted: struct { track: usize, muted: bool },
     set_gain: struct { track: usize, gain: f32 },
     set_transform: struct { clip: ClipId, xf: Transform },
+    /// A clip's keyframes, all at once.
+    set_keys: struct { clip: ClipId, keys: Keys },
     /// A text clip shows another text (an edit of its words or style).
     set_text: struct { clip: ClipId, source: SourceId },
 };
@@ -430,6 +531,13 @@ fn check(p: *const Project, e: Edit) Error!void {
             if (p.clip(x.clip) == null) return error.UnknownClip;
             if (!x.xf.valid()) return error.OutOfRange;
         },
+        .set_keys => |x| {
+            if (p.clip(x.clip) == null) return error.UnknownClip;
+            for (x.keys.slice(), 0..) |k, i| {
+                if (!k.xf.valid()) return error.OutOfRange;
+                if (i > 0 and x.keys.items[i - 1].t >= k.t) return error.OutOfRange;
+            }
+        },
         .set_text => |x| {
             const c = p.clip(x.clip) orelse return error.UnknownClip;
             if (x.source >= p.sources.items.len) return error.UnknownSource;
@@ -493,6 +601,10 @@ fn change(p: *Project, e: Edit) !void {
         .set_text => |x| {
             const w = p.find(x.clip).?;
             p.tracks.items[w.track].clips.items[w.index].source = x.source;
+        },
+        .set_keys => |x| {
+            const w = p.find(x.clip).?;
+            p.tracks.items[w.track].clips.items[w.index].keys = x.keys;
         },
     }
 }
@@ -600,4 +712,61 @@ test "applyAll: one undo step; a refused edit inside leaves nothing changed" {
     try testing.expectError(error.Overlap, p.applyAll(&.{ .{ .move = .{ .clip = v, .track = 0, .at = 5 * s_ } }, .{ .move = .{ .clip = a, .track = 2, .at = 5 * s_ } } }));
     try testing.expectEqual(@as(i64, 0), p.clip(v).?.at);
     try testing.expectEqual(ver, p.version);
+}
+
+test "keys: a Catmull-Rom spline through the keys, linear and hold eases, clamped ends" {
+    var k: Keys = .{};
+    _ = k.put(.{ .t = 0, .xf = .{ .x = 0 } }, 0);
+    _ = k.put(.{ .t = 2 * s_, .xf = .{ .x = 1 } }, 0);
+    _ = k.put(.{ .t = s_, .xf = .{ .x = 1 } }, 0); // inserted in order
+    try testing.expectEqual(@as(i64, s_), k.items[1].t);
+    const at = struct {
+        fn f(kk: *const Keys, t: i64) f32 {
+            return kk.eval(.{}, t).x;
+        }
+    }.f;
+    // Through every key; clamped outside.
+    try testing.expectApproxEqAbs(@as(f32, 0), at(&k, 0), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1), at(&k, s_), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1), at(&k, 2 * s_), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0), at(&k, -s_), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1), at(&k, 5 * s_), 1e-5);
+    // The spline overshoots past the middle key (it keeps its speed into it): the
+    // second half bulges above 1; linear wouldn't.
+    const mid2 = at(&k, s_ + s_ / 4);
+    std.debug.print("keys: spline 0.5s {d:.3}, 1.25s {d:.3}\n", .{ at(&k, s_ / 2), mid2 });
+    try testing.expect(mid2 > 1.0);
+    try testing.expect(at(&k, s_ / 2) > 0.5); // into the middle key with its neighbours' slope (flat): ahead of linear
+    k.items[0].ease = .linear;
+    try testing.expectApproxEqAbs(@as(f32, 0.5), at(&k, s_ / 2), 1e-5);
+    k.items[0].ease = .hold;
+    try testing.expectApproxEqAbs(@as(f32, 0), at(&k, s_ - 1), 1e-5);
+    // Replacing within tolerance; removing.
+    try testing.expect(k.put(.{ .t = s_ + 5, .xf = .{ .x = 3 } }, 10));
+    try testing.expectEqual(@as(u8, 3), k.n);
+    try testing.expectEqual(@as(f32, 3), k.items[1].xf.x);
+    k.remove(1);
+    try testing.expectEqual(@as(u8, 2), k.n);
+    // Non-animated fields come from the base.
+    try testing.expectEqual(@as(f32, 2), k.eval(.{ .fade_in = 2 }, s_).fade_in);
+}
+
+test "keys: kept on the footage through trims, undone with edits" {
+    var p = Project.init(testing.allocator);
+    defer p.deinit();
+    try p.apply(.{ .add_track = .video });
+    const src = try p.addSource(.{ .path = "a.mkv", .duration = 10 * s_, .has_video = true, .has_audio = false });
+    try p.apply(.{ .place = .{ .track = 0, .source = src, .in = 0, .out = 10 * s_, .at = 0 } });
+    const id = p.tracks.items[0].clips.items[0].id;
+    var k: Keys = .{};
+    _ = k.put(.{ .t = 4 * s_, .xf = .{ .scale = 2 } }, 0);
+    try p.apply(.{ .set_keys = .{ .clip = id, .keys = k } });
+    try testing.expectEqual(@as(f32, 2), p.clip(id).?.transformAt(4 * s_).scale);
+    // Trim 1 s off the head: the key's footage is now 3 s into the timeline.
+    try p.apply(.{ .trim_in = .{ .clip = id, .in = s_ } });
+    try testing.expectEqual(@as(i64, s_), p.clip(id).?.at);
+    try testing.expectEqual(@as(f32, 2), p.clip(id).?.transformAt(4 * s_).scale);
+    try p.undo();
+    try p.undo();
+    try testing.expectEqual(@as(u8, 0), p.clip(id).?.keys.n);
 }

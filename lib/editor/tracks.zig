@@ -339,6 +339,17 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             const y1 = top + h - 5;
             if (xf.fade_in > 0) lines.append(fa, .{ .a = .{ x0, y1 }, .b = .{ x0 + fpx(xf.fade_in, nspp), y0 } }) catch {};
             if (xf.fade_out > 0) lines.append(fa, .{ .a = .{ x1 - fpx(xf.fade_out, nspp), y0 }, .b = .{ x1, y1 } }) catch {};
+            // Keyframes: diamonds along the clip's bottom edge.
+            for (c.keys.slice()) |key| {
+                const kt = c.at + (key.t - c.in);
+                if (kt < c.at or kt >= c.end()) continue;
+                const kx = x0 + @as(f32, @floatCast(@as(f64, @floatFromInt(kt - c.at)) / nspp));
+                const ky = top + h - 8;
+                lines.append(fa, .{ .a = .{ kx - 4, ky }, .b = .{ kx, ky - 4 }, .key = true }) catch {};
+                lines.append(fa, .{ .a = .{ kx, ky - 4 }, .b = .{ kx + 4, ky }, .key = true }) catch {};
+                lines.append(fa, .{ .a = .{ kx + 4, ky }, .b = .{ kx, ky + 4 }, .key = true }) catch {};
+                lines.append(fa, .{ .a = .{ kx, ky + 4 }, .b = .{ kx - 4, ky }, .key = true }) catch {};
+            }
             if (xf.dissolve > 0) {
                 const hw = fpx(xf.dissolve / 2, nspp);
                 lines.append(fa, .{ .a = .{ x1 - hw, y0 }, .b = .{ x1 + hw, y1 } }) catch {};
@@ -460,7 +471,7 @@ const Draw = struct {
     const Clip = struct { x0: f32, x1: f32, y: f32, h: f32, video: bool, selected: bool, dim: bool };
     const Tile = struct { x: f32, y: f32, w: f32, h: f32, texture: u32, u1: f32, v1: f32, dim: bool };
     const Lane = struct { y: f32, h: f32, video: bool, muted: bool };
-    const Line = struct { a: [2]f32, b: [2]f32 };
+    const Line = struct { a: [2]f32, b: [2]f32, key: bool = false };
 
 
     clips: []const Clip = &.{},
@@ -505,7 +516,7 @@ const Draw = struct {
             p.rect(cr, if (c.dim) .{ col[0], col[1], col[2], 0.35 } else col, 5);
         }
         for (d.tiles) |tl| p.image(.{ .x = r.x + tl.x, .y = r.y + tl.y, .w = tl.w, .h = tl.h }, tl.texture, .{ 0, 0, tl.u1, tl.v1 }, 0);
-        for (d.lines) |l| p.line(r.x + l.a[0], r.y + l.a[1], r.x + l.b[0], r.y + l.b[1], 2, .{ 1, 1, 1, 0.85 });
+        for (d.lines) |l| p.line(r.x + l.a[0], r.y + l.a[1], r.x + l.b[0], r.y + l.b[1], if (l.key) 2.5 else 2, if (l.key) .{ 0.98, 0.75, 0.2, 1 } else .{ 1, 1, 1, 0.85 });
         if (d.ghost) |g| {
             const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 2, .w = @max(2, g.x1 - g.x0), .h = g.h - 5 };
             p.rect(.{ .x = gr.x - 2, .y = gr.y - 2, .w = gr.w + 4, .h = gr.h + 4 }, .{ 1, 1, 1, 0.9 }, 6);
