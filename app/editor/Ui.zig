@@ -124,6 +124,7 @@ fn bin(u: *Ui, a: *App) void {
     const list = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 2 });
     defer list.end();
     for (pr.sources.items, 0..) |src, i| {
+        if (src.text != null) continue; // titles live on the timeline
         u.key(i + 1);
         const on = if (a.bin_selected) |b| b == i else false;
         const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 6)).rounded(8).background(if (on) .{ 1, 1, 1, 0.09 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 10, .cross = .center });
@@ -425,6 +426,7 @@ fn inspector(u: *Ui, a: *App) void {
         field(u, "From file", "{f} – {f}", .{ Time{ .ns = c.in }, Time{ .ns = c.out } });
         if (s.sel.items.len > 1) field(u, "Selected", "{d} clips", .{s.sel.items.len});
     }
+    if (pr.sources.items[c.source].text != null) titleCard(u, a, id, c);
     switch (tr.kind) {
         .video => {
             const card = section(u, "Transform");
@@ -515,6 +517,57 @@ fn sliders(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip, title:
         inline for (list) |f| @field(r, f.field) = @field(@import("timeline").Project.Transform{}, f.field);
         a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = r } } });
     };
+}
+
+/// A title's words (Enter applies them), size, colour and backing box.
+fn titleCard(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip) void {
+    const src = a.session.project.sources.items[c.source];
+    const style = src.text.?;
+    const card = section(u, "Title");
+    defer card.end();
+    // The field's text, reloaded when another clip (or another text) shows.
+    const St = struct { buf: w.TextBuffer = .{}, for_source: u32 = std.math.maxInt(u32) };
+    const st = u.remember(St, .{});
+    if (st.for_source != c.source) {
+        st.buf.set(src.path);
+        st.buf.cursor = st.buf.len;
+        st.for_source = c.source;
+    }
+    const r = w.textField(u, M.init().fillMaxWidth(), &st.buf, "Words");
+    if (r.submitted and st.buf.len > 0 and !std.mem.eql(u8, st.buf.text(), src.path))
+        a.act(.{ .edit = .{ .set_text = .{ .clip = id, .words = st.buf.text(), .style = style } } });
+    _ = u.text(.{}, "Enter applies", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    field(u, "Size", "{d:.0}% of height", .{style.size * 100});
+    const sl = w.slider(u, M.init().fillMaxWidth(), (style.size - 0.02) / 0.3, .{ .thumb = 12 });
+    const size_now = u.remember(?f32, null);
+    if (sl.dragged) |fr| size_now.* = 0.02 + fr * 0.3;
+    if (sl.interaction.released) if (size_now.*) |v| {
+        var n = style;
+        n.size = v;
+        size_now.* = null;
+        a.act(.{ .edit = .{ .set_text = .{ .clip = id, .words = src.path, .style = n } } });
+    };
+    {
+        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 6 });
+        defer row.end();
+        const swatches = [_][4]f32{ .{ 1, 1, 1, 1 }, .{ 0.05, 0.05, 0.05, 1 }, .{ 0.98, 0.8, 0.2, 1 }, .{ 0.95, 0.3, 0.25, 1 }, .{ 0.3, 0.7, 1, 1 } };
+        for (swatches, 0..) |col, k| {
+            u.key(k + 900);
+            const on = std.meta.eql(col, style.color);
+            const sw = u.box(M.init().size(24, 24).rounded(12).background(col).bordered(if (on) 2 else 1, if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.3 }).clickable(), .{});
+            sw.end();
+            if (sw.interaction.clicked and !on) {
+                var n = style;
+                n.color = col;
+                a.act(.{ .edit = .{ .set_text = .{ .clip = id, .words = src.path, .style = n } } });
+            }
+        }
+    }
+    if (w.checkbox(u, style.box > 0, "Dark box behind", icons.check)) |on| {
+        var n = style;
+        n.box = if (on) 0.75 else 0;
+        a.act(.{ .edit = .{ .set_text = .{ .clip = id, .words = src.path, .style = n } } });
+    }
 }
 
 /// A focus region: inside stays sharp, outside is blurred and darkened.
@@ -629,6 +682,7 @@ fn panel(u: *Ui, a: *App) void {
         u.textf(M.init().margin(.xy(10, 0)), .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{d} clips · {d} selected", .{ n, s.sel.items.len });
         if (w.textButton(u, "Video", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
         if (w.textButton(u, "Audio", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
+        if (w.textButton(u, "Title", .{ .icon = icons.type, .tooltip = "Add a title at the playhead (T)" }).clicked) a.act(.{ .edit = .{ .add_text = "Title" } });
     }
     const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } };
     const r = editor.tracks.tracks(u, s, &a.view, M.init(), topts);
@@ -795,6 +849,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         0xff57 => .{ .seek_to = 0.9999 }, // End
         'L' => if (rep) null else .toggle_loop, // Shift+L
         'F' => if (rep) null else .fit_view, // Shift+F
+        't' => if (rep) null else .{ .edit = .{ .add_text = "Title" } },
         'b' => if (rep) null else .{ .edit = .split },
         'i' => if (rep) null else .{ .edit = .trim_in },
         'o' => if (rep) null else .{ .edit = .trim_out },

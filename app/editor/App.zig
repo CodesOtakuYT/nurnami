@@ -137,7 +137,7 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
     const files = try gpa.alloc([]const u8, o.files.len);
     defer gpa.free(files);
     for (files, o.files) |*dst, f| dst.* = f;
-    a.session = try editor.ProjectSession.init(gpa, &dev.ctx, &dev.heap, .{ .files = files, .parent = a.win.root, .letterbox = a.preview_cell, .width = 1280, .height = 720 }, .{ .ctx = a, .say = say });
+    a.session = try editor.ProjectSession.init(gpa, &dev.ctx, &dev.heap, .{ .files = files, .parent = a.win.root, .letterbox = a.preview_cell, .width = 1280, .height = 720, .font = fonts.inter_regular }, .{ .ctx = a, .say = say });
     a.session.attach(); // at its final address now
     a.overlay.raise(); // the panel stays above the video lanes
     a.player().setPaused(true); // an editor opens paused

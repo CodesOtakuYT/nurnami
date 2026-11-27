@@ -11,6 +11,7 @@ const std = @import("std");
 const rtm = @import("runtime");
 const media = rtm.media;
 const gpu = rtm.gpu;
+const TextLayers = @import("TextLayers.zig");
 const Project = @import("timeline").Project;
 const Session = @import("Session.zig");
 
@@ -59,6 +60,10 @@ pub const Op = union(enum) {
     toggle_mute: usize,
     undo,
     redo,
+    /// A title (5 s) at the playhead, on top of every picture.
+    add_text: []const u8,
+    /// A text clip's words and look.
+    set_text: struct { clip: Project.ClipId, words: []const u8, style: Project.TextStyle },
     /// Select a clip (null: none).
     select: ?Project.ClipId,
     /// Timeline time; `scrub` while dragging.
@@ -100,6 +105,8 @@ wave_retired: std.ArrayList(WaveImage) = .empty,
 lanes: std.ArrayList(Lane) = .empty,
 /// Dissolves as built: on `track`, clip `a` into `b` across [cut − half, cut + half).
 dissolves: std.ArrayList(Dissolve) = .empty,
+/// Text clips' pictures.
+texts: TextLayers,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
@@ -111,6 +118,8 @@ pub const Options = struct {
     letterbox: rtm.flex.Node,
     width: u32,
     height: u32,
+    /// The face titles are set in.
+    font: []const u8,
 };
 
 pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o: Options, host: Host) !ProjectSession {
@@ -136,12 +145,13 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
         at += info.duration;
     }
     p.clearHistory(); // the starting point isn't undoable
-    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = canvas orelse .{ 1920, 1080 }, .sizes = sizes };
+    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = canvas orelse .{ 1920, 1080 }, .sizes = sizes, .texts = undefined };
+    s.texts = try TextLayers.init(gpa, o.font, s.canvas);
     const b = try s.build();
     defer b.deinit(gpa);
     const files = try s.paths();
     defer gpa.free(files);
-    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = undefined, .at = transformAt } });
+    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = undefined, .at = transformAt, .image = imageAt, .prepare = prepareTexts } });
     for (p.sources.items) |src| {
         const th: ?*media.Thumbnails = if (src.has_video) media.Thumbnails.start(gpa, ctx, heap, src.path, .{}) catch null else null;
         try s.thumbs.append(gpa, th);
@@ -223,7 +233,7 @@ fn freeWave(s: *ProjectSession, w: WaveImage) void {
 /// Call once the session is at its final address (the compositor asks it for
 /// transforms).
 pub fn attach(s: *ProjectSession) void {
-    s.player.comp.?.transforms = .{ .ctx = s, .at = transformAt };
+    s.player.comp.?.transforms = .{ .ctx = s, .at = transformAt, .image = imageAt, .prepare = prepareTexts };
 }
 
 /// Show `xf` for `clip` now (a drag in progress), or stop (null).
@@ -272,8 +282,46 @@ fn transformAt(ctx: *anyopaque, lane: usize, t: i64) media.Composite.Transform {
     return .{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation, .opacity = op, .brightness = xf.brightness, .contrast = xf.contrast, .saturation = xf.saturation, .temperature = xf.temperature, .blur = xf.blur, .focus_x = xf.focus_x, .focus_y = xf.focus_y, .focus_w = xf.focus_w, .focus_h = xf.focus_h, .focus_feather = xf.focus_feather, .focus_round = xf.focus_round, .focus_dim = xf.focus_dim, .focus_blur = xf.focus_blur };
 }
 
+fn isText(s: *const ProjectSession, src: Project.SourceId) bool {
+    return s.project.sources.items[src].text != null;
+}
+
+/// The compositor asks: lane `lane`'s own picture at `t` — a title's, if one is there.
+fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
+    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    if (lane >= s.lanes.items.len or s.lanes.items[lane].aux) return null;
+    const total = s.player.duration();
+    const tl = if (total > 0) @mod(t, total) else t;
+    const tr = &s.project.tracks.items[s.lanes.items[lane].track];
+    const i = tr.clipAt(tl) orelse return null;
+    const src = tr.clips.items[i].source;
+    if (!s.isText(src)) return null;
+    return s.texts.image(src);
+}
+
+/// Before compositing: every title in the project drawn (once each).
+fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
+    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    for (s.project.tracks.items) |*t| if (t.kind == .video) for (t.clips.items) |c| if (s.isText(c.source)) {
+        try s.texts.ensure(p.ctx, p.heap, p.rec, p.cmd, &s.project, c.source);
+    };
+}
+
+/// A text source, with the per-source lists the session keeps.
+fn textSource(s: *ProjectSession, words: []const u8, style: Project.TextStyle) !Project.SourceId {
+    const before = s.project.sources.items.len;
+    const id = try s.project.addText(words, style);
+    if (id >= before) {
+        try s.thumbs.append(s.gpa, null);
+        try s.sizes.append(s.gpa, s.canvas);
+        try s.waves.append(s.gpa, null);
+    }
+    return id;
+}
+
 /// The player goes with its layers (the caller's window); thumbnails here.
 pub fn deinit(s: *ProjectSession) void {
+    s.texts.deinit(s.ctx, s.heap);
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
     s.thumbs.deinit(s.gpa);
     s.sizes.deinit(s.gpa);
@@ -323,6 +371,7 @@ const Built = struct {
 /// past its out, b before its in); 0: none.
 fn dissolveHalf(s: *const ProjectSession, a: Project.Clip, b: Project.Clip) i64 {
     if (a.xf.dissolve <= 0 or b.at != a.end()) return 0;
+    if (s.isText(a.source) or s.isText(b.source)) return 0; // titles fade instead
     const want: i64 = @intFromFloat(a.xf.dissolve * 0.5e9);
     const after = s.project.sources.items[a.source].duration - a.out;
     const half = @min(want, @min(after, b.in));
@@ -372,6 +421,13 @@ fn build(s: *ProjectSession) !Built {
             const at = c.at + shift_in;
             if (at > cursor) try main.append(gpa, .{ .source = gap, .in = 0, .out = at - cursor });
             // Audio crossfade: the outgoing part fades out over the dissolve.
+            // A title isn't decoded: its lane plays nothing there (the
+            // compositor shows its picture, imageAt).
+            if (s.isText(c.source)) {
+                try main.append(gpa, .{ .source = gap, .in = 0, .out = c.len() });
+                cursor = c.end();
+                continue;
+            }
             try main.append(gpa, .{ .source = c.source, .in = c.in + shift_in, .out = c.out + half, .fade_in = if (shift_in == 0) fadeNs(c.xf.fade_in) else 0, .fade_out = if (half > 0) 2 * half else fadeNs(c.xf.fade_out) });
             cursor = c.end() + half;
             shift_in = 0;
@@ -670,6 +726,31 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try s.sync(head);
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
+        .add_text => |words| {
+            const src = try s.textSource(words, .{});
+            const len = 5 * std.time.ns_per_s;
+            // The topmost video track if free there, else a new one on top.
+            var top: ?usize = null;
+            for (p.tracks.items, 0..) |*t, i| if (t.kind == .video) {
+                top = i;
+            };
+            const ti = if (top) |i| (for (p.tracks.items[i].clips.items) |c| {
+                if (head < c.end() and c.at < head + len) break null;
+            } else i) else null;
+            const track = ti orelse blk: {
+                try p.apply(.{ .add_track = .video });
+                break :blk p.tracks.items.len - 1;
+            };
+            p.apply(.{ .place = .{ .track = track, .source = src, .in = 0, .out = len, .at = head } }) catch |e| return s.refused(e);
+            s.setSelection(&.{p.tracks.items[track].clips.items[p.tracks.items[track].clipAt(head).?].id});
+            try s.sync(head);
+            s.sayf(.moved, "Added a title", .{});
+        },
+        .set_text => |x| {
+            const src = try s.textSource(x.words, x.style);
+            p.apply(.{ .set_text = .{ .clip = x.clip, .source = src } }) catch |e| return s.refused(e);
+            s.player.invalidate();
+        },
         .transform => |x| {
             s.live = null;
             const old = (p.clip(x.clip) orelse return).xf;
@@ -927,6 +1008,13 @@ pub fn clipCorners(s: *const ProjectSession, source: Project.SourceId, xf: Proje
 /// transform `xf` without rotation: fitted, scaled about the centre, offset.
 pub fn clipBox(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4]f32 {
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
+    // A title: its words' box (drawn at canvas scale, centred).
+    if (s.isText(source)) {
+        const e = s.texts.extent(source) orelse cs;
+        const w = e[0] * xf.scale;
+        const h = e[1] * xf.scale;
+        return .{ (cs[0] - w) / 2 + xf.x * cs[0], (cs[1] - h) / 2 + xf.y * cs[1], w, h };
+    }
     const sz = s.sizes.items[source];
     const ss: [2]f32 = .{ @floatFromInt(@max(1, sz[0])), @floatFromInt(@max(1, sz[1])) };
     const k = @min(cs[0] / ss[0], cs[1] / ss[1]) * xf.scale;

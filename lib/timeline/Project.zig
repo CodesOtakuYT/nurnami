@@ -17,12 +17,26 @@ pub const ClipId = u64;
 
 pub const Kind = enum { video, audio };
 
+/// A file, or a text (its `path` the words, `text` its style; no audio, any
+/// length).
 pub const Source = struct {
     path: []u8,
     duration: i64,
     has_video: bool,
     has_audio: bool,
+    text: ?TextStyle = null,
 };
+
+/// How a text clip's words look: size (a fraction of the canvas height), colour
+/// (sRGB, straight alpha), a dark box behind them (its opacity; 0: none).
+pub const TextStyle = struct {
+    size: f32 = 0.08,
+    color: [4]f32 = .{ 1, 1, 1, 1 },
+    box: f32 = 0,
+};
+
+/// How long a text can be placed for (it has no footage limit).
+pub const text_duration: i64 = 3600 * std.time.ns_per_s;
 
 /// How a clip appears: where its picture sits in the canvas (centre offset in
 /// canvas fractions, scale — 1 is fitted —, rotation in degrees clockwise about
@@ -164,6 +178,8 @@ pub const Edit = union(enum) {
     set_muted: struct { track: usize, muted: bool },
     set_gain: struct { track: usize, gain: f32 },
     set_transform: struct { clip: ClipId, xf: Transform },
+    /// A text clip shows another text (an edit of its words or style).
+    set_text: struct { clip: ClipId, source: SourceId },
 };
 
 pub const Error = error{ OutOfRange, TooShort, UnknownSource, UnknownClip, Overlap, WrongKind, TrackNotEmpty, NothingToUndo, NothingToRedo } || std.mem.Allocator.Error;
@@ -204,8 +220,15 @@ pub fn deinit(p: *Project) void {
 
 /// Register a file (shared by path). Not an edit: sources outlive their clips.
 pub fn addSource(p: *Project, s: struct { path: []const u8, duration: i64, has_video: bool, has_audio: bool }) !SourceId {
-    for (p.sources.items, 0..) |x, i| if (std.mem.eql(u8, x.path, s.path)) return @intCast(i);
+    for (p.sources.items, 0..) |x, i| if (x.text == null and std.mem.eql(u8, x.path, s.path)) return @intCast(i);
     try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, s.path), .duration = s.duration, .has_video = s.has_video, .has_audio = s.has_audio });
+    return @intCast(p.sources.items.len - 1);
+}
+
+/// A text source (the same words and style: the same source).
+pub fn addText(p: *Project, words: []const u8, style: TextStyle) !SourceId {
+    for (p.sources.items, 0..) |x, i| if (x.text) |st| if (std.meta.eql(st, style) and std.mem.eql(u8, x.path, words)) return @intCast(i);
+    try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, words), .duration = text_duration, .has_video = true, .has_audio = false, .text = style });
     return @intCast(p.sources.items.len - 1);
 }
 
@@ -407,6 +430,11 @@ fn check(p: *const Project, e: Edit) Error!void {
             if (p.clip(x.clip) == null) return error.UnknownClip;
             if (!x.xf.valid()) return error.OutOfRange;
         },
+        .set_text => |x| {
+            const c = p.clip(x.clip) orelse return error.UnknownClip;
+            if (x.source >= p.sources.items.len) return error.UnknownSource;
+            if (p.sources.items[c.source].text == null or p.sources.items[x.source].text == null) return error.WrongKind;
+        },
     }
 }
 
@@ -461,6 +489,10 @@ fn change(p: *Project, e: Edit) !void {
         .set_transform => |x| {
             const w = p.find(x.clip).?;
             p.tracks.items[w.track].clips.items[w.index].xf = x.xf;
+        },
+        .set_text => |x| {
+            const w = p.find(x.clip).?;
+            p.tracks.items[w.track].clips.items[w.index].source = x.source;
         },
     }
 }

@@ -5,6 +5,7 @@ pub const Session = @import("Session.zig");
 pub const ProjectSession = @import("ProjectSession.zig");
 pub const strip = @import("strip.zig");
 pub const tracks = @import("tracks.zig");
+pub const TextLayers = @import("TextLayers.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

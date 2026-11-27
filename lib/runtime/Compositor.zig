@@ -30,7 +30,15 @@ pub const Transforms = struct {
     ctx: *anyopaque,
     /// The transform of lane `lane`'s clip at media time `t` (the frame it shows).
     at: *const fn (ctx: *anyopaque, lane: usize, t: i64) media.Composite.Transform,
+    /// A picture the host draws itself (a title) shown on lane `lane` at `t` in
+    /// place of its decoded frame; null: the frame.
+    image: ?*const fn (ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index = null,
+    /// Before compositing: the host records what it draws (its images readable by
+    /// compute shaders after).
+    prepare: ?*const fn (ctx: *anyopaque, p: Prepare) anyerror!void = null,
 };
+
+pub const Prepare = struct { ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy };
 
 rt: *rt_mod.Runtime,
 device: *rt_mod.Device,
@@ -238,10 +246,15 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
     d.device.heap.bind(d.cmd);
     if (c.consistent() or c.dirty) {
+        if (c.transforms.prepare) |prep| {
+            try prep(c.transforms.ctx, .{ .ctx = gctx, .heap = &d.device.heap, .rec = &d.device.rec, .cmd = d.cmd });
+            d.device.heap.bind(d.cmd);
+        }
         var layers: [media.Composite.max_layers]media.Composite.Layer = undefined;
         var n: usize = 0;
         for (c.lanes.items, 0..) |v, i| if (v.last_drawn) |t| {
-            layers[n] = .{ .image = v.target.?.sampled, .xf = c.transforms.at(c.transforms.ctx, i, t) };
+            const own = if (c.transforms.image) |f| f(c.transforms.ctx, i, t) else null;
+            layers[n] = .{ .image = own orelse v.target.?.sampled, .xf = c.transforms.at(c.transforms.ctx, i, t) };
             n += 1;
         };
         // (The held image's previous reader — the last draw's copy — comes first.)
