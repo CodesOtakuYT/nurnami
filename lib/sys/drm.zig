@@ -105,6 +105,15 @@ pub const Syncobj = struct {
         return a.fd;
     }
 
+    /// The highest point signaled so far (non-blocking).
+    pub fn signaledPoint(self: Syncobj) u64 {
+        const h = self.handle;
+        var p: u64 = 0;
+        var a: TimelineArray = .{ .handles = @intFromPtr(&h), .points = @intFromPtr(&p), .count_handles = 1 };
+        ioctl(self.dev.fd, iowr(0xCB, TimelineArray), &a);
+        return p;
+    }
+
     /// Block until `point` reaches `what`.
     pub fn wait(self: Syncobj, point: u64, what: WaitFor) void {
         const h = self.handle;
@@ -138,6 +147,7 @@ test "syncobj create/export/destroy" {
     _ = linux.close(fd);
     s.signal(1);
     s.wait(1, .signaled);
+    try std.testing.expect(s.signaledPoint() >= 1);
     const efd: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC));
     defer _ = linux.close(efd);
     s.eventfd(1, .signaled, efd);

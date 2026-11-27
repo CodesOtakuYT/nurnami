@@ -25,6 +25,9 @@ pub fn drmFormat(f: vk.Format) u32 {
     return @import("formats").byVk(f).drm;
 }
 
+/// A submission on a timeline.
+pub const Use = struct { timeline: *const gpu.Timeline, value: u64 };
+
 image: *gpu.Image,
 loop: *sys.Loop,
 buffer: *c.struct_wl_buffer,
@@ -34,11 +37,17 @@ timeline_wl: *c.struct_wp_linux_drm_syncobj_timeline_v1,
 point: u64 = 0,
 /// Signaled by our own render submissions into the image (exported at attach).
 done: gpu.SyncFileSemaphore,
-/// Temporary import of the release fence for the next GPU write into the image.
-free: gpu.SyncFileSemaphore,
-/// Submission that last waited on `free`; the next import must not replace a payload
-/// that wait hasn't consumed yet.
-consumer: ?struct { timeline: *const gpu.Timeline, value: u64 } = null,
+/// Temporary imports of the release fence for the next GPU write into the image,
+/// used in turn: a semaphore can take a new payload only once the submission
+/// waiting on its previous one has run, so the CPU never waits on the GPU here
+/// (with two, the previous one's wait is a whole present cycle old).
+free: [2]gpu.SyncFileSemaphore,
+/// Per `free` semaphore: the submission that last waited on it.
+consumer: [2]?Use = .{ null, null },
+/// The `free` semaphore the latest `writeWait` handed out.
+free_next: u1 = 0,
+/// GPU waits that found both `free` semaphores still in use (backpressure stalls).
+stalls: u64 = 0,
 /// Not held by the compositor.
 idle: bool = true,
 /// Release eventfd read in flight.
@@ -65,22 +74,28 @@ pub fn init(self: *Buffer, ctx: *const gpu.Context, d: *wl.Display, loop: *sys.L
         .timeline = tl,
         .timeline_wl = c.wp_linux_drm_syncobj_manager_v1_import_timeline(d.globals.wp_linux_drm_syncobj_manager_v1, tl_fd).?,
         .done = try gpu.SyncFileSemaphore.init(ctx, "present: render done"),
-        .free = try gpu.SyncFileSemaphore.init(ctx, "present: buffer release"),
+        .free = .{ try gpu.SyncFileSemaphore.init(ctx, "present: buffer release"), try gpu.SyncFileSemaphore.init(ctx, "present: buffer release") },
         .efd = @intCast(std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC)),
     };
 }
 
-/// Call once the compositor no longer uses the buffer (surface detached/destroyed and
-/// a roundtrip done) and no eventfd read is pending.
+/// The compositor is done with the buffer: no release pending and the latest
+/// release point signaled (not only available: its fence may still be running).
+/// Non-blocking.
+pub fn released(self: *const Buffer) bool {
+    if (self.pending or !self.idle) return false;
+    return self.point == 0 or self.timeline.signaledPoint() >= self.point;
+}
+
+/// Call once `released()` and the GPU work that used the image has completed.
 pub fn deinit(self: *Buffer, ctx: *const gpu.Context) void {
-    std.debug.assert(!self.pending);
-    if (self.point > 0) self.timeline.wait(self.point, .signaled);
+    std.debug.assert(self.released());
     _ = std.os.linux.close(self.efd);
     c.wl_buffer_destroy(self.buffer);
     c.wp_linux_drm_syncobj_timeline_v1_destroy(self.timeline_wl);
     self.timeline.destroy();
     self.done.deinit(ctx);
-    self.free.deinit(ctx);
+    for (&self.free) |*f| f.deinit(ctx);
 }
 
 /// For a GPU submission that writes the image: the release fence of the previous
@@ -89,13 +104,31 @@ pub fn deinit(self: *Buffer, ctx: *const gpu.Context) void {
 pub fn writeWait(self: *Buffer, ctx: *const gpu.Context) !?vk.SemaphoreSubmitInfo {
     std.debug.assert(self.idle);
     if (self.point == 0) return null;
-    if (self.consumer) |cons| try cons.timeline.wait(ctx, cons.value);
-    try self.free.importSyncFile(ctx, self.timeline.exportSyncFile(self.point));
-    return self.free.wait(@import("gpu").Scope.render_target.stage);
+    // The semaphore whose last wait has run (normally the older one: a whole
+    // present cycle ago). Both still waited on: the GPU is a full cycle behind the
+    // compositor's releases — wait for the older wait (backpressure, counted).
+    const older: u1 = self.free_next +% 1;
+    const k: u1 = if (consumerDone(ctx, self.consumer[older])) older else if (consumerDone(ctx, self.consumer[self.free_next])) self.free_next else blk: {
+        self.stalls += 1;
+        const cons = self.consumer[older].?;
+        try cons.timeline.wait(ctx, cons.value);
+        break :blk older;
+    };
+    self.free_next = k;
+    self.consumer[k] = null;
+    try self.free[k].importSyncFile(ctx, self.timeline.exportSyncFile(self.point));
+    return self.free[k].wait(@import("gpu").Scope.render_target.stage);
 }
 
+fn consumerDone(ctx: *const gpu.Context, cons: ?Use) bool {
+    const x = cons orelse return true;
+    return (x.timeline.completed(ctx) catch return false) >= x.value;
+}
+
+/// The submission `value` on `timeline` waits on the semaphore the latest
+/// `writeWait` returned.
 pub fn consumed(self: *Buffer, timeline: *const gpu.Timeline, value: u64) void {
-    self.consumer = .{ .timeline = timeline, .value = value };
+    self.consumer[self.free_next] = .{ .timeline = timeline, .value = value };
 }
 
 /// For an external producer: the previous release fence as a sync_file (caller owns,

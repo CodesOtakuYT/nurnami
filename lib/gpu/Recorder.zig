@@ -98,8 +98,9 @@ pub fn submit(
     ctx.device.cmdWriteTimestamp2(cmd, .{ .bottom_of_pipe = true }, self.queries, @intCast(2 * self.current + 1));
     self.timed[self.current] = true;
     try ctx.device.endCommandBuffer(cmd);
-    self.timeline.value += 1;
-    const value = self.timeline.value;
+    // The timeline only counts submissions that happened (a failed one never
+    // signals: nothing may wait for its value).
+    const value = self.timeline.value + 1;
 
     var sig: [8]vk.SemaphoreSubmitInfo = undefined;
     sig[0] = .{ .semaphore = self.timeline.semaphore, .value = value, .stage_mask = .{ .all_commands = true }, .device_index = 0 };
@@ -114,6 +115,7 @@ pub fn submit(
         .signal_semaphore_info_count = @intCast(1 + signals.len),
         .p_signal_semaphore_infos = &sig,
     }}, .null);
+    self.timeline.value = value;
 
     self.pending[self.current] = value;
     std.debug.assert(self.open.? == value);
@@ -189,6 +191,13 @@ fn pick(self: *Recorder, ctx: *const Context) !usize {
     }
     try self.timeline.wait(ctx, self.pending[oldest]);
     return oldest;
+}
+
+/// The timeline value by which everything recorded so far has run: the open
+/// command buffer's (it may be recording right now, e.g. a UI callback inside a
+/// frame), else the last submission's. Retire resources used so far after it.
+pub fn horizon(self: *const Recorder) u64 {
+    return self.open orelse self.timeline.value;
 }
 
 pub fn wait(self: *const Recorder, ctx: *const Context, value: u64) !void {

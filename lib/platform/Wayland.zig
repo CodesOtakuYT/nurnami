@@ -9,6 +9,7 @@ const pres = @import("present");
 const platform = @import("root.zig");
 const vk = gpu.vk;
 const c = wl.c;
+const log = std.log.scoped(.wl);
 
 gpa: std.mem.Allocator,
 loop: *sys.Loop,
@@ -152,7 +153,7 @@ pub const Surface = struct {
         return s.wl.presented;
     }
     pub fn feedbackLog(s: *Surface) platform.FeedbackLog {
-        return .{ .log = &s.wl.log, .total = s.wl.log_total };
+        return .{ .log = &s.wl.log, .total = s.wl.log_total, .dropped = s.wl.feedback_dropped };
     }
 };
 
@@ -183,6 +184,9 @@ pub const Window = struct {
     pub fn closeRequested(w: *const Window) bool {
         return w.window.close_requested;
     }
+    pub fn takeCloseRequest(w: *Window) bool {
+        return w.window.takeCloseRequest();
+    }
     pub fn setTitle(w: *Window, t: [:0]const u8) void {
         w.window.setTitle(t);
     }
@@ -191,6 +195,15 @@ pub const Window = struct {
     }
     pub fn setMaximized(w: *Window, on: bool) void {
         w.window.setMaximized(on);
+    }
+    /// With `input`'s live grab (its press still held); none: nothing to ask.
+    pub fn move(w: *Window, input: *wl.Input) void {
+        const serial = input.grabSerial() orelse return log.debug("move: seat has no press held", .{});
+        w.window.move(input.seat, serial);
+    }
+    pub fn resize(w: *Window, input: *wl.Input, edge: platform.Edge) void {
+        const serial = input.grabSerial() orelse return log.debug("resize: seat has no press held", .{});
+        w.window.resize(input.seat, serial, edge);
     }
 };
 
@@ -210,9 +223,8 @@ pub const Swapchain = struct {
     ctx: *const gpu.Context,
     sc: pres.Swapchain,
 
-    pub fn destroy(s: *Swapchain) void {
-        s.sc.deinit(s.ctx, &s.platform.display, s.platform.loop);
-        s.platform.gpa.destroy(s);
+    pub fn orphan(s: *Swapchain) void {
+        s.sc.orphan();
     }
     pub fn released(s: *Swapchain) bool {
         return s.sc.released(s.ctx);
@@ -230,9 +242,12 @@ pub const Swapchain = struct {
     pub fn ready(s: *Swapchain) bool {
         return s.sc.ready();
     }
-    pub fn next(s: *Swapchain, cmd: vk.CommandBufferProxy) !platform.Frame {
-        const f = try s.sc.next(s.ctx, cmd);
+    pub fn next(s: *Swapchain, cmd: vk.CommandBufferProxy, family: u32) !platform.Frame {
+        const f = try s.sc.next(s.ctx, cmd, family);
         return .{ .slot = f.slot, .image = f.image, .wait = f.wait, .signal = f.signal };
+    }
+    pub fn finish(s: *Swapchain, f: platform.Frame, cmd: vk.CommandBufferProxy, family: u32) void {
+        s.sc.finish(.{ .slot = f.slot, .image = f.image, .wait = f.wait, .signal = f.signal.? }, cmd, family);
     }
     pub fn present(s: *Swapchain, f: platform.Frame, timeline: *const gpu.Timeline, submitted: u64) !void {
         try s.sc.present(s.ctx, .{ .slot = f.slot, .image = f.image, .wait = f.wait, .signal = f.signal.? }, timeline, submitted);

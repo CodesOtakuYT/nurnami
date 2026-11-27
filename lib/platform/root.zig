@@ -37,7 +37,10 @@ pub const Mods = wl.Input.Mods;
 pub const Edge = wl.Window.Edge;
 
 /// The surface feedback ring a presentation tracker reads.
-pub const FeedbackLog = struct { log: *const [log_len]Feedback, total: u64 };
+/// `dropped`: commits that wanted feedback but got none (too many in flight).
+pub const FeedbackLog = struct { log: *const [log_len]Feedback, total: u64, dropped: u64 = 0 };
+/// Commit → scanout tracking over a surface's feedback log.
+pub const Tracker = @import("Tracker.zig");
 
 pub const Cursor = enum { hidden, default, pointer, text, grab, grabbing, ew_resize, ns_resize, nwse_resize, nesw_resize, crosshair };
 
@@ -354,32 +357,23 @@ pub const Window = union(Kind) {
     /// again, it's seen again).
     pub fn takeCloseRequest(w: Window) bool {
         return switch (w) {
-            .wayland => |x| blk: {
-                const r = x.window.close_requested;
-                x.window.close_requested = false;
-                break :blk r;
-            },
-            .headless => |x| blk: {
-                const r = x.close_requested;
-                x.close_requested = false;
-                break :blk r;
-            },
+            inline else => |x| x.takeCloseRequest(),
         };
     }
 
-    /// The compositor moves the window with the pointer of `seat` (its latest
-    /// press started it).
+    /// The compositor moves the window with `seat`'s pointer or pen, during the
+    /// press that started it (its implicit grab); without one this does nothing.
     pub fn move(w: Window, seat: Seat) void {
         switch (w) {
-            .wayland => |x| x.window.move(seat.wayland.input.seat, seat.wayland.input.press_serial),
-            .headless => |x| x.moves += 1,
+            .wayland => |x| x.move(seat.wayland.input),
+            .headless => |x| x.grabMove(seat.headless),
         }
     }
 
     pub fn resize(w: Window, seat: Seat, edge: Edge) void {
         switch (w) {
-            .wayland => |x| x.window.resize(seat.wayland.input.seat, seat.wayland.input.press_serial, edge),
-            .headless => |x| x.last_edge = edge,
+            .wayland => |x| x.resize(seat.wayland.input, edge),
+            .headless => |x| x.grabResize(seat.headless, edge),
         }
     }
 
@@ -400,15 +394,17 @@ pub const Window = union(Kind) {
 // ── swapchains ──
 
 /// Images presented on one surface. Replacing one never unmaps: the old one is
-/// retired and freed once `released`; `deinit` (unmap + drain) is final teardown
-/// with the GPU idle.
+/// retired and freed once `released`. When the surface itself goes, its owner
+/// stages and commits the unmap, then `orphan`s every swapchain of it; they are
+/// freed the same way. Nothing here waits on the GPU or the compositor.
 pub const Swapchain = union(Kind) {
     wayland: *Wayland.Swapchain,
     headless: *Headless.Swapchain,
 
-    pub fn deinit(s: Swapchain) void {
+    /// The surface is going away: never touch it again (free once `released`).
+    pub fn orphan(s: Swapchain) void {
         switch (s) {
-            inline else => |x| x.destroy(),
+            inline else => |x| x.orphan(),
         }
     }
 
@@ -444,10 +440,19 @@ pub const Swapchain = union(Kind) {
         };
     }
 
-    pub fn next(s: Swapchain, cmd: vk.CommandBufferProxy) !Frame {
+    /// A free image to draw in `cmd` (on queue family `family`): taken back from
+    /// the compositor's queue first.
+    pub fn next(s: Swapchain, cmd: vk.CommandBufferProxy, family: u32) !Frame {
         return switch (s) {
-            inline else => |x| x.next(cmd),
+            inline else => |x| x.next(cmd, family),
         };
+    }
+
+    /// Last in the frame's commands: hand the image to the compositor's queue.
+    pub fn finish(s: Swapchain, frame: Frame, cmd: vk.CommandBufferProxy, family: u32) void {
+        switch (s) {
+            inline else => |x| x.finish(frame, cmd, family),
+        }
     }
 
     /// Stage `frame` (rendered by submission `submitted` on `timeline`) with a frame
@@ -496,10 +501,7 @@ pub const Seat = union(Kind) {
         out.clearRetainingCapacity();
         switch (s) {
             .wayland => |w| for (w.input.drain()) |e| try out.append(gpa, Wayland.event(e)),
-            .headless => |h| {
-                try out.appendSlice(gpa, h.events.items);
-                h.events.clearRetainingCapacity();
-            },
+            .headless => |h| try h.drain(gpa, out),
         }
     }
 

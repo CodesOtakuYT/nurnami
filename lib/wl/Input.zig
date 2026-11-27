@@ -38,8 +38,12 @@ keyboard: ?*c.struct_wl_keyboard = null,
 pointer: ?*c.struct_wl_pointer = null,
 pointer_surface: ?*c.struct_wl_surface = null,
 pointer_serial: u32 = 0,
-/// The latest button press (a window move/resize must name it).
-press_serial: u32 = 0,
+/// The live implicit grab: the serial of the press (pointer button or tablet tool
+/// tip) still held. A window move/resize must name it; none = nothing to name.
+/// Set and cleared only by `beginGrab` / `endGrab`.
+grab: ?Grab = null,
+/// Pointer buttons held (the pointer's grab lasts until the last is released).
+buttons_held: u32 = 0,
 xkb: *c.struct_xkb_context,
 keymap: ?*c.struct_xkb_keymap = null,
 state: ?*c.struct_xkb_state = null,
@@ -57,6 +61,24 @@ held: ?struct { code: u32, next_ns: i64 } = null,
 data: ?*DataDevice = null,
 /// Drawing tablets on this seat.
 tablet: ?*Tablet = null,
+
+pub const Grab = struct { serial: u32, by: enum { pointer, tablet } };
+
+fn beginGrab(self: *Input, g: Grab) void {
+    self.grab = g;
+}
+
+/// The press of `by` ended (released, left, lost): its grab is over.
+fn endGrab(self: *Input, by: @FieldType(Grab, "by")) void {
+    if (self.grab) |g| if (g.by == by) {
+        self.grab = null;
+    };
+}
+
+/// The serial a window move/resize names: the live grab's, if any.
+pub fn grabSerial(self: *const Input) ?u32 {
+    return if (self.grab) |g| g.serial else null;
+}
 
 pub fn create(gpa: std.mem.Allocator, reg: *c.struct_wl_registry, global: u32) !*Input {
     const self = try gpa.create(Input);
@@ -97,6 +119,9 @@ pub fn startTablet(self: *Input, mgr: *c.struct_zwp_tablet_manager_v2) !void {
 
 fn onPen(ctx: *anyopaque, p: Tablet.Pen) void {
     const self: *Input = @ptrCast(@alignCast(ctx));
+    if (p.down) {
+        if (p.down_serial) |serial| self.beginGrab(.{ .serial = serial, .by = .tablet });
+    } else self.endGrab(.tablet);
     self.push(.{ .pen = p });
 }
 
@@ -155,13 +180,17 @@ pub fn tick(self: *Input, now: i64) void {
     const h = &(self.held orelse return);
     const st = self.state orelse return;
     const period: i64 = @divTrunc(std.time.ns_per_s, @max(1, self.repeat_rate));
-    while (h.next_ns <= now) : (h.next_ns += period) self.push(.{ .key = .{
+    if (h.next_ns > now) return;
+    // One repeat per due period while we keep up; after a stall (a long frame,
+    // suspend) one repeat, not the backlog, and the rhythm restarts from now.
+    self.push(.{ .key = .{
         .keysym = c.xkb_state_key_get_one_sym(st, h.code),
         .codepoint = @intCast(c.xkb_state_key_get_utf32(st, h.code)),
         .pressed = true,
         .repeat = true,
         .mods = modsOf(st),
     } });
+    h.next_ns = if (now - h.next_ns < period) h.next_ns + period else now + period;
 }
 
 /// When the next repeat fires, if a key is held.
@@ -187,14 +216,30 @@ fn from(data: ?*anyopaque) *Input {
 const seat_l = listener.fill(c.struct_wl_seat_listener, struct {
     pub fn capabilities(data: ?*anyopaque, seat: ?*c.struct_wl_seat, caps: u32) callconv(.c) void {
         const self = from(data);
-        if (caps & c.WL_SEAT_CAPABILITY_KEYBOARD != 0 and self.keyboard == null) {
+        const has_kb = caps & c.WL_SEAT_CAPABILITY_KEYBOARD != 0;
+        const has_ptr = caps & c.WL_SEAT_CAPABILITY_POINTER != 0;
+        if (has_kb and self.keyboard == null) {
             self.keyboard = c.wl_seat_get_keyboard(seat);
             _ = c.wl_keyboard_add_listener(self.keyboard, &keyboard_l, self);
-        }
-        if (caps & c.WL_SEAT_CAPABILITY_POINTER != 0 and self.pointer == null) {
+        } else if (!has_kb) if (self.keyboard) |k| {
+            // Lost (unplugged): release it; a re-add gets a fresh one.
+            c.wl_keyboard_release(k);
+            self.keyboard = null;
+            self.held = null;
+        };
+        if (has_ptr and self.pointer == null) {
             self.pointer = c.wl_seat_get_pointer(seat);
             _ = c.wl_pointer_add_listener(self.pointer, &pointer_l, self);
-        }
+        } else if (!has_ptr) if (self.pointer) |p| {
+            if (self.cursor_device) |d| c.wp_cursor_shape_device_v1_destroy(d);
+            self.cursor_device = null;
+            if (self.pointer_surface) |s| self.push(.{ .focus = .{ .surface = s, .keyboard = false, .entered = false } });
+            self.pointer_surface = null;
+            self.buttons_held = 0;
+            self.endGrab(.pointer);
+            c.wl_pointer_release(p);
+            self.pointer = null;
+        };
     }
 });
 
@@ -205,10 +250,20 @@ const keyboard_l = listener.fill(c.struct_wl_keyboard_listener, struct {
         if (format != c.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) return;
         const map = std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch @panic("wl: keymap mmap");
         defer std.posix.munmap(map);
+        // A keymap xkb can't compile keeps the previous one (keys still work).
+        const km = c.xkb_keymap_new_from_string(self.xkb, map.ptr, c.XKB_KEYMAP_FORMAT_TEXT_V1, c.XKB_KEYMAP_COMPILE_NO_FLAGS) orelse {
+            std.log.scoped(.wl).err("keyboard keymap failed to compile; keeping the previous one", .{});
+            return;
+        };
+        const st = c.xkb_state_new(km) orelse {
+            c.xkb_keymap_unref(km);
+            std.log.scoped(.wl).err("keyboard state for the new keymap failed; keeping the previous one", .{});
+            return;
+        };
         if (self.state) |s| c.xkb_state_unref(s);
         if (self.keymap) |k| c.xkb_keymap_unref(k);
-        self.keymap = c.xkb_keymap_new_from_string(self.xkb, map.ptr, c.XKB_KEYMAP_FORMAT_TEXT_V1, c.XKB_KEYMAP_COMPILE_NO_FLAGS).?;
-        self.state = c.xkb_state_new(self.keymap).?;
+        self.keymap = km;
+        self.state = st;
     }
     pub fn enter(data: ?*anyopaque, _: ?*c.struct_wl_keyboard, _: u32, surface: ?*c.struct_wl_surface, _: [*c]c.struct_wl_array) callconv(.c) void {
         if (surface) |s| from(data).push(.{ .focus = .{ .surface = s, .keyboard = true, .entered = true } });
@@ -258,6 +313,9 @@ const pointer_l = listener.fill(c.struct_wl_pointer_listener, struct {
     pub fn leave(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, surface: ?*c.struct_wl_surface) callconv(.c) void {
         const self = from(data);
         self.pointer_surface = null;
+        // Buttons held across a leave are not ours any more (e.g. a move started).
+        self.buttons_held = 0;
+        self.endGrab(.pointer);
         if (surface) |s| self.push(.{ .focus = .{ .surface = s, .keyboard = false, .entered = false } });
     }
     pub fn motion(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, x: c.wl_fixed_t, y: c.wl_fixed_t) callconv(.c) void {
@@ -266,7 +324,13 @@ const pointer_l = listener.fill(c.struct_wl_pointer_listener, struct {
     }
     pub fn button(data: ?*anyopaque, _: ?*c.struct_wl_pointer, serial: u32, _: u32, b: u32, state: u32) callconv(.c) void {
         const self = from(data);
-        if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) self.press_serial = serial;
+        if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) {
+            self.buttons_held += 1;
+            self.beginGrab(.{ .serial = serial, .by = .pointer });
+        } else {
+            self.buttons_held -|= 1;
+            if (self.buttons_held == 0) self.endGrab(.pointer);
+        }
         // The keyboard's modifiers at the press (shift-click, alt-drag).
         self.push(.{ .pointer_button = .{ .button = b, .pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED, .mods = if (self.state) |st| modsOf(st) else .{} } });
     }

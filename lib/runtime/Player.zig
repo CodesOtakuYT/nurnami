@@ -65,6 +65,9 @@ speed: f32 = 1,
 /// runs as fast as decoding; the audio follows the video's measured rate (pitch
 /// kept) and is re-synced when it drifts. See setUnclocked.
 unclocked: bool = false,
+/// The first audio output's options: a Sound opened again (another audio track,
+/// a project whose audio comes back) plays where the first did.
+output: OutputOptions = .{},
 /// When the current landing began (monotonic ns): a landing to play doesn't wait
 /// for its frame past `land_deadline_ns` — the clock starts at the target and
 /// frames show as they come (the playhead never waits on decoding).
@@ -180,8 +183,18 @@ pub fn createProject(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: ProjectOptio
     const comp = try @import("Compositor.zig").create(rt, parent, o.letterbox, o.canvas, o.transforms);
     p.comp = comp;
     comp.on_destroy = .{ .ctx = p, .f = compositorGone };
+    // A failure from here: the compositor goes (without calling back into `p`),
+    // then the upper lanes; the bottom one goes with `p.video` above.
+    errdefer {
+        comp.on_destroy = null;
+        comp.destroy();
+        p.comp = null;
+        while (p.upper.pop()) |l| l.view.destroy();
+        p.upper.deinit(gpa);
+    }
     try comp.addLane(p.view);
     for (o.video[1..]) |l| try p.addLane(l);
+    p.output = o.output;
     try p.setAudioTracks(o.audio, o.output);
     rt.players.appendAssumeCapacity(p);
     return p;
@@ -193,8 +206,10 @@ fn addLane(p: *Player, list: media.EditList) !void {
     const v = try VideoStream.create(p.rt, lp.layer.device, .{ .path = if (lp.paths.len > 0) lp.paths[0] else "", .looping = p.looping, .free_running = false, .list = list, .paths = @ptrCast(lp.paths), .canvas = lp.canvas, .deep = lp.deep, .ring = project_ring });
     errdefer v.destroy();
     const view = try Video.createOffscreen(v, .{ .width = lp.canvas[0], .height = lp.canvas[1] });
-    try p.upper.append(p.rt.gpa, .{ .video = v, .view = view });
+    // Listed only once the compositor has it (a failure leaves nothing dangling).
+    try p.upper.ensureUnusedCapacity(p.rt.gpa, 1);
     try p.comp.?.addLane(view);
+    p.upper.appendAssumeCapacity(.{ .video = v, .view = view });
 }
 
 fn hasMedia(list: media.EditList) bool {
@@ -234,9 +249,11 @@ fn setAudioTracks(p: *Player, audio: []const AudioTrack, output: OutputOptions) 
         s.replaceMix(mix);
         return;
     }
-    p.sound = try Sound.openMix(p.rt, mix, output);
-    p.sound.?.setVolume(p.volume);
-    p.sound.?.speed = p.speed;
+    const s = try Sound.openMix(p.rt, mix, output);
+    s.setVolume(p.volume);
+    s.speed = p.speed;
+    s.live = p.unclocked; // the landing that follows (re)starts it in that mode
+    p.sound = s;
 }
 
 /// A project changed: these tracks (over these files — the old ones plus any
@@ -270,7 +287,7 @@ pub fn setProject(p: *Player, paths: []const []const u8, video: []const media.Ed
     try p.video.source.setEditList(video[0]);
     for (p.upper.items, video[1 .. 1 + p.upper.items.len]) |l, v| try l.video.source.setEditList(v);
     while (p.upper.items.len < video.len - 1) try p.addLane(video[p.upper.items.len + 1]);
-    try p.setAudioTracks(audio, .{});
+    try p.setAudioTracks(audio, p.output);
     p.list.deinit(gpa);
     p.list = list;
     try p.landAt(at);
@@ -312,6 +329,7 @@ pub fn create(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: Options) !*Player {
     // The whole file plays (the container's duration: one length for every stream).
     p.list = try media.EditList.whole(rt.gpa, p.video.durationNs());
     errdefer p.list.deinit(rt.gpa);
+    p.output = o.output;
     p.sound = try Sound.open(rt, o.path, o.looping, p.list, o.output, o.audio_track);
     errdefer if (p.sound) |s| s.close();
     p.view = try p.video.addView(parent, .{ .x = o.x, .y = o.y, .width = o.width, .height = o.height, .layer_mode = o.mode, .letterbox = o.letterbox });
@@ -643,7 +661,7 @@ pub fn duration(p: *const Player) i64 {
 pub fn setPaused(p: *Player, on: bool) void {
     switch (p.state) {
         .playing => if (on) {
-            const at = p.position();
+            const at = p.mediaPosition(); // media time, like every state's
             if (p.sound) |s| s.pause();
             p.video.hold();
             for (p.upper.items) |l| l.video.hold();
@@ -719,7 +737,7 @@ pub fn setSpeed(p: *Player, speed: f32) !void {
     if (r == p.speed) return;
     switch (p.state) {
         .playing => {
-            const at = p.position();
+            const at = p.mediaPosition();
             p.speed = r;
             if (p.sound) |s| {
                 s.stop();
@@ -743,7 +761,7 @@ pub fn setSpeed(p: *Player, speed: f32) !void {
 /// Unclocked mode on/off (see `unclocked`). Off returns to `speed` on the clock.
 pub fn setUnclocked(p: *Player, on: bool) !void {
     if (on == p.unclocked) return;
-    const at = p.position();
+    const at = p.mediaPosition();
     p.unclocked = on;
     p.rate = 1;
     p.rate_probe = null;
@@ -793,9 +811,10 @@ pub fn setAudioTrack(p: *Player, index: u32) !void {
     if (p.audioTrack() == index) return;
     const old = p.sound;
     const at = p.mediaPosition();
-    const s = (try Sound.open(p.rt, p.path, p.looping, p.list, .{}, index)) orelse return error.NoAudio;
+    const s = (try Sound.open(p.rt, p.path, p.looping, p.list, p.output, index)) orelse return error.NoAudio;
     errdefer s.close();
     s.speed = p.speed;
+    s.live = p.unclocked; // unclocked: it follows the video's rate (followVideo)
     s.setVolume(p.volume);
     switch (p.state) {
         .playing => {

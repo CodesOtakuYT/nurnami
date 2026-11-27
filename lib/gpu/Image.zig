@@ -196,6 +196,25 @@ pub fn acquireForeign(self: *const Image, cmd: vk.CommandBufferProxy, family: u3
     cmd.pipelineBarrier2(&.{ .image_memory_barrier_count = 1, .p_image_memory_barriers = @ptrCast(&b) });
 }
 
+/// Barrier handing an exported image to its external consumer (foreign queue, e.g.
+/// the compositor) after `from` (the stages/accesses that last wrote it) — every
+/// frame; `acquireForeign` takes it back before the next write.
+pub fn releaseForeign(self: *const Image, cmd: vk.CommandBufferProxy, family: u32, from: @import("root.zig").Scope) void {
+    const b: vk.ImageMemoryBarrier2 = .{
+        .src_stage_mask = from.stage,
+        .src_access_mask = from.access,
+        .dst_stage_mask = .{},
+        .dst_access_mask = .{},
+        .old_layout = layout,
+        .new_layout = layout,
+        .src_queue_family_index = family,
+        .dst_queue_family_index = vk.QUEUE_FAMILY_FOREIGN_EXT,
+        .image = self.handle,
+        .subresource_range = range(),
+    };
+    cmd.pipelineBarrier2(&.{ .image_memory_barrier_count = 1, .p_image_memory_barriers = @ptrCast(&b) });
+}
+
 /// Record UNDEFINED → GENERAL if this image still needs it (dmabuf images, first use),
 /// ordered before `first_use` (the stages/accesses that will touch it next).
 pub fn initBarrier(self: *Image, cmd: vk.CommandBufferProxy, first_use: @import("root.zig").Scope) void {

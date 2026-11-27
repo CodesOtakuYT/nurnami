@@ -152,22 +152,27 @@ pub const Painter = struct {
     /// Logical → pixel scale.
     k: f32,
 
+    /// A shape that can't be queued is a bug or OOM, never silently dropped.
+    fn fail(e: anyerror) noreturn {
+        std.debug.panic("scene: painter: {t}", .{e});
+    }
+
     pub fn init(quads: *gpu.Quads, t: ViewTarget) Painter {
         return .{ .quads = quads, .k = @as(f32, @floatFromInt(t.scale120)) / 120.0 };
     }
 
     /// `color`: premultiplied, sRGB-encoded.
     pub fn rect(p: Painter, x: f32, y: f32, w: f32, h: f32, color: [4]f32) void {
-        p.quads.rect(x * p.k, y * p.k, w * p.k, h * p.k, color, 0) catch {};
+        p.quads.rect(x * p.k, y * p.k, w * p.k, h * p.k, color, 0) catch |e| fail(e);
     }
 
     pub fn rounded(p: Painter, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [4]f32) void {
-        p.quads.rect(x * p.k, y * p.k, w * p.k, h * p.k, color, radius * p.k) catch {};
+        p.quads.rect(x * p.k, y * p.k, w * p.k, h * p.k, color, radius * p.k) catch |e| fail(e);
     }
 
     /// Vertical gradient, `top` → `bottom` (premultiplied sRGB, as `rect`), eased.
     pub fn gradient(p: Painter, x: f32, y: f32, w: f32, h: f32, top: [4]f32, bottom: [4]f32) void {
-        p.quads.gradient(x * p.k, y * p.k, w * p.k, h * p.k, top, bottom) catch {};
+        p.quads.gradient(x * p.k, y * p.k, w * p.k, h * p.k, top, bottom) catch |e| fail(e);
     }
 
     /// 1-unit outline.

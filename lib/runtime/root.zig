@@ -6,9 +6,9 @@
 //! * `Layer` = one wl_surface in a tree. Content is one of
 //!     - views:    runtime-owned swapchain; any number of `scene.View`s composed into it
 //!                 (multiple viewports per surface), input hit-tested per view;
-//!     - external: the app attaches its own dmabuf images (`present.Buffer`), e.g.
-//!                 decoded video, zero-copy;
+//!     - custom:   runtime-owned swapchain drawn by a component (video, compositor);
 //!     - solid:    single-pixel buffer scaled by the viewport (no GPU work at all).
+//!   Content changes go through one transition (`Layer.setContent`).
 //!   Layers can be re-stacked, moved, resized, hidden, removed, switched between sync
 //!   and desync, and cropped (viewport source). Each records presentation feedback.
 //!
@@ -20,8 +20,6 @@ pub const flex = @import("flex");
 const layer_log = std.log.scoped(.layer);
 pub const sys = @import("sys");
 pub const gpu = @import("gpu");
-pub const wl = @import("wl");
-pub const present = @import("present");
 pub const platform = @import("platform");
 pub const scene = @import("scene");
 pub const text = @import("text");
@@ -73,9 +71,20 @@ pub const Device = struct {
         d.gpa = gpa;
     }
 
+    /// Free `item` once every command recorded on this device's recorder so far
+    /// (including an open command buffer) has run: GPU resources a layer, video or
+    /// compositor drew with go away through this, never while a frame reads them.
+    pub fn retire(d: *Device, item: gpu.Retire.Item) void {
+        d.ctx.retire.after(&d.rec.timeline, d.rec.horizon(), item);
+    }
+
+    /// Process teardown.
     fn deinit(d: *Device) void {
         const gpa = d.gpa;
         d.ctx.device.deviceWaitIdle() catch {};
+        // Everything queued has run: free it now, while the heap its descriptor
+        // slots belong to still exists.
+        d.ctx.retire.collect(&d.ctx);
         if (d.converter_) |*c_| c_.deinit();
         if (d.media_device) |*m| m.deinit();
         d.drm.close();
@@ -100,7 +109,6 @@ pub const Runtime = struct {
     windows: std.ArrayList(*Window) = .empty,
     streams: std.ArrayList(*VideoStream) = .empty,
     players: std.ArrayList(*Player) = .empty,
-    /// PipeWire, on the same io_uring loop; created on first audio use.
     /// PipeWire on this loop and the session-daemon connection (first audio use).
     pw: ?*audio.pipewire.Context = null,
     pw_session: ?audio.pipewire.Core = null,
@@ -114,7 +122,9 @@ pub const Runtime = struct {
     signals: sys.Signals = undefined,
     /// Per-seat input focus (one entry per live wl seat).
     seats: std.ArrayList(Seat) = .empty,
-    /// NURNAMI_TRACE=1: log why custom layers (videos) did or didn't draw, on change.
+    /// Swapchains of surfaces that went away (layers removed), freed once the
+    /// compositor and the GPU are done with them.
+    orphans: std.ArrayList(platform.Swapchain) = .empty,
 
     /// Heap-allocated: wl listeners hold pointers into it.
     pub fn create(gpa: std.mem.Allocator, on: platform.Platform.Options) !*Runtime {
@@ -156,6 +166,7 @@ pub const Runtime = struct {
         while (rt.windows.items.len > 0) rt.windows.items[0].destroy();
         while (rt.streams.items.len > 0) rt.streams.items[0].destroy();
         std.debug.assert(rt.players.items.len == 0);
+        rt.drainOrphans();
         rt.windows.deinit(gpa);
         rt.streams.deinit(gpa);
         rt.seats.deinit(gpa);
@@ -200,9 +211,38 @@ pub const Runtime = struct {
         for (rt.players.items) |p| try p.update();
         for (rt.streams.items) |s| try s.update();
         for (rt.windows.items) |w| try w.root.update();
+        rt.freeOrphans();
         rt.platform.flush();
         rt.loop.run(1);
         rt.reportHeld();
+    }
+
+    fn freeOrphans(rt: *Runtime) void {
+        var i: usize = 0;
+        while (i < rt.orphans.items.len) {
+            const sc = rt.orphans.items[i];
+            if (sc.released()) {
+                sc.destroyReleased();
+                _ = rt.orphans.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
+    /// Teardown: wait (at most 2 s) for the compositor to give the orphaned
+    /// swapchains back; one that never comes back is leaked, not waited on forever.
+    fn drainOrphans(rt: *Runtime) void {
+        const until = sys.time.monotonicNs() + 2 * std.time.ns_per_s;
+        while (true) {
+            rt.freeOrphans();
+            if (rt.orphans.items.len == 0) break;
+            if (sys.time.monotonicNs() > until) {
+                std.log.err("runtime: {d} swapchain(s) never released by the compositor; leaking them", .{rt.orphans.items.len});
+                break;
+            }
+            rt.platform.flush();
+            rt.loop.run(1);
+        }
+        rt.orphans.deinit(rt.gpa);
     }
 
     /// Virtual time held (nothing scheduled, nothing busy): say what each player
@@ -215,7 +255,6 @@ pub const Runtime = struct {
         for (rt.players.items) |p| std.log.warn("held: player {any} state {t}", .{ p.status(), p.state });
     }
 
-    /// Pump the loop until `cond(ctx)` holds (tests, startup waits).
     /// SIGINT/SIGTERM arrived: leave the loop and tear down (a second one exits).
     pub fn stopRequested(rt: *const Runtime) bool {
         return rt.signals.stopRequested();
@@ -255,6 +294,7 @@ pub const Runtime = struct {
         return portal.FileChooser.start(rt.gpa, try rt.sessionBus(), o);
     }
 
+    /// Pump the loop until `cond(ctx)` holds (tests, startup waits).
     /// Gives up after 30 s (virtual time under the headless platform: a condition
     /// that never comes fails fast instead of hanging).
     pub fn pumpUntil(rt: *Runtime, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) !void {
@@ -285,18 +325,18 @@ pub const Runtime = struct {
         return rt.pw_session.?;
     }
 
-
-
-
     /// The GPU the compositor composites on (its dmabuf feedback main device): buffers
     /// from it scan out / composite without a cross-GPU copy. Windows default to it.
+    /// Headless composites nowhere: the first device. The compositor's GPU not
+    /// being one we can use (it lacks a required feature) is not a configuration
+    /// we run on: say so instead of quietly drawing on another GPU.
     pub fn preferredDevice(rt: *const Runtime) *Device {
-        const main = rt.platform.mainDevice();
-        if (main == 0) return rt.devices[0];
+        const main = switch (rt.platform) {
+            .headless => return rt.devices[0],
+            .wayland => rt.platform.mainDevice(),
+        };
         for (rt.devices) |d| if (d.ctx.drm_primary == main or d.ctx.drm_render == main) return d;
-        // The compositor's GPU isn't one we can use (e.g. it lacks a required
-        // feature): any of ours works, the compositor imports across GPUs.
-        return rt.devices[0];
+        std.debug.panic("runtime: the compositor's GPU (dev {x}) is not a usable device (usable: {d})", .{ main, rt.devices.len });
     }
 
     /// A layer is going away: drop every seat's references to it.
@@ -313,7 +353,12 @@ pub const Runtime = struct {
         while (i < rt.seats.items.len) {
             const s = rt.seats.items[i];
             if (s.input.gone()) {
-                for (rt.windows.items) |w| w.root.dropRouter(s.input);
+                for (rt.windows.items) |w| {
+                    w.root.dropRouter(s.input);
+                    if (w.last_press) |lp| if (lp.eql(s.input)) {
+                        w.last_press = null;
+                    };
+                }
                 _ = rt.seats.swapRemove(i);
             } else i += 1;
         }
@@ -346,11 +391,7 @@ pub const Runtime = struct {
             rt.routeSeat(s);
             // Views change their cursor without the pointer moving (auto-hide):
             // re-apply the hovered view's cursor every tick (no-op when unchanged).
-            if (s.pointer) |l| {
-                const r = l.routerFor(s.input);
-                const shape: scene.Cursor = if (r.hover) |h| if (h < l.views.items.len) l.views.items[h].cursor else .default else .default;
-                s.input.setCursor(cursorShape(shape));
-            }
+            if (s.pointer) |l| s.input.setCursor(l.hoverCursor(s.input));
             if (s.input.nextRepeat()) |t| rt.loop.wakeAt(t);
         }
     }
@@ -374,10 +415,12 @@ pub const Runtime = struct {
             .pointer_motion => |m| if (rt.layerFor(m.target)) |l| {
                 const r = l.routerFor(s.input);
                 r.motion(l.views.items, l.scale120, m.x, m.y);
-                const shape: scene.Cursor = if (r.hover) |h| l.views.items[h].cursor else .default;
-                s.input.setCursor(cursorShape(shape));
+                s.input.setCursor(l.hoverCursor(s.input));
             },
             .pointer_button => |b| if (s.pointer) |l| {
+                // Before the views see it: a press may start a window move/resize,
+                // which names this seat's press.
+                if (b.pressed) rt.pressed(s, l);
                 // Clicking a layer moves this seat's keyboard focus to it.
                 if (b.pressed and s.keyboard != null) rt.setKeyboardLayer(s, l);
                 l.routerFor(s.input).button(l.views.items, b.button, b.pressed, .{ .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt });
@@ -387,6 +430,7 @@ pub const Runtime = struct {
             .pointer_relative => {},
             .pen => |p| if (rt.layerFor(p.target)) |l| {
                 // Touching down moves this seat's keyboard focus here, like a click.
+                if (p.down) rt.pressed(s, l);
                 if (p.down and s.keyboard != null) rt.setKeyboardLayer(s, l);
                 l.routerFor(s.input).pen(l.views.items, l.scale120, .{
                 .x = p.x,
@@ -409,6 +453,11 @@ pub const Runtime = struct {
                 } else platform.freePaths(rt.gpa, d.paths);
             },
         };
+    }
+
+    /// `s` pressed on `l`: its window's move/resize goes with this seat.
+    fn pressed(rt: *Runtime, s: *Seat, l: *Layer) void {
+        if (rt.windowOf(l)) |w| w.last_press = s.input;
     }
 
     /// The window whose tree contains `l`.
@@ -458,6 +507,7 @@ pub const Custom = struct {
     record: *const fn (ctx: *anyopaque, d: Draw) anyerror!Waits,
     /// The layer (and the component's surface) is going away: release everything.
     /// Called from teardown, including when an ancestor or the window is destroyed.
+    /// Frames may still be in flight: GPU resources go through `Device.retire`.
     destroy: *const fn (ctx: *anyopaque) void,
 };
 
@@ -521,12 +571,13 @@ pub const Layer = struct {
 
     // .views / .custom
     swapchain: ?platform.Swapchain = null,
-    /// Storage heap views of the swapchain images (for .custom).
+    /// Storage heap views of the swapchain images (for .custom; `views_owned`).
     swapchain_views: [platform.slots]gpu.Heap.Index = undefined,
+    views_owned: bool = false,
     /// Replaced swapchains waiting for the compositor to release their buffers.
     retired: std.ArrayList(platform.Swapchain) = .empty,
     /// Commit → scanout tracking for this surface.
-    tracker: present.Tracker = .{},
+    tracker: platform.Tracker = .{},
     views: std.ArrayList(scene.View) = .empty,
     /// One input router per seat that has interacted with this layer.
     routers: std.ArrayList(struct { seat: platform.Seat, router: scene.Router }) = .empty,
@@ -577,11 +628,12 @@ pub const Layer = struct {
             break;
         };
         p.surface.touch(); // the subsurface goes away with the parent's commit
-        l.device.ctx.device.deviceWaitIdle() catch {};
         l.teardown();
     }
 
-    /// Free the subtree. The GPU is already idle (callers wait once per tree).
+    /// Free the subtree. Nothing waits: frames may still be in flight, so GPU
+    /// resources go through the device's retire queue and swapchains to the
+    /// runtime's orphans (freed once the compositor and the GPU let go).
     fn teardown(l: *Layer) void {
         const rt = l.rt;
         while (l.children.items.len > 0) {
@@ -589,10 +641,21 @@ pub const Layer = struct {
             ch.teardown();
         }
         l.children.deinit(rt.gpa);
-        if (l.content == .custom) l.content.custom.destroy(l.content.custom.ctx);
+        l.leaveContent();
         rt.forget(l);
-        l.dropSwapchain();
-        for (l.retired.items) |sc| sc.deinit();
+        // Unmapped by this layer's last commit; then its swapchains forget the
+        // surface, which goes away below.
+        if (l.mapped) {
+            l.surface.stageDetach();
+            _ = l.surface.commit();
+            l.mapped = false;
+        }
+        l.retire() catch @panic("oom");
+        rt.orphans.ensureUnusedCapacity(rt.gpa, l.retired.items.len) catch @panic("oom");
+        for (l.retired.items) |sc| {
+            sc.orphan();
+            rt.orphans.appendAssumeCapacity(sc);
+        }
         l.retired.deinit(rt.gpa);
         l.views.deinit(rt.gpa);
         l.routers.deinit(rt.gpa);
@@ -650,7 +713,6 @@ pub const Layer = struct {
         l.surface.setSource(rect);
     }
 
-    /// Change a solid layer's color.
     /// What this layer's buffers contain (see gpu.color). UI layers stay sRGB; a
     /// video describes its surface as its stream's space.
     pub fn setSpace(l: *Layer, s: gpu.color.Space) void {
@@ -675,8 +737,31 @@ pub const Layer = struct {
 
     /// Solid color: premultiplied, sRGB-encoded (linearized for the surface).
     pub fn setColor(l: *Layer, rgba: [4]f32) void {
-        l.content = .{ .solid = rgba };
+        l.setContent(.{ .solid = rgba });
+    }
+
+    /// The one content transition. Leaving swapchain content (views/custom) for
+    /// another kind retires the swapchain (never unmapping: the next commit shows
+    /// the new content) and a custom component is destroyed; the surface switches
+    /// between explicit-sync dmabufs and plain buffers on its own (wl.Surface).
+    /// Views stay with the layer (a `.views` layer keeps drawing them).
+    pub fn setContent(l: *Layer, c: Content) void {
+        const same_swapchain = switch (l.content) {
+            .views => c == .views,
+            .custom => |old| c == .custom and old.ctx == c.custom.ctx,
+            .solid => false,
+        };
+        if (!same_swapchain) {
+            l.leaveContent();
+            l.retire() catch @panic("oom");
+        }
+        l.content = c;
         l.dirty = true;
+    }
+
+    /// Before the content changes or goes: a custom component is told.
+    fn leaveContent(l: *Layer) void {
+        if (l.content == .custom) l.content.custom.destroy(l.content.custom.ctx);
     }
 
     /// Stack directly above / below a sibling.
@@ -724,16 +809,6 @@ pub const Layer = struct {
         return l.tracker.latency.value;
     }
 
-    /// Final teardown of the current swapchain (unmaps). GPU already idle.
-    fn dropSwapchain(l: *Layer) void {
-        if (l.swapchain) |sc| {
-            if (l.content == .custom) for (l.swapchain_views) |i| l.device.heap.release(i);
-            sc.deinit();
-            l.swapchain = null;
-            l.mapped = false;
-        }
-    }
-
     fn bufferExtent(l: *const Layer) ?vk.Extent2D {
         return switch (l.content) {
             .custom => |cu| cu.extent(cu.ctx),
@@ -763,8 +838,7 @@ pub const Layer = struct {
             };
         }
         for (l.children.items) |ch| try ch.update();
-        const fl = l.surface.feedbackLog();
-        l.tracker.update(fl.log, fl.total);
+        l.tracker.update(l.surface.feedbackLog());
         l.freeRetired();
 
         var drawn: ?Drawn = null;
@@ -809,6 +883,7 @@ pub const Layer = struct {
             if (l.content == .custom) for (&l.swapchain_views, sc.images()) |*i, img| {
                 i.* = try d.heap.image(&d.ctx, .storage, img.handle, img.format);
             };
+            l.views_owned = l.content == .custom;
         }
         const sc = l.swapchain.?;
         if (!sc.ready()) {
@@ -826,7 +901,8 @@ pub const Layer = struct {
         };
         l.traceState(.drew);
         const cmd = try d.rec.begin(&d.ctx);
-        const f = try sc.next(cmd);
+        const family = d.rec.queue.family;
+        const f = try sc.next(cmd, family);
         d.heap.bind(cmd);
         // The custom content's waits (a compositor's: one per lane) and ours.
         var waits: [@typeInfo(@FieldType(Waits, "items")).array.len + 4]vk.SemaphoreSubmitInfo = undefined;
@@ -842,6 +918,7 @@ pub const Layer = struct {
             },
             .solid => unreachable,
         }
+        sc.finish(f, cmd, family); // to the compositor's queue
         if (f.wait) |x| {
             waits[nw] = x;
             nw += 1;
@@ -857,12 +934,23 @@ pub const Layer = struct {
     /// freed once the compositor has released its buffers. Swapchains live on the heap
     /// for their whole life (buffers have io_uring reads and a frame callback pointing
     /// into them), so retiring only moves the pointer.
+    /// The storage views (custom content) may be read by frames still in flight:
+    /// they go through the retire queue.
     fn retire(l: *Layer) !void {
         const sc = l.swapchain orelse return;
         try l.retired.ensureUnusedCapacity(l.rt.gpa, 1);
-        if (l.content == .custom) for (l.swapchain_views) |i| l.device.heap.release(i);
+        if (l.views_owned) for (l.swapchain_views) |i| l.device.retire(.{ .heap_slot = .{ .heap = &l.device.heap, .index = i } });
+        l.views_owned = false;
         l.retired.appendAssumeCapacity(sc);
         l.swapchain = null;
+    }
+
+    /// The cursor of the view `seat` hovers (default over none).
+    fn hoverCursor(l: *Layer, seat: platform.Seat) platform.Cursor {
+        const r = l.routerFor(seat);
+        const h = r.hover orelse return .default;
+        if (h >= l.views.items.len) return .default;
+        return Runtime.cursorShape(l.views.items[h].cursor);
     }
 
     const TraceState = enum { waiting_frame_callback, no_free_buffer, plan_skipped, drew };
@@ -903,6 +991,9 @@ pub const Window = struct {
     maximized: bool = false,
     /// Files dropped on the window, oldest first, until the app takes them.
     drops: std.ArrayList([:0]u8) = .empty,
+    /// The seat whose latest press (pointer button, pen tip) reached this window:
+    /// a move or resize goes with it.
+    last_press: ?platform.Seat = null,
 
     pub fn create(rt: *Runtime, title: [:0]const u8, o: LayerOptions) !*Window {
         try rt.windows.ensureUnusedCapacity(rt.gpa, 1);
@@ -929,7 +1020,6 @@ pub const Window = struct {
             _ = rt.windows.swapRemove(i);
             break;
         };
-        w.root.device.ctx.device.deviceWaitIdle() catch {};
         w.root.teardown();
         for (w.drops.items) |p| rt.gpa.free(p);
         w.drops.deinit(rt.gpa);
@@ -957,21 +1047,16 @@ pub const Window = struct {
     /// Window management, for the app's own decorations (asked right after a
     /// press: the compositor ties a move or resize to it).
     pub fn beginMove(w: *Window) void {
-        if (w.pointerSeat()) |s| w.surface.move(s);
+        if (w.last_press) |s| w.surface.move(s);
     }
     pub fn beginResize(w: *Window, edge: platform.Edge) void {
-        if (w.pointerSeat()) |s| w.surface.resize(s, edge);
+        if (w.last_press) |s| w.surface.resize(s, edge);
     }
     pub fn setMaximized(w: *Window, on: bool) void {
         w.surface.setMaximized(on);
     }
     pub fn minimize(w: *Window) void {
         w.surface.minimize();
-    }
-
-    fn pointerSeat(w: *const Window) ?platform.Seat {
-        const p = w.rt.platform;
-        return if (p.seatCount() > 0) p.seatAt(0) else null;
     }
 };
 
@@ -1344,4 +1429,75 @@ test "one stream, two views: both draw every frame; slots outlive the slower vie
     try std.testing.expectEqual(@as(usize, 1), rt.streams.items.len); // b keeps it
     b.destroy();
     try std.testing.expectEqual(@as(usize, 0), rt.streams.items.len); // last view takes it
+}
+
+test "window move/resize go with the seat whose press reached the window, only while held" {
+    const gpa = std.testing.allocator;
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
+    defer rt.destroy();
+    var p: Probe = .{};
+    defer p.events.deinit(gpa);
+    const w = try Window.create(rt, "seat test", .{ .width = 200, .height = 100, .content = .{ .views = .{} } });
+    defer w.destroy();
+    _ = try w.root.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 200, .h = 100 }, .handler = p.handler() });
+    const h = rt.platform.headless;
+    const second = try h.addSeat();
+    rt.syncSeats();
+    const hw = w.surface.headless;
+    // No press yet: nothing to name.
+    w.beginMove();
+    try std.testing.expectEqual(@as(u32, 0), hw.moves);
+    // The second seat presses on the window.
+    try h.injectTo(second, .{ .focus = .{ .target = w.root, .keyboard = false, .entered = true } });
+    try h.injectTo(second, .{ .pointer_motion = .{ .target = w.root, .x = 10, .y = 10 } });
+    try h.injectTo(second, .{ .pointer_button = .{ .button = 272, .pressed = true } });
+    rt.routeInput();
+    w.beginMove();
+    try std.testing.expectEqual(@as(u32, 1), hw.moves);
+    try std.testing.expectEqual(second, hw.grab_seat.?);
+    w.beginResize(.bottom_right);
+    try std.testing.expectEqual(platform.Edge.bottom_right, hw.last_edge.?);
+    // Released: the grab is over.
+    try h.injectTo(second, .{ .pointer_button = .{ .button = 272, .pressed = false } });
+    rt.routeInput();
+    w.beginMove();
+    try std.testing.expectEqual(@as(u32, 1), hw.moves);
+}
+
+test "layer content transitions: views -> solid -> views -> solid, then removal" {
+    const gpa = std.testing.allocator;
+    const rt = try Runtime.create(gpa, .{ .headless = .{} });
+    defer rt.destroy();
+    var p: Probe = .{};
+    defer p.events.deinit(gpa);
+    const w = try Window.create(rt, "content test", .{ .width = 200, .height = 100, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
+    defer w.destroy();
+    const l = try w.root.addChild(.{ .width = 100, .height = 50, .content = .{ .views = .{} } });
+    _ = try l.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 100, .h = 50 }, .handler = p.handler() });
+    const Frames = struct {
+        fn f(x: struct { *Probe, u32 }) bool {
+            return x[0].frames >= x[1];
+        }
+    };
+    try rt.pumpUntil(@as(struct { *Probe, u32 }, .{ &p, 3 }), Frames.f);
+    const hs = l.surface.headless;
+    l.setColor(.{ 1, 0, 0, 1 });
+    try std.testing.expect(l.swapchain == null); // retired, not unmapped
+    try rt.tick();
+    try std.testing.expect(hs.content == .solid and l.mapped);
+    l.setContent(.{ .views = .{} });
+    const before = p.frames;
+    try rt.pumpUntil(@as(struct { *Probe, u32 }, .{ &p, before + 2 }), Frames.f);
+    try std.testing.expect(hs.content == .image);
+    l.setColor(.{ 0, 1, 0, 1 });
+    try rt.tick();
+    try std.testing.expect(hs.content == .solid);
+    l.destroy();
+    // Everything it had goes once the GPU and the platform let go.
+    const Clean = struct {
+        fn f(r: *Runtime) bool {
+            return r.orphans.items.len == 0;
+        }
+    };
+    try rt.pumpUntil(rt, Clean.f);
 }

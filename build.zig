@@ -97,7 +97,7 @@ const libs = [_]Lib{
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
     .{ .name = "scene", .deps = &.{ "flex", "gpu", "geom" } },
     // L4 — runtime: orchestrates everything
-    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "platform", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" } },
+    .{ .name = "runtime", .deps = &.{ "sys", "gpu", "platform", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft", "dbus", "portal", "store" } },
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
     // L6 — an app's window with panels, interface, toasts, drops (apps wire it).
     .{ .name = "shell", .deps = &.{ "runtime", "ui" } },
