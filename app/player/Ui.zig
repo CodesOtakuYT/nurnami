@@ -14,6 +14,7 @@ const media = rtm.media;
 const vk = gpu.vk;
 const lui = @import("ui");
 const icons = @import("icons");
+const annotate = @import("runtime").annotate;
 const App = @import("App.zig");
 const Debug = @import("Debug.zig");
 const Ui = lui.Ui;
@@ -64,6 +65,10 @@ pub fn input(ctx: *anyopaque, e: scene.Event) void {
             a.ui_state.poke();
         },
         .pointer_leave => a.ui.feed(.leave),
+        .pen => |p| {
+            a.ui.feed(.{ .pen = .{ .pos = .{ p.tx, p.ty }, .pressure = p.pressure, .tilt = p.tilt, .down = p.down, .near = p.near, .eraser = p.eraser, .buttons = p.buttons } });
+            a.ui_state.poke();
+        },
         .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed } }),
         .pointer_axis => |ax| if (ax.axis == 0) a.ui.feed(.{ .scroll = ax.value }),
         .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat } }),
@@ -81,6 +86,7 @@ pub fn update(a: *App) void {
         .grab => .grab,
         .grabbing => .grabbing,
         .ew_resize => .ew_resize,
+        .crosshair => .crosshair,
     };
     if (controlsShown(a)) a.rt.loop.wakeAt(a.ui_state.osd_until);
     if (a.ui.animating) a.rt.loop.wakeAt(sys.time.monotonicNs());
@@ -110,6 +116,8 @@ fn content(u: *Ui, a: *App) void {
     for (u.keys()) |k| if (keymap(k.keysym, k.repeat)) |act| a.act(act);
 
     subtitles(u, a, fade);
+    drawingLayer(u, a);
+    if (a.draw.on) drawToolbar(u, a);
     loading(u, a);
     if (fade > 0.01) {
         title(u, a, fade);
@@ -267,6 +275,82 @@ fn subtitles(u: *Ui, a: *App, fade: f32) void {
     _ = u.text(M.init().fillWidth(0.8), line, .{ .size = 26, .wrap = true, .align_lines = .center, .outline = .{ 0, 0, 0, 0.85 } });
 }
 
+/// Drawings on the picture: what this frame shows (lib/annotate's scene in a vector
+/// picture over the letterboxed video) and, in draw mode, an ink surface there —
+/// pen pressure from a tablet, the eraser end erases.
+fn drawingLayer(u: *Ui, a: *App) void {
+    const pl = a.player.view.placement() orelse return;
+    const shown = if (a.drawing_scene) |s| s.shapes.items.len > 0 else false;
+    if (!shown and !a.draw.on) return;
+    const r = pl.rect;
+    const area = u.box(M.init().fillMaxSize(), .{});
+    defer area.end();
+    const over = M.init().size(r[2], r[3]).offsetBy(r[0], r[1]).floatingOver();
+    if (shown) _ = u.vector(over, &a.drawing, .{});
+    if (!a.draw.on) return;
+    const ink = w.ink(u, over);
+    const t = a.frameTime();
+    if (ink.eraser) {
+        const aspect = r[2] / @max(1, r[3]);
+        for (ink.points) |p| _ = a.annotations.eraseNear(t, p.at, a.draw.width * 2, aspect);
+        return;
+    }
+    if (ink.began) {
+        const span = a.strokeSpan();
+        a.annotations.begin(span[0], span[1], .{ .color = App.brush_colors[a.draw.color], .width = a.draw.width });
+    }
+    var buf: [256]annotate.Point = undefined;
+    const n = @min(buf.len, ink.points.len);
+    for (ink.points[0..n], buf[0..n]) |p, *q| q.* = .{ .at = p.at, .pressure = p.pressure };
+    a.annotations.add(buf[0..n]) catch {};
+    if (ink.ended) a.annotations.end() catch {};
+}
+
+/// Draw mode's tools: brush colors, width, how many frames a stroke stays, undo /
+/// redo / clear this frame, export, leave.
+fn drawToolbar(u: *Ui, a: *App) void {
+    const dock = u.box(M.init().fillMaxSize().padding(.{ .top = 70 }), .{ .content_align = .{ .center, .start } });
+    defer dock.end();
+    const bar = u.row(M.init().background(u.theme.colors.surface).rounded(12).padding(.xy(10, 6)).shadow(8), .{ .spacing = 10 });
+    defer bar.end();
+    _ = u.icon(.{}, icons.@"pen-line", 18, u.theme.colors.primary);
+    for (App.brush_colors, 0..) |col, i| {
+        u.key(i + 1);
+        const on = a.draw.color == i;
+        const sw = u.box(M.init().size(24, 24).circle().clickable().bordered(if (on) 2 else 0, u.theme.colors.on_surface), .{ .content_align = .{ .center, .center } });
+        u.spacer(M.init().size(if (on) 14 else 18, if (on) 14 else 18).circle().background(col));
+        if (sw.interaction.clicked) a.act(.{ .set_brush_color = @intCast(i) });
+        sw.end();
+    }
+    {
+        const wcol = u.row(.{}, .{ .spacing = 6 });
+        defer wcol.end();
+        _ = u.icon(.{}, icons.brush, 16, u.theme.colors.on_surface_dim);
+        const frac = (a.draw.width - 0.002) / (0.05 - 0.002);
+        if (w.slider(u, M.init().width(90), frac, .{}).dragged) |f| a.act(.{ .set_brush_width = 0.002 + f * (0.05 - 0.002) });
+    }
+    {
+        const hrow = u.row(.{}, .{ .spacing = 4 });
+        defer hrow.end();
+        _ = u.icon(.{}, icons.layers, 16, u.theme.colors.on_surface_dim);
+        for (App.holds, 0..) |h, i| {
+            u.key(i + 100);
+            const on = a.draw.hold == h;
+            const lab = std.fmt.allocPrint(u.frameAllocator(), "{d}f", .{h}) catch "";
+            if (w.chip(u, lab, if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.08 }, if (on) u.theme.colors.on_primary else u.theme.colors.on_surface_dim, M.init().clickable()).clicked) a.act(.{ .set_hold = h });
+        }
+    }
+    if (w.iconButton(u, icons.undo, .{ .size = 34, .icon_size = 18, .tooltip = "Undo (Z)" }).clicked) a.act(.undo_drawing);
+    if (w.iconButton(u, icons.redo, .{ .size = 34, .icon_size = 18, .tooltip = "Redo (Y)" }).clicked) a.act(.redo_drawing);
+    if (w.iconButton(u, icons.eraser, .{ .size = 34, .icon_size = 18, .tooltip = "Clear this frame (Delete)" }).clicked) a.act(.clear_frame_drawing);
+    if (a.export_job) |j| {
+        _ = u.icon(.{}, icons.hourglass, 18, u.theme.colors.primary);
+        w.meter(u, M.init().size(70, 6), j.progress(), u.theme.colors.primary, .{ 1, 1, 1, 0.15 });
+        u.animating = true; // keep the progress moving
+    } else if (w.iconButton(u, icons.@"file-video", .{ .size = 34, .icon_size = 18, .tooltip = "Export video with drawings (X)" }).clicked) a.act(.export_drawings);
+    if (w.iconButton(u, icons.x, .{ .size = 34, .icon_size = 18, .tooltip = "Leave drawing (E)" }).clicked) a.act(.toggle_draw);
+}
+
 /// A spinner in the middle while a seek is landing (after 150 ms: quick seeks don't
 /// flash it).
 fn loading(u: *Ui, a: *App) void {
@@ -380,6 +464,11 @@ pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
         'd' => if (repeat) null else .debug_page,
         'g' => if (repeat) null else .capture_frame,
         0xff1b => .exit_fullscreen, // Esc (closes a menu first, see App.act)
+        'e' => if (repeat) null else .toggle_draw,
+        'z' => .undo_drawing,
+        'y' => .redo_drawing,
+        0xffff => if (repeat) null else .clear_frame_drawing, // Delete
+        'x' => if (repeat) null else .export_drawings,
         'q' => .quit,
         else => null,
     };

@@ -130,6 +130,16 @@ pub fn syncStats(v: *const Video) ?struct { mean_ns: i64, worst_ns: i64, samples
     return .{ .mean_ns = @divTrunc(sum, @as(i64, @intCast(n))), .worst_ns = worst, .samples = n };
 }
 
+/// Where the picture is, in the window's logical units (its letterboxed
+/// rect once the stream's size is known), and the stream's frame size in pixels.
+pub fn placement(v: *const Video) ?struct { rect: [4]f32, frame: [2]u32 } {
+    const e = v.stream.extent orelse return null;
+    const n = v.letterbox orelse return null;
+    if (!v.aspect_set) return null;
+    const r = n.absolute(); // the window's layout root = the window's logical space
+    return .{ .rect = .{ r.x, r.y, r.w, r.h }, .frame = .{ e.width, e.height } };
+}
+
 /// Per tick (from the stream): once the stream's size is known, the letterbox
 /// takes its aspect ratio (the parent's layout does the rest).
 pub fn update(v: *Video) void {

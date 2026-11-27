@@ -19,7 +19,8 @@ const fonts = @import("test_fonts");
 const icons = @import("icons");
 const Ui = @import("Ui.zig");
 const lui = @import("ui");
-const vector = @import("vector");
+const vector = rtm.vector;
+const annotate = rtm.annotate;
 const Debug = @import("Debug.zig");
 const Resume = @import("Resume.zig");
 const log = std.log.scoped(.play);
@@ -69,7 +70,36 @@ pub const Action = union(enum) {
     debug_page,
     /// Record every command of the next frame (debug overlay, frame page).
     capture_frame,
+    /// Drawing on frames (lib/annotate): mode, history, brush, export.
+    toggle_draw,
+    undo_drawing,
+    redo_drawing,
+    clear_frame_drawing,
+    set_brush_color: u8,
+    set_brush_width: f32,
+    /// Frames a new stroke stays on (from the current one).
+    set_hold: u32,
+    export_drawings,
     quit,
+};
+
+/// Brush colors (sRGB), in the draw toolbar's order.
+pub const brush_colors = [_][4]f32{
+    .{ 0.95, 0.25, 0.25, 1 },
+    .{ 0.98, 0.56, 0.12, 1 },
+    .{ 0.98, 0.9, 0.3, 1 },
+    .{ 0.3, 0.85, 0.45, 1 },
+    .{ 0.3, 0.6, 1, 1 },
+    .{ 1, 1, 1, 1 },
+};
+pub const holds = [_]u32{ 1, 5, 15, 60 };
+
+pub const Draw = struct {
+    on: bool = false,
+    color: u8 = 0,
+    /// Fraction of the frame height at full pressure.
+    width: f32 = 0.008,
+    hold: u32 = 1,
 };
 
 rt: *rtm.Runtime,
@@ -114,6 +144,14 @@ ui_state: Ui.State = .{},
 /// Vector graphics: the renderer and the pictures the interface shows.
 vectors: vector.Renderer,
 spinner: vector.Picture,
+/// Drawings on the current file's frames, what's shown of them on this frame
+/// (rebuilt when they, the frame or its size change), the draw mode, an export.
+annotations: annotate.Annotations,
+drawing: vector.Picture,
+drawing_scene: ?vector.Scene = null,
+drawing_key: u64 = 0,
+draw: Draw = .{},
+export_job: ?*annotate.ExportJob = null,
 quit: bool = false,
 
 // layout (owned; freed after the layers)
@@ -145,6 +183,8 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
         .ui = lui.Ui.init(gpa, lui.Theme.dark(fonts.inter_regular)),
         .vectors = try vector.Renderer.init(&dev.ctx),
         .spinner = try vector.Picture.init(gpa, @embedFile("assets/spinner.json"), .lottie),
+        .annotations = annotate.Annotations.init(gpa),
+        .drawing = vector.Picture.initScene(gpa, .{ 1, 1 }),
         .atlas = try text.Atlas.init(gpa),
         .quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
         .sub_file = o.subtitles,
@@ -181,6 +221,10 @@ pub fn deinit(a: *App) void {
     a.ui.releasePictures(&a.dev.ctx, &a.dev.heap);
     a.ui.deinit();
     a.spinner.deinit(&a.dev.ctx, &a.dev.heap);
+    if (a.export_job) |j| _ = j.join() catch {};
+    a.drawing.deinit(&a.dev.ctx, &a.dev.heap);
+    if (a.drawing_scene) |*s| s.deinit();
+    a.annotations.deinit();
     a.vectors.deinit(&a.dev.ctx);
     for (a.playlist.items) |p| gpa.free(p);
     a.playlist.deinit(gpa);
@@ -255,6 +299,9 @@ fn play(a: *App, i: usize) !void {
     a.player.destroy();
     a.index = i;
     a.player = try a.openPlayer(a.playlist.items[i]);
+    // Drawings belong to their file.
+    a.annotations.deinit();
+    a.annotations = annotate.Annotations.init(a.rt.gpa);
     try a.player.setSpeed(speed);
     a.menu = null;
 }
@@ -425,8 +472,80 @@ fn actOrFail(a: *App, action: Action) !void {
             a.capture = .requested;
             a.page = .frame;
         },
+        .toggle_draw => {
+            a.draw.on = !a.draw.on;
+            if (a.draw.on and !p.paused()) a.act(.toggle_pause);
+            a.say(if (a.draw.on) icons.@"pen-line" else icons.@"pen-off", "{s}", .{if (a.draw.on) "Drawing: pen or mouse on the picture" else "Drawing off"});
+        },
+        .undo_drawing => if (try a.annotations.undo()) a.say(icons.undo, "Undone", .{}) else a.say(icons.undo, "Nothing to undo", .{}),
+        .redo_drawing => if (try a.annotations.redo()) a.say(icons.redo, "Redone", .{}) else a.say(icons.redo, "Nothing to redo", .{}),
+        .clear_frame_drawing => {
+            const n = a.annotations.clearAt(a.frameTime());
+            a.say(icons.eraser, "Cleared {d} stroke{s}", .{ n, if (n == 1) "" else "s" });
+        },
+        .set_brush_color => |i| a.draw.color = @min(i, brush_colors.len - 1),
+        .set_brush_width => |wd| a.draw.width = std.math.clamp(wd, 0.002, 0.05),
+        .set_hold => |h| a.draw.hold = @max(1, h),
+        .export_drawings => try a.startExport(),
         .quit => a.quit = true,
     }
+}
+
+/// The presentation time of the frame on screen (strokes are keyed to it).
+pub fn frameTime(a: *App) i64 {
+    return a.player.view.last_drawn orelse a.player.position();
+}
+
+/// A frame's duration (ns), from the stream rate.
+pub fn frameNs(a: *App) i64 {
+    const f = a.player.view.queue.fps_ns;
+    return if (f > 0) f else std.time.ns_per_s / 30;
+}
+
+/// The span a stroke drawn now covers: this frame and the next `hold − 1`
+/// (half-frame margins absorb timestamp rounding).
+pub fn strokeSpan(a: *App) [2]i64 {
+    const t = a.frameTime();
+    const f = a.frameNs();
+    return .{ t - @divTrunc(f, 2), t + @as(i64, a.draw.hold) * f - @divTrunc(f, 2) };
+}
+
+/// Export the file with the drawings burned in → ~/Videos/nurnami/<name>-drawn.mkv
+/// (on its own thread; only the GOPs holding drawings are re-encoded).
+fn startExport(a: *App) !void {
+    if (a.export_job != null) return a.say(icons.hourglass, "Already exporting", .{});
+    if (a.annotations.strokes.items.len == 0) return a.say(icons.@"circle-alert", "Nothing drawn yet", .{});
+    const gpa = a.rt.gpa;
+    const dir = try std.fs.path.join(gpa, &.{ a.home, "Videos", "nurnami" });
+    defer gpa.free(dir);
+    std.Io.Dir.cwd().createDirPath(a.io, dir) catch {};
+    const out = try std.fmt.allocPrint(gpa, "{s}/{s}-drawn.mkv", .{ dir, std.fs.path.stem(a.player.path) });
+    defer gpa.free(out);
+    a.export_job = try annotate.ExportJob.start(gpa, &a.dev.ctx, &a.dev.heap, &a.annotations, a.player.path, out);
+    a.say(icons.@"file-video", "Exporting {s}…", .{std.fs.path.basename(out)});
+}
+
+/// Per frame: an export that finished, and the drawing shown on this frame.
+fn updateDrawing(a: *App) void {
+    if (a.export_job) |j| if (j.done()) {
+        a.export_job = null;
+        if (j.join()) |st| {
+            a.say(icons.@"circle-check", "Exported · {d} of {d} GOPs re-encoded, the rest copied", .{ st.reencoded_gops, st.gops });
+        } else |e| a.say(icons.@"circle-alert", "Export failed: {t}", .{e});
+    };
+    const pl = a.player.view.placement() orelse return;
+    const t = a.frameTime();
+    const size: [2]f32 = .{ @floatFromInt(pl.frame[0]), @floatFromInt(pl.frame[1]) };
+    var h = std.hash.Wyhash.init(0);
+    h.update(std.mem.asBytes(&a.annotations.version));
+    h.update(std.mem.asBytes(&t));
+    h.update(std.mem.asBytes(&size));
+    const key = h.final();
+    if (key == a.drawing_key) return;
+    a.drawing_key = key;
+    if (a.drawing_scene) |*s| s.deinit();
+    a.drawing_scene = a.annotations.sceneAt(a.rt.gpa, t, size) catch null;
+    a.drawing.setScene(if (a.drawing_scene) |*s| s else null, key, size);
 }
 
 /// The frame on screen → ~/Pictures/nurnami/<file>-<m>m<ss>s.png (lossless; 16-bit
@@ -455,6 +574,7 @@ pub fn update(a: *App) !void {
     if (a.player.finished()) {
         if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1);
     }
+    a.updateDrawing();
     Ui.update(a);
     if (a.page != .hidden) a.dbg.sample(a.player);
     // A capture covers one displayed frame: from the request until a submission

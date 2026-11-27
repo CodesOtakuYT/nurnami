@@ -157,6 +157,21 @@ pub const Annotations = struct {
         return sc;
     }
 
+    /// A copy of the committed strokes (for an export running on another thread).
+    pub fn clone(a: *const Annotations, gpa: std.mem.Allocator) !Annotations {
+        var b = Annotations.init(gpa);
+        errdefer b.deinit();
+        for (a.strokes.items) |st| {
+            var copy = st;
+            copy.points = try gpa.dupe(Point, st.points);
+            b.strokes.append(gpa, copy) catch |e| {
+                gpa.free(copy.points);
+                return e;
+            };
+        }
+        return b;
+    }
+
     fn clearUndone(a: *Annotations) void {
         for (a.undone.items) |s| a.gpa.free(s.points);
         a.undone.clearRetainingCapacity();
@@ -222,6 +237,74 @@ pub fn exportVideo(gpa: std.mem.Allocator, dev: *media.Device, heap: *gpu.Heap, 
     var e: Exporter = .{ .gpa = gpa, .ctx = dev.ctx, .renderer = renderer, .annotations = a };
     return media.smart_render.smartRender(gpa, dev, heap, in, out, .{ .overlay = e.overlay(), .progress = progress });
 }
+
+/// An export on its own thread, from a snapshot of the annotations: its own
+/// FFmpeg device, vector renderer and recorders (the device's queues are
+/// internally synchronized; the heap is locked). Poll `progress` / `done`; `join`
+/// collects the result.
+pub const ExportJob = struct {
+    gpa: std.mem.Allocator,
+    ctx: *const gpu.Context,
+    heap: *gpu.Heap,
+    snapshot: Annotations,
+    in: []u8,
+    out: []u8,
+    thread: std.Thread = undefined,
+    /// Video packets handled / total.
+    handled: std.atomic.Value(u64) = .init(0),
+    total: std.atomic.Value(u64) = .init(0),
+    finished: std.atomic.Value(bool) = .init(false),
+    result: anyerror!media.smart_render.Stats = error.NotFinished,
+
+    pub fn start(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, a: *const Annotations, in: []const u8, out: []const u8) !*ExportJob {
+        const j = try gpa.create(ExportJob);
+        errdefer gpa.destroy(j);
+        j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .snapshot = try a.clone(gpa), .in = try gpa.dupe(u8, in), .out = try gpa.dupe(u8, out) };
+        j.thread = try std.Thread.spawn(.{}, run, .{j});
+        return j;
+    }
+
+    /// 0 … 1.
+    pub fn progress(j: *const ExportJob) f32 {
+        const t = j.total.load(.acquire);
+        return if (t == 0) 0 else @as(f32, @floatFromInt(j.handled.load(.acquire))) / @as(f32, @floatFromInt(t));
+    }
+
+    pub fn done(j: *const ExportJob) bool {
+        return j.finished.load(.acquire);
+    }
+
+    /// Wait for it, free it; its result.
+    pub fn join(j: *ExportJob) anyerror!media.smart_render.Stats {
+        j.thread.join();
+        const r = j.result;
+        j.snapshot.deinit();
+        j.gpa.free(j.in);
+        j.gpa.free(j.out);
+        j.gpa.destroy(j);
+        return r;
+    }
+
+    fn run(j: *ExportJob) void {
+        j.result = j.work();
+        j.finished.store(true, .release);
+    }
+
+    fn work(j: *ExportJob) !media.smart_render.Stats {
+        var dev = try media.Device.init(j.ctx);
+        defer dev.deinit();
+        var rd = try vector.Renderer.init(j.ctx);
+        defer rd.deinit(j.ctx);
+        const P = struct {
+            fn f(ctx: *anyopaque, done_: u64, total: u64) void {
+                const job: *ExportJob = @ptrCast(@alignCast(ctx));
+                job.total.store(total, .release);
+                job.handled.store(done_, .release);
+            }
+        };
+        return exportVideo(j.gpa, &dev, j.heap, &rd, &j.snapshot, j.in, j.out, .{ .ctx = j, .f = P.f });
+    }
+};
 
 test "strokes: per-frame spans, undo/redo, clear, erase" {
     const gpa = std.testing.allocator;

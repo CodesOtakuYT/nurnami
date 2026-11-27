@@ -186,7 +186,7 @@ pub const InkResult = struct {
 /// frame) or the mouse (one sample per frame at pressure 1). Owns no strokes: the
 /// caller accumulates `points` between `began` and `ended`.
 pub fn ink(u: *Ui, m: Modifier) InkResult {
-    const s = u.box(m.clickable().cursor(.crosshair), .{});
+    const s = u.box(m.clickable().withCursor(.crosshair), .{});
     defer s.end();
     const it = s.interaction;
     var r: InkResult = .{ .began = it.began, .ended = it.released, .rect = it.rect, .hovered = it.hovered };
