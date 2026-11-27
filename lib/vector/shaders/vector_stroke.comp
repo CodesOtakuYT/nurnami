@@ -1,0 +1,258 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "vector_common.glsl"
+// Stroke expansion: per stroked shape, its stroke outline in pixel space
+// (segs[out_start …], ShapeOut.out_count), filled nonzero by the raster with the
+// same exact area coverage as fills. One closed outline per continuous run of kept
+// stroke (Levien & Uguray, "GPU-friendly Stroke Expansion"): forward along the left
+// offset, around the end cap, back along the right offset, around the start cap.
+// At a joined vertex the outer side takes the join (bevel; miter to the tip within
+// the limit; round arc; curve interiors: bevel) and the inner side passes through
+// the vertex. Each outer boundary is traversed once — no overlapping pieces summed
+// at the edge. Runs break at dash/trim interval ends and open-subpath ends (caps);
+// a closed subpath's run starts deferred and joins its last segment to its first.
+layout(local_size_x = 64) in;
+
+uint out_start, out_cap, out_n;
+
+const uint no_edge = 0xffffffffu;
+
+// Append edge a→b; its index (no_edge if dropped: zero length, or out of room).
+uint emitIdx(vec2 a, vec2 b) {
+    if (out_n >= out_cap || distance(a, b) <= 1e-6) return no_edge;
+    p.segs.s[out_start + out_n] = vec4(a, b);
+    return out_n++;
+}
+void emit(vec2 a, vec2 b) { emitIdx(a, b); }
+
+// Arc around c from offset a, rotating by `sweep` radians (sign = direction), as
+// edges; returns the end point. `steps_pi`: segments per half turn.
+vec2 arc(vec2 c, vec2 a, float sweep, uint steps_pi, vec2 from) {
+    uint n = max(1u, uint(ceil(float(steps_pi) * abs(sweep) / 3.14159265)));
+    vec2 prev = from;
+    for (uint i = 1u; i <= n; i++) {
+        float t = sweep * float(i) / float(n);
+        vec2 q = c + vec2(a.x * cos(t) - a.y * sin(t), a.x * sin(t) + a.y * cos(t));
+        emit(prev, q);
+        prev = q;
+    }
+    return prev;
+}
+
+float cross2(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
+
+// The outer edge of a join from offset po (previous side) to co (current side).
+void joinOuter(vec2 v, vec2 po, vec2 co, float hw, uint join, float miter_limit, bool smooth_, uint steps_pi) {
+    if (!smooth_ && join == 1u) {
+        float ang = acos(clamp(dot(po, co) / (hw * hw), -1.0, 1.0));
+        arc(v, po, cross2(po, co) >= 0.0 ? ang : -ang, steps_pi, v + po);
+        return;
+    }
+    if (!smooth_ && join == 0u) {
+        float den = hw * hw + dot(po, co);
+        if (den > 1e-9) {
+            vec2 m = (po + co) * (hw * hw / den);
+            if (length(m) <= miter_limit * hw) {
+                emit(v + po, v + m);
+                emit(v + m, v + co);
+                return;
+            }
+        }
+    }
+    emit(v + po, v + co); // bevel
+}
+
+// ── the outline state machine (one per shape thread) ──
+// closed: no run open.  open: a run whose sides reached `end_p` (direction end_u),
+// awaiting a join or an end cap.  A closed subpath's first piece starts "deferred"
+// (no start cap) and is joined when the run comes back around.
+bool open_run = false;
+vec2 end_p, end_u;
+float end_len;            // the open run's last piece length (inner-join intersection test)
+uint end_left, end_right; // its side edges (indices; their ends at the vertex get moved)
+bool deferred = false;
+vec2 def_p, def_u;
+float def_len;
+uint def_left, def_right;
+float hw_;
+uint cap_, join_, steps_;
+float miter_;
+
+void endCap(vec2 q, vec2 u) {
+    vec2 n = vec2(-u.y, u.x) * hw_;
+    if (cap_ == 1u) arc(q, n, cross2(n, u) >= 0.0 ? 3.14159265 : -3.14159265, steps_, q + n);
+    else if (cap_ == 2u) {
+        emit(q + n, q + n + u * hw_);
+        emit(q + n + u * hw_, q - n + u * hw_);
+        emit(q - n + u * hw_, q - n);
+    } else emit(q + n, q - n);
+}
+
+void startCap(vec2 q, vec2 u) {
+    vec2 n = vec2(-u.y, u.x) * hw_;
+    if (cap_ == 1u) arc(q, -n, cross2(n, u) >= 0.0 ? 3.14159265 : -3.14159265, steps_, q - n);
+    else if (cap_ == 2u) {
+        emit(q - n, q - n - u * hw_);
+        emit(q - n - u * hw_, q + n - u * hw_);
+        emit(q + n - u * hw_, q + n);
+    } else emit(q - n, q + n);
+}
+
+// Connect the run arriving at v (direction pd; its sides `pl`, `pr`, piece length
+// `plen`) to the one leaving it (cd; `cl`, `cr`, `clen`) — FreeType's stroker
+// (ThorVG's): the outer side takes the join geometry; the inner side moves both
+// borders to the intersection of the two inner offset lines when both pieces are
+// long enough (≥ hw·|tan θ/2|), else connects the offset points directly.
+void joinRun(vec2 v, vec2 pd, vec2 cd, bool smooth_, uint pl, uint pr, float plen, uint cl, uint cr, float clen) {
+    vec2 np = vec2(-pd.y, pd.x) * hw_, nc = vec2(-cd.y, cd.x) * hw_;
+    float turn = cross2(pd, cd);
+    if (abs(turn) < 1e-6 && dot(pd, cd) > 0.0) {
+        emit(v + np, v + nc);
+        emit(v - nc, v - np);
+        return;
+    }
+    bool left_outer = turn < 0.0;
+    float half_turn = 0.5 * atan(turn, dot(pd, cd));
+    float min_len = hw_ * abs(tan(half_turn));
+    // The inner side's offsets (prev, current) and the edges ending/starting there.
+    vec2 ip = left_outer ? -np : np, ic = left_outer ? -nc : nc;
+    uint prev_e = left_outer ? pr : pl, cur_e = left_outer ? cr : cl;
+    bool intersect = plen >= min_len && clen >= min_len && abs(half_turn) < 1.5 && prev_e != no_edge && cur_e != no_edge;
+    if (intersect) {
+        vec2 x = v + normalize(ip + ic) * (hw_ / cos(half_turn));
+        if (left_outer) {
+            // Right side runs backward: the current right edge ends at the vertex,
+            // the previous one starts there.
+            p.segs.s[out_start + cur_e].zw = x;
+            p.segs.s[out_start + prev_e].xy = x;
+        } else {
+            p.segs.s[out_start + prev_e].zw = x;
+            p.segs.s[out_start + cur_e].xy = x;
+        }
+    } else if (left_outer) emit(v - nc, v - np);
+    else emit(v + np, v + nc);
+    // Outer side.
+    if (left_outer) joinOuter(v, np, nc, hw_, smooth_ ? 2u : join_, miter_, false, steps_);
+    else joinOuter(v, -nc, -np, hw_, smooth_ ? 2u : join_, miter_, false, steps_);
+}
+
+void closeRun() {
+    if (open_run) endCap(end_p, end_u);
+    open_run = false;
+}
+
+void piece(vec4 sg, Meta mt, float r0, float r1) {
+    float len = length(sg.zw - sg.xy);
+    float at = mt.at;
+    float t0 = clamp((r0 - at) / max(len, 1e-6), 0.0, 1.0), t1 = clamp((r1 - at) / max(len, 1e-6), 0.0, 1.0);
+    if (t1 < t0) return;
+    vec2 p0 = mix(sg.xy, sg.zw, t0), p1 = mix(sg.xy, sg.zw, t1);
+    vec2 u = len > 1e-6 ? (sg.zw - sg.xy) / len : mt.prev_dir;
+    vec2 n = vec2(-u.y, u.x) * hw_;
+    float plen = distance(p0, p1);
+    bool from_start = r0 <= at + 1e-3;
+    bool to_end = r1 >= at + len - 1e-3;
+    bool joined = (mt.flags & seg_joined) != 0u && from_start;
+    bool smooth_ = (mt.flags & seg_smooth) != 0u;
+    // The sides first (a join may move their ends at the vertex).
+    uint l = emitIdx(p0 + n, p1 + n);
+    uint rr = emitIdx(p1 - n, p0 - n);
+    if (joined && (mt.flags & seg_closure_start) == 0u && open_run) {
+        joinRun(p0, end_u, u, smooth_, end_left, end_right, end_len, l, rr, plen);
+    } else {
+        closeRun();
+        if (joined && (mt.flags & seg_closure_start) != 0u) {
+            deferred = true; // joined when the run comes back around
+            def_p = p0;
+            def_u = u;
+            def_len = plen;
+            def_left = l;
+            def_right = rr;
+        } else startCap(p0, u);
+    }
+    open_run = true;
+    end_p = p1;
+    end_u = u;
+    end_len = plen;
+    end_left = l;
+    end_right = rr;
+    if (!to_end || (mt.flags & seg_cap_end) != 0u) closeRun();
+    else if ((mt.flags & seg_closes) != 0u) {
+        if (deferred) joinRun(def_p, end_u, def_u, false, end_left, end_right, end_len, def_left, def_right, def_len);
+        else endCap(end_p, end_u);
+        open_run = false;
+        deferred = false;
+    }
+}
+
+// Before a closed subpath starts over (or at the end): a deferred start never joined
+// (its last segment wasn't kept to the end) gets its start cap.
+void flushDeferred() {
+    if (deferred) startCap(def_p, def_u);
+    deferred = false;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n_shapes) return;
+    Shape s = p.shapes.s[i];
+    ShapeOut o = p.outs.s[i];
+    out_start = s.out_start;
+    out_cap = s.out_cap;
+    out_n = 0u;
+    float hw = o.stroke_half;
+    hw_ = hw;
+    cap_ = s.cap;
+    join_ = s.join;
+    miter_ = s.miter_limit;
+    if (s.stroke_paint != none && hw > 0.0) {
+        uint steps_pi = arcSegments(hw);
+        steps_ = steps_pi;
+        float px_per_unit = hw / max(0.5 * s.stroke_width, 1e-6);
+        bool trim = s.trim_begin > 0.0001 || s.trim_end < 0.9999;
+        float period = 0.0;
+        for (uint k = 0; k < s.dash_count; k++) period += p.dashes.d[s.dash_start + k];
+        period *= px_per_unit;
+        bool dashed = s.dash_count > 0u && period > 1e-3;
+        float off = s.dash_offset * px_per_unit;
+        for (uint k = 0; k < o.stroke_segs; k++) {
+            vec4 sg = p.segs.s[s.seg_start + k];
+            Meta mt = p.meta.m[s.seg_start + k];
+            if ((mt.flags & seg_closure_start) != 0u) {
+                closeRun();
+                flushDeferred();
+            }
+            float len = length(sg.zw - sg.xy), at = mt.at, total = mt.total;
+            float tb = s.trim_begin * total, te = s.trim_end * total;
+            for (int tr = 0; tr < 2; tr++) {
+                // Trim ranges: [b, e], or wrapping [b, total] then [0, e].
+                float lo, hi;
+                if (!trim) { if (tr == 1) break; lo = -1e30; hi = 1e30; }
+                else if (te >= tb) { if (tr == 1) break; lo = tb; hi = te; }
+                else { lo = tr == 0 ? tb : -1e30; hi = tr == 0 ? 1e30 : te; }
+                lo = max(lo, at);
+                hi = min(hi, at + len);
+                if (hi < lo || (hi == lo && len > 1e-6)) continue;
+                if (!dashed) {
+                    piece(sg, mt, lo, hi);
+                    continue;
+                }
+                float cycle = floor((lo + off) / period) * period - off;
+                for (int nc = 0; nc < 4096 && cycle < hi; nc++, cycle += period) {
+                    float x = cycle;
+                    for (uint d = 0; d < s.dash_count; d++) {
+                        float dl = p.dashes.d[s.dash_start + d] * px_per_unit;
+                        if (d % 2u == 0u) {
+                            float a0 = max(x, lo), a1 = min(x + dl, hi);
+                            if (a1 > a0 || (dl == 0.0 && x >= lo && x <= hi)) piece(sg, mt, a0, max(a1, a0));
+                        }
+                        x += dl;
+                    }
+                }
+            }
+        }
+    }
+    closeRun();
+    flushDeferred();
+    p.outs.s[i].out_count = out_n;
+}

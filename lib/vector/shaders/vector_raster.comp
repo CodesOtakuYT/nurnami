@@ -2,4 +2,253 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_descriptor_heap : require
 #extension GL_EXT_nonuniform_qualifier : require
-#include "vector_raster.glsl"
+#include "vector_common.glsl"
+#include "color.glsl" // API colors are SDR-encoded (pure 2.2, as everywhere: lib/gpu/color.zig)
+// Tiled raster: one workgroup per 16×16 tile. For each shape whose bbox touches
+// the tile (paint order), the workgroup streams its segments 256 at a time through
+// shared memory, one per thread, and keeps only what matters here:
+// segments crossing the tile's rows go into a local list; segments wholly left of
+// the tile become a per-row winding "backdrop" (fixed point); then each pixel
+// evaluates only the local list: exact signed-area coverage (nonzero / even-odd).
+// Fills use the flattened path; strokes their outline (vector_stroke.comp), nonzero.
+// Paints (solid / linear / radial) are composited "over" on sRGB-encoded values
+// as SVG/Lottie define, converted to linear premultiplied once at the end.
+// Every loop is bounded by real counts; barriers sit in uniform control flow.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(descriptor_heap) uniform writeonly image2D images[];
+
+const uint chunk = 256u;
+const float fixed_one = 65536.0;
+shared vec4 local_seg[chunk];
+shared uint n_local;
+shared int backdrop[16];
+
+// Antiderivative of g(u) = clamp(1 − u, 0, 1): the fraction of a pixel row lying
+// to the right of an edge at u (u = edge x − pixel left).
+float H(float u) { return u <= 0.0 ? u : (u < 1.0 ? u - 0.5 * u * u : 0.5); }
+
+// Signed area of pixel `px` (unit box) right of segment a→b: its winding
+// contribution — the y-extent inside the pixel times the average covered fraction.
+float area(vec2 a, vec2 b, vec2 px) {
+    float y0 = max(min(a.y, b.y), px.y), y1 = min(max(a.y, b.y), px.y + 1.0);
+    if (y1 <= y0) return 0.0;
+    float dir = b.y > a.y ? 1.0 : -1.0;
+    float inv = (b.x - a.x) / (b.y - a.y);
+    float xa = a.x + (y0 - a.y) * inv - px.x, xb = a.x + (y1 - a.y) * inv - px.x;
+    float lo = min(xa, xb), hi = max(xa, xb);
+    float avg = hi - lo < 1e-4 ? clamp(1.0 - 0.5 * (lo + hi), 0.0, 1.0) : (H(hi) - H(lo)) / (hi - lo);
+    return dir * (y1 - y0) * avg;
+}
+
+float spreadT(float t, uint spread) {
+    if (spread == 1u) { float m = mod(t, 2.0); return m > 1.0 ? 2.0 - m : m; }
+    if (spread == 2u) return fract(t);
+    return clamp(t, 0.0, 1.0);
+}
+
+// Paint at shape-space point `q` (straight sRGB).
+vec4 paint(uint idx, vec2 q) {
+    Paint pt = p.paints.p[idx];
+    if (pt.kind == 1u) return p.tint.a > 0.0 ? vec4(p.tint.rgb, p.tint.a * pt.color.a) : pt.color;
+    float det = pt.m0.x * pt.m1.y - pt.m1.x * pt.m0.y;
+    float id = abs(det) > 1e-12 ? 1.0 / det : 0.0;
+    vec2 r = q - pt.m2;
+    vec2 g = vec2(pt.m1.y * r.x - pt.m1.x * r.y, -pt.m0.y * r.x + pt.m0.x * r.y) * id;
+    float t;
+    if (pt.kind == 2u) {
+        vec2 a = pt.g0.xy, d = pt.g0.zw - pt.g0.xy;
+        t = dot(g - a, d) / max(dot(d, d), 1e-12);
+    } else {
+        t = length(g - pt.g0.xy) / max(pt.g0.z, 1e-6);
+    }
+    t = spreadT(t, pt.spread);
+    if (pt.stop_count == 0u) return vec4(0);
+    Stop prev = p.stops.s[pt.stop_start];
+    if (t <= prev.offset) return prev.color;
+    for (uint k = 1; k < pt.stop_count; k++) {
+        Stop s = p.stops.s[pt.stop_start + k];
+        if (t <= s.offset) return mix(prev.color, s.color, (t - prev.offset) / max(s.offset - prev.offset, 1e-6));
+        prev = s;
+    }
+    return prev.color;
+}
+
+// Premultiplied "over" on sRGB-encoded values.
+vec4 over(vec4 dst, vec4 srgb_straight, float cov) {
+    float a = srgb_straight.a * cov;
+    vec4 src = vec4(srgb_straight.rgb * a, a);
+    return src + dst * (1.0 - src.a);
+}
+
+// ── layers: masks and blend modes (premultiplied, sRGB-encoded like `over`) ──
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// Content × mask (ThorVG MaskMethod). The compositing methods (5–10) combine a
+// mask with the masks under it in ThorVG; applied to content they reduce to the
+// mask's alpha (add, intersect, lighten, darken) or its complement (subtract,
+// difference) — what they produce for a single mask.
+vec4 applyMask(vec4 content, vec4 mask, uint method) {
+    float m;
+    switch (method) {
+    case 1u: case 5u: case 7u: case 9u: case 10u: m = mask.a; break;
+    case 2u: case 6u: case 8u: m = 1.0 - mask.a; break;
+    case 3u: m = luma(mask.rgb); break;           // premultiplied: luma × alpha
+    case 4u: m = mask.a - luma(mask.rgb) + (1.0 - mask.a); break; // luma of the complement, over transparent = 1
+    default: m = 1.0;
+    }
+    return content * clamp(m, 0.0, 1.0);
+}
+
+float blendChannel(float s, float d, uint mode) {
+    switch (mode) {
+    case 1u: return s * d;                                                    // multiply
+    case 2u: return s + d - s * d;                                            // screen
+    case 3u: return d <= 0.5 ? 2.0 * s * d : 1.0 - 2.0 * (1.0 - s) * (1.0 - d); // overlay
+    case 4u: return min(s, d);                                                // darken
+    case 5u: return max(s, d);                                                // lighten
+    case 6u: return d <= 0.0 ? 0.0 : s >= 1.0 ? 1.0 : min(1.0, d / (1.0 - s)); // color dodge
+    case 7u: return d >= 1.0 ? 1.0 : s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - d) / s); // color burn
+    case 8u: return s <= 0.5 ? 2.0 * s * d : 1.0 - 2.0 * (1.0 - s) * (1.0 - d); // hard light
+    case 9u: {                                                                // soft light
+        float g = d <= 0.25 ? ((16.0 * d - 12.0) * d + 4.0) * d : sqrt(d);
+        return s <= 0.5 ? d - (1.0 - 2.0 * s) * d * (1.0 - d) : d + (2.0 * s - 1.0) * (g - d);
+    }
+    case 10u: return abs(s - d);                                              // difference
+    case 11u: return s + d - 2.0 * s * d;                                     // exclusion
+    case 16u: return min(s + d, 1.0);                                         // add
+    default: return s;
+    }
+}
+
+// Non-separable modes (W3C compositing: hue, saturation, color, luminosity).
+float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+vec3 clipColor(vec3 c) {
+    float l = lum(c), n = min(min(c.r, c.g), c.b), x = max(max(c.r, c.g), c.b);
+    if (n < 0.0) c = l + (c - l) * l / max(l - n, 1e-6);
+    if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 1e-6);
+    return c;
+}
+vec3 setLum(vec3 c, float l) { return clipColor(c + (l - lum(c))); }
+float sat(vec3 c) { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
+vec3 setSat(vec3 c, float s) {
+    float n = min(min(c.r, c.g), c.b), x = max(max(c.r, c.g), c.b);
+    return x > n ? (c - n) * s / (x - n) : vec3(0);
+}
+
+vec3 blendColor(vec3 s, vec3 d, uint mode) {
+    switch (mode) {
+    case 12u: return setLum(setSat(s, sat(d)), lum(d)); // hue
+    case 13u: return setLum(setSat(d, sat(s)), lum(d)); // saturation
+    case 14u: return setLum(s, lum(d));                 // color
+    case 15u: return setLum(d, lum(s));                 // luminosity
+    default: return vec3(blendChannel(s.r, d.r, mode), blendChannel(s.g, d.g, mode), blendChannel(s.b, d.b, mode));
+    }
+}
+
+// Composite a layer (premultiplied) onto what's below with a blend mode:
+// result = (1 − αs)·D + (1 − αd)·S + αs·αd·B(Cs, Cd).
+vec4 blendLayer(vec4 dst, vec4 src, uint mode) {
+    if (mode == 0u || src.a <= 0.0) return src + dst * (1.0 - src.a);
+    if (dst.a <= 0.0) return src;
+    vec3 cs = src.rgb / src.a, cd = dst.rgb / dst.a;
+    vec3 b = blendColor(cs, cd, mode);
+    return vec4((1.0 - src.a) * dst.rgb + (1.0 - dst.a) * src.rgb + src.a * dst.a * b, src.a + dst.a * (1.0 - src.a));
+}
+
+// Coverage at this thread's pixel of the closed edge set segs[start, start+count)
+// under `rule` (0 nonzero, 1 even-odd). Called in uniform control flow.
+float coverage(uint start, uint count, uint rule, vec2 tile0, vec2 tile1, vec2 px, uint t, uint row) {
+    if (t < 16u) backdrop[t] = 0;
+    float w = 0.0;
+    for (uint base = 0; base < count; base += chunk) {
+        if (t == 0u) n_local = 0u;
+        barrier();
+        uint k = base + t;
+        if (k < count) {
+            vec4 sg = p.segs.s[start + k];
+            float ylo = min(sg.y, sg.w), yhi = max(sg.y, sg.w);
+            float xhi = max(sg.x, sg.z), xlo = min(sg.x, sg.z);
+            if (yhi > tile0.y && ylo < tile1.y && yhi > ylo && xlo < tile1.x) {
+                if (xhi <= tile0.x) {
+                    // Wholly left: full coverage for every pixel of the rows it spans.
+                    float dir = sg.w > sg.y ? 1.0 : -1.0;
+                    for (uint r = 0; r < 16u; r++) {
+                        float r0 = tile0.y + float(r);
+                        float ov = min(yhi, r0 + 1.0) - max(ylo, r0);
+                        if (ov > 0.0) atomicAdd(backdrop[r], int(round(dir * ov * fixed_one)));
+                    }
+                } else {
+                    uint slot = atomicAdd(n_local, 1u);
+                    local_seg[slot] = sg;
+                }
+            }
+        }
+        barrier();
+        uint n = n_local;
+        for (uint j = 0; j < n; j++) w += area(local_seg[j].xy, local_seg[j].zw, px);
+        barrier();
+    }
+    barrier();
+    w += float(backdrop[row]) / fixed_one;
+    barrier(); // backdrop reused by the next call
+    return rule == 1u ? 1.0 - abs(1.0 - mod(abs(w), 2.0)) : min(abs(w), 1.0);
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    vec2 tile0 = vec2(gl_WorkGroupID.xy * 16u);
+    vec2 tile1 = tile0 + 16.0;
+    uvec2 id = gl_GlobalInvocationID.xy;
+    bool inside = all(lessThan(id, p.size));
+    vec2 px = vec2(id);
+    vec2 c = px + 0.5;
+    uint row = gl_LocalInvocationID.y;
+    vec4 acc = vec4(0);
+    vec4 stack[max_depth];
+    uint depth = 0u;
+
+    // Paint order: shapes draw into `acc`; layers and masks push it (uniform per
+    // workgroup — every thread follows the same ops).
+    // Only the ops binned to this tile (vector_bin.comp), 32 at a time, in order.
+    uint tile_words = p.n_words + (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * p.n_words;
+    for (uint wi = 0; wi < p.n_words; wi++) {
+      uint bits = p.bins.w[wi] | p.bins.w[tile_words + wi];
+      while (bits != 0u) {
+        uint oi = wi * 32u + uint(findLSB(bits));
+        bits &= bits - 1u;
+        Op op = p.ops.o[oi];
+        if (op.kind == op_begin_layer || op.kind == op_begin_mask) {
+            stack[depth++] = acc;
+            acc = vec4(0);
+            continue;
+        }
+        if (op.kind == op_apply_mask) {
+            acc = applyMask(stack[--depth], acc, op.arg);
+            continue;
+        }
+        if (op.kind == op_end_layer) {
+            acc = blendLayer(stack[--depth], acc * op.opacity, op.arg);
+            continue;
+        }
+        uint i = op.arg;
+        ShapeOut o = p.outs.s[i];
+        // Uniform per workgroup: the shape's bbox against the tile.
+        if (o.bbox.z < tile0.x || o.bbox.w < tile0.y || o.bbox.x > tile1.x || o.bbox.y > tile1.y) continue;
+        Shape s = p.shapes.s[i];
+        vec2 q = apply(o.inv0, o.inv1, o.inv2, c);
+
+        if (s.fill_paint != none) {
+            float cov = coverage(s.seg_start, o.seg_count, s.fill_rule, tile0, tile1, px, t, row);
+            if (inside && cov > 0.0) acc = over(acc, paint(s.fill_paint, q), cov * s.opacity);
+        }
+        if (s.stroke_paint != none && o.out_count > 0u) {
+            float cov = coverage(s.out_start, o.out_count, 0u, tile0, tile1, px, t, row);
+            if (inside && cov > 0.0) acc = over(acc, paint(s.stroke_paint, q), cov * s.opacity);
+        }
+      }
+    }
+    if (!inside) return;
+    vec3 lin = acc.a > 0.0 ? to_linear(acc.rgb / acc.a, TF_GAMMA22, 0.0, 1.0) * acc.a : vec3(0);
+    imageStore(images[p.target], ivec2(id), vec4(lin, acc.a));
+}

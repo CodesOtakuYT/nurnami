@@ -20,6 +20,7 @@ struct Shape {
     float miter_limit;
     uint dash_start; uint dash_count;     // into Dashes (shape units), 0 = solid
     float dash_offset;
+    uint out_start; uint out_cap;         // stroke outline edges reserved in Segs (vector_stroke)
 };
 struct ShapeOut {
     vec4 bbox;                       // pixels: x0 y0 x1 y1
@@ -27,6 +28,7 @@ struct ShapeOut {
     float stroke_half;               // pixels
     uint seg_count;                  // segments flattened (from seg_start; adaptive)
     uint stroke_segs;                // leading segments the stroke follows
+    uint out_count;                  // stroke outline edges written (vector_stroke)
 };
 struct Curve { uint shape; uint kind; uint p; uint seg; };   // kind 1 line, 3 cubic
 struct Paint {
@@ -53,6 +55,8 @@ const uint seg_smooth = 1u;     // starts inside a curve (joined smoothly to the
 const uint seg_joined = 2u;     // has a previous segment at its start (a join)
 const uint seg_cap_start = 4u;  // starts an open subpath (a cap)
 const uint seg_cap_end = 8u;    // ends an open subpath (a cap)
+const uint seg_closure_start = 16u; // first segment of a closed subpath (joined to its last)
+const uint seg_closes = 32u;        // last segment of a closed subpath (its end joins the first)
 layout(buffer_reference, scalar) buffer SegMeta { Meta m[]; };
 layout(buffer_reference, scalar) readonly buffer Dashes { float d[]; };
 // Paint order: draw a shape (arg = shape) or a layer operation (tvg_glue.h).
@@ -83,8 +87,15 @@ const uint none = 0xffffffffu;
 // within `flatten_tolerance` px of the curve (Wang's formula: n = ⌈√(3·2/8 · M/tol)⌉,
 // M the larger second difference of the control points). vector_bounds sizes the
 // ranges with it and vector_flatten emits them: same inputs, same count.
-const float flatten_tolerance = 0.25;
-const uint max_cubic_segments = 64u; // = root.zig's reservation per cubic
+const float flatten_tolerance = 0.05; // px: ≤ ~13/255 of edge coverage
+const uint max_cubic_segments = 128u; // = root.zig's reservation per cubic
+// Segments per half turn for round joins/caps of half width hw (px): each chord
+// within `flatten_tolerance` of the arc. root.zig mirrors it for reservations.
+uint arcSegments(float hw) {
+    float x = clamp(1.0 - flatten_tolerance / max(hw, 1e-6), -1.0, 1.0);
+    return clamp(uint(ceil(3.14159265 / (2.0 * acos(x)))), 1u, 32u);
+}
+
 uint cubicSegments(vec2 a, vec2 b, vec2 c, vec2 d) {
     float m = max(length(a - 2.0 * b + c), length(b - 2.0 * c + d));
     return clamp(uint(ceil(sqrt(0.75 * m / flatten_tolerance))), 1u, max_cubic_segments);

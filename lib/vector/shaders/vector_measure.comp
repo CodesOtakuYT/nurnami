@@ -30,7 +30,8 @@ void main() {
             bool closed = k - sub_start > 1u && distance(first.xy, last.zw) < 1e-3;
             if (closed) {
                 p.meta.m[s.seg_start + sub_start].prev_dir = dirOf(last);
-                p.meta.m[s.seg_start + sub_start].flags |= seg_joined;
+                p.meta.m[s.seg_start + sub_start].flags |= seg_joined | seg_closure_start;
+                p.meta.m[s.seg_start + k - 1u].flags |= seg_closes;
             } else {
                 p.meta.m[s.seg_start + sub_start].flags |= seg_cap_start;
                 p.meta.m[s.seg_start + k - 1u].flags |= seg_cap_end;

@@ -101,8 +101,12 @@ pub const Shape = extern struct {
     dash_start: u32,
     dash_count: u32,
     dash_offset: f32,
+    /// Stroke outline edges (vector_stroke.comp) reserved in the segment buffer,
+    /// laid out per record.
+    out_start: u32,
+    out_cap: u32,
 };
-const ShapeOut = extern struct { bbox: [4]f32, inv: [6]f32, stroke_half: f32, seg_count: u32, stroke_segs: u32 };
+const ShapeOut = extern struct { bbox: [4]f32, inv: [6]f32, stroke_half: f32, seg_count: u32, stroke_segs: u32, out_count: u32 };
 pub const Curve = extern struct { shape: u32, kind: u32, p: u32, seg: u32 };
 pub const Paint = extern struct {
     kind: u32,
@@ -125,8 +129,8 @@ pub const max_depth = 8;
 pub const none: u32 = std.math.maxInt(u32);
 /// Adaptive flattening (vector_common.glsl: cubicSegments): the tolerance and the
 /// cap, mirrored here for the CPU's per-record reservation bound.
-pub const max_cubic_segments = 64;
-const flatten_tolerance = 0.25;
+pub const max_cubic_segments = 128;
+const flatten_tolerance = 0.05;
 
 /// One frame of a document, ready to upload.
 pub const Scene = struct {
@@ -142,10 +146,10 @@ pub const Scene = struct {
     /// space (0 for lines) — Wang's M before the transform (record bounds the
     /// GPU's segment count with it).
     curve_m: std.ArrayList(f32) = .empty,
+    /// Per curve: its control polygon's length in shape space (bounds the arc
+    /// length, for dash reservations).
+    curve_len: std.ArrayList(f32) = .empty,
     depth: u32 = 0,
-    /// Some stroke is dashed or trimmed: the raster variant with the arc-length
-    /// interval loops (the plain one skips them and their register cost).
-    intervals: bool = false,
 
     pub fn deinit(s: *Scene) void {
         s.shapes.deinit(s.gpa);
@@ -156,6 +160,7 @@ pub const Scene = struct {
         s.dashes.deinit(s.gpa);
         s.ops.deinit(s.gpa);
         s.curve_m.deinit(s.gpa);
+        s.curve_len.deinit(s.gpa);
     }
 
     fn addPaint(s: *Scene, p: c.nvv_paint, opacity_rgba: bool) !u32 {
@@ -257,9 +262,10 @@ pub const Scene = struct {
             .dash_start = @intCast(s.dashes.items.len),
             .dash_count = sh.n_dash,
             .dash_offset = sh.dash_offset,
+            .out_start = 0,
+            .out_cap = 0,
         });
         if (sh.n_dash > 0) try s.dashes.appendSlice(s.gpa, sh.dash[0..sh.n_dash]);
-        if (sh.stroke_width > 0 and (sh.n_dash > 0 or sh.trim_begin > 0.0001 or sh.trim_end < 0.9999)) s.intervals = true;
     }
 
     fn addCurve(s: *Scene, shape: u32, kind: u32, p: u32) !void {
@@ -274,6 +280,10 @@ pub const Scene = struct {
             }
         }
         try s.curve_m.append(s.gpa, m);
+        var len: f32 = 0;
+        const q = s.points.items[p..][0..if (kind == 3) 4 else 2];
+        for (q[0 .. q.len - 1], q[1..]) |a, b| len += @sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
+        try s.curve_len.append(s.gpa, len);
     }
 };
 
@@ -319,8 +329,8 @@ pub const Renderer = struct {
     bin: gpu.Shader.Ref,
     flatten: gpu.Shader.Ref,
     measure: gpu.Shader.Ref,
+    stroke: gpu.Shader.Ref,
     raster: gpu.Shader.Ref,
-    raster_intervals: gpu.Shader.Ref,
     /// GPU-only working memory of the passes (ShapeOut, segments, segment meta,
     /// tile bins), device local; grows to the largest scene recorded. An outgrown
     /// buffer goes to ctx.retire until its last submission completes.
@@ -335,8 +345,8 @@ pub const Renderer = struct {
             .bin = try gpu.Shader.create(ctx, spirv.@"vector_bin.comp"),
             .flatten = try gpu.Shader.create(ctx, spirv.@"vector_flatten.comp"),
             .measure = try gpu.Shader.create(ctx, spirv.@"vector_measure.comp"),
+            .stroke = try gpu.Shader.create(ctx, spirv.@"vector_stroke.comp"),
             .raster = try gpu.Shader.create(ctx, spirv.@"vector_raster.comp"),
-            .raster_intervals = try gpu.Shader.create(ctx, spirv.@"vector_raster_intervals.comp"),
         };
     }
 
@@ -347,8 +357,31 @@ pub const Renderer = struct {
         gpu.Shader.destroy(ctx, r.bin);
         gpu.Shader.destroy(ctx, r.flatten);
         gpu.Shader.destroy(ctx, r.measure);
+        gpu.Shader.destroy(ctx, r.stroke);
         gpu.Shader.destroy(ctx, r.raster);
-        gpu.Shader.destroy(ctx, r.raster_intervals);
+    }
+
+    /// Upper bound on the outline edges vector_stroke.comp writes for `sh`: per kept
+    /// piece a box (4 edges, a round cap's half turn each instead of 1) and a join
+    /// (≤ a half turn + 2); pieces: every stroke segment, twice when a trim wraps,
+    /// plus every dash that can start along the (bounded) length.
+    fn strokeOutlineBound(s: *const Scene, sh: Shape, view: View, stroke_segs: u64, len_px: f32) u64 {
+        const det = (sh.m[0] * view.scale[0]) * (sh.m[3] * view.scale[1]) - (sh.m[2] * view.scale[0]) * (sh.m[1] * view.scale[1]);
+        const hw = 0.5 * sh.stroke_width * @sqrt(@abs(det));
+        if (hw <= 0) return 0;
+        const x = std.math.clamp(1.0 - flatten_tolerance / @max(hw, 1e-6), -1.0, 1.0);
+        const r: u64 = @min(32, @as(u64, @intFromFloat(@ceil(std.math.pi / (2.0 * std.math.acos(x)))))) + 1;
+        const per_piece = 6 + 3 * r;
+        var pieces = stroke_segs * 2;
+        if (sh.dash_count > 0) {
+            var period: f32 = 0;
+            for (s.dashes.items[sh.dash_start..][0..sh.dash_count]) |d| period += d;
+            period *= hw / @max(0.5 * sh.stroke_width, 1e-6);
+            const on: u64 = (sh.dash_count + 1) / 2;
+            const cycles: u64 = if (period > 1e-3) @intFromFloat(@min(1e7, @ceil(len_px / period))) else 0;
+            pieces += 2 * on * (cycles + 2 * stroke_segs);
+        }
+        return pieces * per_piece;
     }
 
     /// The scratch buffer's address, at least `need` bytes, ready for this
@@ -411,13 +444,27 @@ pub const Renderer = struct {
             const a = [4]f32{ sh.m[0] * view.scale[0], sh.m[1] * view.scale[1], sh.m[2] * view.scale[0], sh.m[3] * view.scale[1] };
             const norm = @sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]); // Frobenius ≥ operator norm
             var cap: u64 = 0;
-            for (s.curves.items[sh.curve_start..][0..sh.curve_count], s.curve_m.items[sh.curve_start..][0..sh.curve_count]) |cv, m| {
+            var stroke_cap: u64 = 0;
+            var stroke_len: f32 = 0;
+            for (s.curves.items[sh.curve_start..][0..sh.curve_count], s.curve_m.items[sh.curve_start..][0..sh.curve_count], s.curve_len.items[sh.curve_start..][0..sh.curve_count], 0..) |cv, m, len, k| {
                 // +1: float rounding at a ceil() boundary on the GPU side.
-                cap += if (cv.kind == 3) @min(max_cubic_segments, @as(u64, @intFromFloat(@ceil(@sqrt(0.75 * m * norm / flatten_tolerance)))) + 1) else 1;
+                const segs_k: u64 = if (cv.kind == 3) @min(max_cubic_segments, @as(u64, @intFromFloat(@ceil(@sqrt(0.75 * m * norm / flatten_tolerance)))) + 1) else 1;
+                cap += segs_k;
+                if (k < sh.stroke_curves) {
+                    stroke_cap += segs_k;
+                    stroke_len += len;
+                }
             }
             up.seg_start = @intCast(n_segs);
             up.seg_cap = @intCast(cap);
             n_segs += cap;
+            up.out_cap = @intCast(if (sh.stroke_paint != none) strokeOutlineBound(s, sh, view, stroke_cap, stroke_len * norm) else 0);
+        }
+        // Stroke outlines go after every shape's flattened segments.
+        var n_out: u64 = 0;
+        for (shapes_up) |*up| {
+            up.out_start = @intCast(n_segs + n_out);
+            n_out += up.out_cap;
         }
         const shapes = shapes_chunk.address;
         const points = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.points.items));
@@ -428,7 +475,7 @@ pub const Renderer = struct {
         const ops = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.ops.items));
         // GPU-written scratch: ShapeOut | segments (vec4) | meta (5 × 4 bytes).
         const outs_size = std.mem.alignForward(u64, @max(16, s.shapes.items.len * @sizeOf(ShapeOut)), 256);
-        const segs_size = std.mem.alignForward(u64, @max(16, n_segs * 16), 256);
+        const segs_size = std.mem.alignForward(u64, @max(16, (n_segs + n_out) * 16), 256);
         const meta_size = std.mem.alignForward(u64, @max(16, n_segs * 20), 256);
         const n_words: u32 = @intCast(@max(1, (s.ops.items.len + 31) / 32));
         const n_tiles: u64 = @as(u64, (size[0] + 15) / 16) * ((size[1] + 15) / 16);
@@ -504,7 +551,11 @@ pub const Renderer = struct {
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((n_shapes + 63) / 64, 1, 1);
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read);
-        gpu.Shader.bindCompute(cmd, if (s.intervals) r.raster_intervals else r.raster);
+        gpu.Shader.bindCompute(cmd, r.stroke);
+        gpu.Heap.push(cmd, &push);
+        cmd.dispatch((n_shapes + 63) / 64, 1, 1);
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read);
+        gpu.Shader.bindCompute(cmd, r.raster);
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((size[0] + 15) / 16, (size[1] + 15) / 16, 1);
     }
@@ -809,7 +860,7 @@ fn timeScene(bytes: []const u8, print_shaders: bool) !u64 {
     const f = try gpu.Trace.endCapture(gpa);
     defer gpu.Trace.freeFrame(gpa, f);
     var total: u64 = 0;
-    var passes: [5]u64 = @splat(0);
+    var passes: [6]u64 = @splat(0);
     var k: usize = 0;
     for (f.commands) |cm| if (cm.what == .dispatch) {
         const g = cm.gpu orelse continue;
@@ -827,7 +878,7 @@ fn timeScene(bytes: []const u8, print_shaders: bool) !u64 {
             return @as(f64, @floatFromInt(ns)) / 1e6;
         }
     }.toMs;
-    std.debug.print("scene ({d} shapes, {d} curves) at {d}²: bounds {d:.3} ms, bin {d:.3} ms, flatten {d:.3} ms, measure {d:.3} ms, raster {d:.3} ms, total {d:.3} ms\n", .{ s.shapes.items.len, s.curves.items.len, n, ms(passes[0]), ms(passes[1]), ms(passes[2]), ms(passes[3]), ms(passes[4]), ms(total) });
+    std.debug.print("scene ({d} shapes, {d} curves) at {d}²: bounds {d:.3} ms, bin {d:.3} ms, flatten {d:.3} ms, measure {d:.3} ms, stroke {d:.3} ms, raster {d:.3} ms, total {d:.3} ms\n", .{ s.shapes.items.len, s.curves.items.len, n, ms(passes[0]), ms(passes[1]), ms(passes[2]), ms(passes[3]), ms(passes[4]), ms(passes[5]), ms(total) });
     return total;
 }
 
