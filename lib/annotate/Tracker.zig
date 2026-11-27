@@ -49,7 +49,9 @@ pub fn start(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, p
     const pts = try gpa.alloc([2]f32, stroke.points.len);
     errdefer gpa.free(pts);
     for (pts, stroke.points) |*d, p| d.* = p.at;
-    j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .path = try gpa.dupe(u8, path), .id = stroke.id, .t0 = stroke.t0, .t1 = stroke.t1, .points = pts, .o = o };
+    const owned_path = try gpa.dupe(u8, path);
+    errdefer gpa.free(owned_path);
+    j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .path = owned_path, .id = stroke.id, .t0 = stroke.t0, .t1 = stroke.t1, .points = pts, .o = o };
     j.thread = try std.Thread.spawn(.{}, run, .{j});
     return j;
 }
