@@ -254,3 +254,23 @@ test "tracking: a stroke drawn on a scrolling texture follows it" {
         try std.testing.expectApproxEqAbs(want[1], p[1], 0.01);
     }
 }
+
+// Concurrent jobs share the accelerator (gpu.OpticalFlow serializes recording):
+// this crashed the driver before.
+test "several trackers at once" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    var heap = try gpu.Heap.init(&single.ctx, gpa);
+    defer heap.deinit(&single.ctx, gpa);
+    var pts = [_]root.Point{ .{ .at = .{ 0.3, 0.4 } }, .{ .at = .{ 0.5, 0.5 } } };
+    const stroke: root.Stroke = .{ .id = 1, .t0 = 0, .t1 = std.math.maxInt(i64), .brush = .{ .color = .{ 1, 0, 0, 1 }, .width = 0.01 }, .points = &pts };
+    var jobs: [3]*Tracker = undefined;
+    for (&jobs) |*j| j.* = try start(gpa, &single.ctx, &heap, @import("test_media").motion60, &stroke, .{});
+    for (jobs) |j| {
+        const r = j.join();
+        const t = try r.track;
+        t.deinit(gpa);
+    }
+}

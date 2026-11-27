@@ -29,6 +29,14 @@ const Recorder = @import("Recorder.zig");
 const Resources = @import("Resources.zig");
 const Image = @import("Image.zig");
 const root = @import("root.zig");
+const SpinLock = @import("sys").SpinLock;
+
+/// NVIDIA's driver crashes recording optical flow on several sessions from
+/// several threads at once (segfault in vkCmdOpticalFlowExecuteNV — reproduced
+/// with concurrent tracking jobs), internally synchronized queue or not. Every
+/// run's bind → record → submit holds this; the accelerator still runs what's
+/// queued back to back. (Process-wide: one accelerator per GPU, one GPU here.)
+var record_lock: SpinLock = .{};
 
 pub const Grid = enum(u8) { @"1x1" = 1, @"2x2" = 2, @"4x4" = 4, @"8x8" = 8 };
 pub const Level = enum { slow, medium, fast };
@@ -248,6 +256,8 @@ pub fn run(self: *OpticalFlow, wait: ?vk.SemaphoreSubmitInfo, cut: bool, out: ?*
         return null;
     }
     const n = self.newest;
+    record_lock.lock();
+    defer record_lock.unlock();
     try self.bind(self.coarse, .input_nv, self.coarse_frames[n]);
     try self.bind(self.coarse, .reference_nv, self.coarse_frames[n ^ 1]);
     try self.bind(self.full, .input_nv, self.frames[n]);
