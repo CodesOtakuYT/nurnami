@@ -271,6 +271,9 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
         .scrub => .keyframe,
         .exact => .exact,
     };
+    // A scrub to where we're already landing (the pointer held still: drags
+    // report every frame) changes nothing — and mustn't cancel the exact refine.
+    if (mode == .scrub and p.state == .landing and p.state.landing.target == t and p.scrub_then != null) return;
     const Then = @FieldType(@FieldType(State, "landing"), "then");
     // Entering a scrub: remember where playback goes after it.
     if (mode == .scrub and p.scrub_then == null) p.scrub_then = switch (p.state) {
