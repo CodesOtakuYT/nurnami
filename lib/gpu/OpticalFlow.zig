@@ -39,6 +39,32 @@ pub const write_scope: root.Scope = .{ .stage = .{ .optical_flow_nv = true }, .a
 
 const Target = struct { id: Resources.ImageId, image: *Image, view: vk.ImageView, slot: Heap.Index };
 
+/// Where a run writes: forward and backward flow (sampled R16G16_SINT views:
+/// pixels × 32) and their costs (R8_UINT). A session has its own; callers that
+/// keep flow per frame (a decode slot each) make more with `createOutputs`.
+pub const Outputs = struct {
+    forward: Target,
+    backward: Target,
+    forward_cost: Target,
+    backward_cost: Target,
+
+    pub fn forwardSlot(o: *const Outputs) Heap.Index {
+        return o.forward.slot;
+    }
+    pub fn backwardSlot(o: *const Outputs) Heap.Index {
+        return o.backward.slot;
+    }
+    pub fn forwardCostSlot(o: *const Outputs) Heap.Index {
+        return o.forward_cost.slot;
+    }
+    pub fn backwardCostSlot(o: *const Outputs) Heap.Index {
+        return o.backward_cost.slot;
+    }
+    fn all(o: *const Outputs) [4]Target {
+        return .{ o.forward, o.backward, o.forward_cost, o.backward_cost };
+    }
+};
+
 ctx: *const Context,
 heap: *Heap,
 session: vk.OpticalFlowSessionNV,
@@ -48,10 +74,8 @@ size: [2]u32,
 grid_size: [2]u32,
 grid: Grid,
 frames: [2]Target,
-forward: Target,
-backward: Target,
-forward_cost: Target,
-backward_cost: Target,
+/// The session's own outputs (runs without explicit ones).
+outputs: Outputs,
 /// Which frame is the newest (the next run's input); the other is the reference.
 newest: u1 = 0,
 /// Runs so far.
@@ -99,40 +123,52 @@ pub fn init(ctx: *const Context, gpa: std.mem.Allocator, heap: *Heap, o: Options
         .grid_size = gs,
         .grid = o.grid,
         .frames = undefined,
-        .forward = undefined,
-        .backward = undefined,
-        .forward_cost = undefined,
-        .backward_cost = undefined,
+        .outputs = undefined,
     };
     errdefer self.rec.deinit(ctx);
     self.frames[0] = try self.target("optical flow: frame A", .{ o.width, o.height }, .r8_unorm, .r8_unorm, .{ .input_nv = true }, .{ .storage = true });
     self.frames[1] = try self.target("optical flow: frame B", .{ o.width, o.height }, .r8_unorm, .r8_unorm, .{ .input_nv = true }, .{ .storage = true });
-    self.forward = try self.target("optical flow: forward", gs, .r16g16_sfixed5_nv, .r16g16_sint, .{ .output_nv = true }, .{ .sampled = true });
-    self.backward = try self.target("optical flow: backward", gs, .r16g16_sfixed5_nv, .r16g16_sint, .{ .output_nv = true }, .{ .sampled = true });
-    self.forward_cost = try self.target("optical flow: forward cost", gs, .r8_uint, .r8_uint, .{ .cost_nv = true }, .{ .sampled = true });
-    self.backward_cost = try self.target("optical flow: backward cost", gs, .r8_uint, .r8_uint, .{ .cost_nv = true }, .{ .sampled = true });
-
-    // GENERAL from the start (unified layouts), once, on the main queue.
-    var init_rec = try Recorder.init(ctx, gpa, ctx.main);
-    defer init_rec.deinit(ctx);
-    const cmd = try init_rec.begin(ctx);
-    for ([_]Target{ self.frames[0], self.frames[1], self.forward, self.backward, self.forward_cost, self.backward_cost }) |t| t.image.initBarrier(cmd, root.Scope.compute_write);
-    try init_rec.wait(ctx, try init_rec.submit(ctx, &.{}, &.{}));
-
-    try self.bind(.flow_vector_nv, self.forward);
-    try self.bind(.backward_flow_vector_nv, self.backward);
-    try self.bind(.cost_nv, self.forward_cost);
-    try self.bind(.backward_cost_nv, self.backward_cost);
+    self.outputs = try self.createOutputs(gpa);
+    try self.initLayouts(gpa, &.{ self.frames[0], self.frames[1] });
     return self;
+}
+
+/// Another set of outputs for this session's size and grid (GENERAL already).
+pub fn createOutputs(self: *OpticalFlow, gpa: std.mem.Allocator) !Outputs {
+    const gs = self.grid_size;
+    var o: Outputs = undefined;
+    o.forward = try self.target("optical flow: forward", gs, .r16g16_sfixed5_nv, .r16g16_sint, .{ .output_nv = true }, .{ .sampled = true });
+    o.backward = try self.target("optical flow: backward", gs, .r16g16_sfixed5_nv, .r16g16_sint, .{ .output_nv = true }, .{ .sampled = true });
+    o.forward_cost = try self.target("optical flow: forward cost", gs, .r8_uint, .r8_uint, .{ .cost_nv = true }, .{ .sampled = true });
+    o.backward_cost = try self.target("optical flow: backward cost", gs, .r8_uint, .r8_uint, .{ .cost_nv = true }, .{ .sampled = true });
+    const all = o.all();
+    try self.initLayouts(gpa, &all);
+    return o;
+}
+
+pub fn destroyOutputs(self: *OpticalFlow, o: *const Outputs) void {
+    for (o.all()) |t| self.freeTarget(t);
+}
+
+/// GENERAL from the start (unified layouts), once, on the main queue.
+fn initLayouts(self: *OpticalFlow, gpa: std.mem.Allocator, ts: []const Target) !void {
+    var init_rec = try Recorder.init(self.ctx, gpa, self.ctx.main);
+    defer init_rec.deinit(self.ctx);
+    const cmd = try init_rec.begin(self.ctx);
+    for (ts) |t| t.image.initBarrier(cmd, root.Scope.compute_write);
+    try init_rec.wait(self.ctx, try init_rec.submit(self.ctx, &.{}, &.{}));
+}
+
+fn freeTarget(self: *OpticalFlow, t: Target) void {
+    self.heap.release(t.slot);
+    self.ctx.device.destroyImageView(t.view, null);
+    self.ctx.resources.destroy(self.ctx, .image, t.id);
 }
 
 pub fn deinit(self: *OpticalFlow) void {
     self.rec.deinit(self.ctx); // waits for its runs
-    for ([_]Target{ self.frames[0], self.frames[1], self.forward, self.backward, self.forward_cost, self.backward_cost }) |t| {
-        self.heap.release(t.slot);
-        self.ctx.device.destroyImageView(t.view, null);
-        self.ctx.resources.destroy(self.ctx, .image, t.id);
-    }
+    for (self.frames) |t| self.freeTarget(t);
+    self.destroyOutputs(&self.outputs);
     self.ctx.device.destroyOpticalFlowSessionNV(self.session, null);
 }
 
@@ -147,19 +183,6 @@ pub fn frameImage(self: *const OpticalFlow) *const Image {
     return self.frames[self.newest ^ 1].image;
 }
 
-/// Sampled R16G16_SINT views of the flow (pixels × 32) and R8_UINT costs.
-pub fn forwardSlot(self: *const OpticalFlow) Heap.Index {
-    return self.forward.slot;
-}
-pub fn backwardSlot(self: *const OpticalFlow) Heap.Index {
-    return self.backward.slot;
-}
-pub fn forwardCostSlot(self: *const OpticalFlow) Heap.Index {
-    return self.forward_cost.slot;
-}
-pub fn backwardCostSlot(self: *const OpticalFlow) Heap.Index {
-    return self.backward_cost.slot;
-}
 
 /// Flow between the frame just written (`frameSlot`, the input) and the one before
 /// (the reference): forward = where the newest frame's blocks are in the previous
@@ -170,7 +193,7 @@ pub fn backwardCostSlot(self: *const OpticalFlow) Heap.Index {
 /// sequence's first frame: nothing to compare against; running the accelerator
 /// then would compare with a stale frame, and its vectors would seed the next run
 /// as temporal hints).
-pub fn run(self: *OpticalFlow, wait: ?vk.SemaphoreSubmitInfo, cut: bool) !?u64 {
+pub fn run(self: *OpticalFlow, wait: ?vk.SemaphoreSubmitInfo, cut: bool, out: ?*const Outputs) !?u64 {
     self.newest ^= 1;
     if (cut or !self.primed) {
         self.primed = true;
@@ -179,6 +202,11 @@ pub fn run(self: *OpticalFlow, wait: ?vk.SemaphoreSubmitInfo, cut: bool) !?u64 {
     }
     try self.bind(.input_nv, self.frames[self.newest]);
     try self.bind(.reference_nv, self.frames[self.newest ^ 1]);
+    const o = out orelse &self.outputs;
+    try self.bind(.flow_vector_nv, o.forward);
+    try self.bind(.backward_flow_vector_nv, o.backward);
+    try self.bind(.cost_nv, o.forward_cost);
+    try self.bind(.backward_cost_nv, o.backward_cost);
     const cmd = try self.rec.begin(self.ctx);
     // The first pair of a sequence has no previous vectors to use as hints.
     cmd.opticalFlowExecuteNV(self.session, &.{ .flags = .{ .disable_temporal_hints_nv = self.fresh }, .region_count = 0, .p_regions = null });
@@ -293,9 +321,9 @@ test "optical flow: a shifted frame's motion, forward and backward; GPU time" {
         b[y * n + x] = if (sx >= 0 and sy >= 0) a[@as(usize, @intCast(sy)) * n + @as(usize, @intCast(sx))] else 0;
     };
     try of.frameImage().upload(ctx, &a);
-    try std.testing.expectEqual(@as(?u64, null), try of.run(null, true)); // a sequence's first frame
+    try std.testing.expectEqual(@as(?u64, null), try of.run(null, true, null)); // a sequence's first frame
     try of.frameImage().upload(ctx, &b);
-    try of.rec.wait(ctx, (try of.run(null, false)).?);
+    try of.rec.wait(ctx, (try of.run(null, false, null)).?);
     const g = of.grid_size;
     const flow = try gpa.alloc([2]i16, g[0] * g[1]);
     defer gpa.free(flow);
@@ -312,10 +340,10 @@ test "optical flow: a shifted frame's motion, forward and backward; GPU time" {
             return .{ @floatCast(sum[0] / cnt), @floatCast(sum[1] / cnt) };
         }
     };
-    try of.forward.image.readback(ctx, std.mem.sliceAsBytes(flow));
+    try of.outputs.forward.image.readback(ctx, std.mem.sliceAsBytes(flow));
     const fw = Avg.interior(flow, g);
 
-    try of.backward.image.readback(ctx, std.mem.sliceAsBytes(flow));
+    try of.outputs.backward.image.readback(ctx, std.mem.sliceAsBytes(flow));
     const bw = Avg.interior(flow, g);
     std.debug.print("optical flow 256²: forward ({d:.2}, {d:.2}) backward ({d:.2}, {d:.2}), {d:.3} ms\n", .{ fw[0], fw[1], bw[0], bw[1], @as(f64, @floatFromInt(of.gpuTimeNs())) / 1e6 });
     // The newest frame (b) moved +6,+4 from a: its blocks are at −6,−4 in a.
@@ -329,7 +357,7 @@ test "optical flow: a shifted frame's motion, forward and backward; GPU time" {
     defer hd.deinit();
     var best: u64 = std.math.maxInt(u64);
     for (0..8) |i| {
-        if (try hd.run(null, false)) |v| {
+        if (try hd.run(null, false, null)) |v| {
             try hd.rec.wait(ctx, v);
             if (i > 1) best = @min(best, hd.gpuTimeNs());
         }

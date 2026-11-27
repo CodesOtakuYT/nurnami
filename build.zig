@@ -77,7 +77,7 @@ const libs = [_]Lib{
     // path rasterizer.
     .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_bin.comp", "vector_flatten.comp", "vector_measure.comp", "vector_stroke.comp", "vector_raster.comp" } },
     .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
-    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{"mix.comp"} },
+    .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "interp.comp" } },
     .{ .name = "annotate", .deps = &.{ "gpu", "media", "vector" }, .c_from = "container" },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
@@ -165,6 +165,10 @@ pub fn build(b: *std.Build) void {
         // Video + audio (1 kHz tone, AAC 48 kHz stereo), 2 s: A/V sync tests.
         const av = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000", "-t", "2", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-ar", "48000" });
         opts.addOptionPath("av", av.addOutputFileArg("av.mkv"));
+        // 60 fps, scrolling (~3 px/frame) plus the pattern's own motion, near-lossless:
+        // frame interpolation from the even frames is checked against the odd ones.
+        const motion = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60", "-vf", "scroll=h=0.005:v=0.003", "-frames:v", "24", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "8", "-pix_fmt", "yuv420p", "-bf", "0", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709" });
+        opts.addOptionPath("motion60", motion.addOutputFileArg("motion60.mkv"));
         // Seek fixture: 10 s at 30 fps, keyframe every 2 s, B-frames (frame-exact seeks
         // must decode from the previous keyframe through non-reference frames).
         const seek = b.addSystemCommand(&.{ "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-t", "10", "-threads", "1", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-bf", "2", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0" });

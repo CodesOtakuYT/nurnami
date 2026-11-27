@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+#include "color.glsl"
+// Motion-compensated frame between decoded frames a (t = 0) and b (t = 1), from
+// the optical flow accelerator's vectors for the pair (on its grid):
+//   f01 (backward run output): where a's pixel is in b;
+//   f10 (forward run output):  where b's pixel is in a.
+// Intermediate flows (Bao et al., quadratic approximation):
+//   Ft0 = −(1−t)·t·f01 + t²·f10,   Ft1 = (1−t)²·f01 − t·(1−t)·f10,
+// each side sampled where the pixel came from / goes to, weighted by its temporal
+// distance, its forward–backward consistency (a pixel hidden in one frame fails
+// the round trip there: occlusion) and the accelerator's cost. Output as the
+// mixer's: linear light normalized to the surface's range.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(descriptor_heap) uniform texture2D frames[];
+layout(descriptor_heap) uniform itexture2D flows[];
+layout(descriptor_heap) uniform utexture2D costs[];
+layout(descriptor_heap) uniform sampler samplers[];
+layout(descriptor_heap) uniform writeonly image2D images[];
+layout(push_constant, scalar) uniform Push {
+    uvec2 size; uint a; uint b; uint dst; uint smp;
+    uint f01; uint f10; uint c01; uint c10; uint grid; uvec2 gsize;
+    float t; uint tf; float lmin; float lmax;
+} p;
+
+// Bilinear flow (pixels) at pixel position x (cell centres at grid·(i + ½)).
+vec2 flowAt(uint slot, vec2 x) {
+    vec2 g = x / float(p.grid) - 0.5;
+    ivec2 i0 = ivec2(floor(g));
+    vec2 f = g - vec2(i0);
+    ivec2 hi = ivec2(p.gsize) - 1;
+    vec2 v00 = vec2(texelFetch(flows[slot], clamp(i0, ivec2(0), hi), 0).xy);
+    vec2 v10 = vec2(texelFetch(flows[slot], clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0).xy);
+    vec2 v01 = vec2(texelFetch(flows[slot], clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0).xy);
+    vec2 v11 = vec2(texelFetch(flows[slot], clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0).xy);
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y) / 32.0;
+}
+
+float costAt(uint slot, vec2 x) {
+    ivec2 i = clamp(ivec2(x / float(p.grid)), ivec2(0), ivec2(p.gsize) - 1);
+    return float(texelFetch(costs[slot], i, 0).r);
+}
+
+vec3 sampleAt(uint slot, vec2 x) {
+    return texture(sampler2D(frames[slot], samplers[p.smp]), x / vec2(p.size)).rgb;
+}
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, p.size))) return;
+    vec2 x = vec2(id) + 0.5;
+    float t = p.t;
+    vec2 f01 = flowAt(p.f01, x);
+    vec2 f10 = flowAt(p.f10, x);
+    vec2 ft0 = -(1.0 - t) * t * f01 + t * t * f10;
+    vec2 ft1 = (1.0 - t) * (1.0 - t) * f01 - t * (1.0 - t) * f10;
+    vec2 xa = x + ft0, xb = x + ft1;
+    // Round trips: from a's sample to b and back (and vice versa); off by many
+    // pixels where the content is hidden on the other side.
+    vec2 ga = flowAt(p.f01, xa);
+    float ea = length(ga + flowAt(p.f10, xa + ga));
+    vec2 gb = flowAt(p.f10, xb);
+    float eb = length(gb + flowAt(p.f01, xb + gb));
+    float wa = (1.0 - t) * exp(-ea * ea / 8.0) * exp(-costAt(p.c01, xa) / 48.0) + 1e-4 * (1.0 - t);
+    float wb = t * exp(-eb * eb / 8.0) * exp(-costAt(p.c10, xb) / 48.0) + 1e-4 * t;
+    vec3 ca = to_linear(sampleAt(p.a, xa), p.tf, p.lmin, p.lmax);
+    vec3 cb = to_linear(sampleAt(p.b, xb), p.tf, p.lmin, p.lmax);
+    imageStore(images[p.dst], ivec2(id), vec4((ca * wa + cb * wb) / (wa + wb), 1.0));
+}

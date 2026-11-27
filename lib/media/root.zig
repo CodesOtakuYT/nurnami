@@ -19,6 +19,7 @@ pub const transcode = @import("transcode.zig").transcode;
 pub const TranscodeOptions = @import("transcode.zig").Options;
 pub const smart_render = @import("smart_render.zig");
 pub const nal = @import("nal.zig");
+pub const Interpolator = @import("Interpolator.zig");
 
 const std = @import("std");
 /// This library's embedded shaders (tools enumerate them).
@@ -414,4 +415,141 @@ test "smart render: only the GOP with drawings is re-encoded; the rest is copied
     }
     try std.testing.expectEqual(@as(u32, 30), n);
     try std.testing.expectEqual(@as(u32, 0), Log.errors);
+}
+
+test "interpolation: the midpoint of two frames, against the true frame between them" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var dev = try Device.init(ctx);
+    defer dev.deinit();
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var conv = Converter.init(gpa, ctx);
+    defer conv.deinit();
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    const dec = try Decoder.open(gpa, &dev, @import("test_media").motion60);
+    defer dec.close();
+
+    // Decode frames 8..12 into slots (8, 10, 12 go through the interpolator — its
+    // flow compares 10 with 8 and 12 with 10; 9 and 11 are the truth).
+    const Slot = struct { id: gpu.ImageId, sampled: gpu.Heap.Index, storage: gpu.Heap.Index };
+    var slots: [5]Slot = undefined;
+    var made: usize = 0;
+    defer for (slots[0..made]) |sl| {
+        heap.release(sl.sampled);
+        heap.release(sl.storage);
+        ctx.resources.destroy(ctx, .image, sl.id);
+    };
+    var interp: ?Interpolator = null;
+    defer if (interp) |*it| it.deinit();
+    var pts: [5]i64 = undefined;
+    var space: gpu.color.Space = .{};
+    var size: [2]u32 = .{ 0, 0 };
+    var n: u32 = 0;
+    while (try dec.next()) |f| {
+        defer dec.release(f);
+        defer n += 1;
+        if (n < 8) continue;
+        if (n > 12) break;
+        const k = n - 8;
+        size = .{ f.width, f.height };
+        space = f.color.space;
+        const id = try ctx.resources.createImage(ctx, "test: frame", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = f.width, .height = f.height }, .usage = .{ .storage = true, .sampled = true }, .tiling = .host });
+        const img = ctx.resources.get(.image, id);
+        slots[k] = .{ .id = id, .sampled = try heap.image(ctx, .sampled, img.handle, img.format), .storage = try heap.image(ctx, .storage, img.handle, img.format) };
+        made += 1;
+        if (interp == null) interp = try Interpolator.init(gpa, ctx, &heap, .{ .width = f.width, .height = f.height, .slots = 5 });
+        const cmd = try rec.begin(ctx);
+        img.initBarrier(cmd, gpu.Scope.compute_write);
+        heap.bind(cmd);
+        const sync = try conv.record(cmd, &heap, f, slots[k].storage);
+        _ = try rec.submit(ctx, &.{sync.wait}, &.{sync.signal});
+        conv.submitted(f);
+        pts[k] = f.pts_ns;
+        if (k % 2 == 0) try rec.wait(ctx, try interp.?.flow(&rec, k, slots[k].sampled, f.pts_ns, k == 0, f.color.space));
+    }
+    try rec.wait(ctx, rec.timeline.value);
+    const it = &interp.?;
+    try std.testing.expect(it.pairOf(pts[0], 2) and it.pairOf(pts[2], 4));
+    try std.testing.expect(!it.pairOf(pts[1], 2));
+
+    // Synthesize 9 (between 8 and 10) and 11 (between 10 and 12); compare with the
+    // decoded truth, and with a plain 50/50 blend (what we'd show without motion).
+    const out_id = try ctx.resources.createImage(ctx, "test: interpolated", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = size[0], .height = size[1] }, .usage = .{ .storage = true }, .tiling = .host });
+    defer ctx.resources.destroy(ctx, .image, out_id);
+    const out = ctx.resources.get(.image, out_id);
+    const out_slot = try heap.image(ctx, .storage, out.handle, out.format);
+    defer heap.release(out_slot);
+    const px = size[0] * size[1];
+    const got = try gpa.alloc(f16, px * 4);
+    defer gpa.free(got);
+    const truth = try gpa.alloc(u8, px * 4);
+    defer gpa.free(truth);
+    const a_px = try gpa.alloc(u8, px * 4);
+    defer gpa.free(a_px);
+    const b_px = try gpa.alloc(u8, px * 4);
+    defer gpa.free(b_px);
+    for ([_][2]u32{ .{ 0, 2 }, .{ 2, 4 } }) |pair| {
+        const cmd = try rec.begin(ctx);
+        if (pair[0] == 0) out.initBarrier(cmd, gpu.Scope.compute_write);
+        heap.bind(cmd);
+        it.record(cmd, slots[pair[0]].sampled, slots[pair[1]].sampled, pair[1], 0.5, out_slot, .{ .width = size[0], .height = size[1] }, space);
+        try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+        try out.readback(ctx, std.mem.sliceAsBytes(got));
+        try ctx.resources.get(.image, slots[pair[0] + 1].id).readback(ctx, truth);
+        try ctx.resources.get(.image, slots[pair[0]].id).readback(ctx, a_px);
+        try ctx.resources.get(.image, slots[pair[1]].id).readback(ctx, b_px);
+        // Errors in linear light (the output's), interior only (edges scroll in).
+        var e_interp: f64 = 0;
+        var e_blend: f64 = 0;
+        var cnt: f64 = 0;
+        const m = 24;
+        for (m..size[1] - m) |y| for (m..size[0] - m) |x| {
+            const i = (y * size[0] + x) * 4;
+            for (0..3) |ch| {
+                const tr = gpu.color.srgbDecode(@as(f32, @floatFromInt(truth[i + ch])) / 255);
+                const bl = 0.5 * (gpu.color.srgbDecode(@as(f32, @floatFromInt(a_px[i + ch])) / 255) + gpu.color.srgbDecode(@as(f32, @floatFromInt(b_px[i + ch])) / 255));
+                e_interp += @abs(@as(f32, @floatCast(got[i + ch])) - tr);
+                e_blend += @abs(bl - tr);
+                cnt += 1;
+            }
+        };
+        e_interp /= cnt;
+        e_blend /= cnt;
+        if (std.c.getenv("NURNAMI_DUMP_INTERP")) |dir| {
+            // truth | interpolated | blend, encoded, as a PAM.
+            var path: [256]u8 = undefined;
+            const pth = try std.fmt.bufPrintSentinel(&path, "{s}/interp{d}.pam", .{ std.mem.span(dir), 9 + pair[0] }, 0);
+            const W = size[0] * 3;
+            const img_out = try gpa.alloc(u8, W * size[1] * 4);
+            defer gpa.free(img_out);
+            for (0..size[1]) |y| for (0..size[0]) |x| {
+                const i = (y * size[0] + x) * 4;
+                for (0..4) |ch| {
+                    const enc_i: u8 = if (ch == 3) 255 else @intFromFloat(std.math.clamp(@round(gpu.color.srgbEncode(@floatCast(got[i + ch])) * 255), 0, 255));
+                    const bl: u8 = if (ch == 3) 255 else @intFromFloat(@round(gpu.color.srgbEncode(0.5 * (gpu.color.srgbDecode(@as(f32, @floatFromInt(a_px[i + ch])) / 255) + gpu.color.srgbDecode(@as(f32, @floatFromInt(b_px[i + ch])) / 255))) * 255));
+                    img_out[(y * W + x) * 4 + ch] = if (ch == 3) 255 else truth[i + ch];
+                    img_out[(y * W + size[0] + x) * 4 + ch] = enc_i;
+                    img_out[(y * W + 2 * size[0] + x) * 4 + ch] = bl;
+                }
+            };
+            var hdr: [128]u8 = undefined;
+            const h = try std.fmt.bufPrint(&hdr, "P7\nWIDTH {d}\nHEIGHT {d}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", .{ W, size[1] });
+            if (std.c.fopen(pth.ptr, "wb")) |fh| {
+                _ = std.c.fwrite(h.ptr, 1, h.len, fh);
+                _ = std.c.fwrite(img_out.ptr, 1, img_out.len, fh);
+                _ = std.c.fclose(fh);
+            }
+        }
+        std.debug.print("interpolated frame {d}: mean |Δ| {d:.4} (blend {d:.4}) linear\n", .{ 9 + pair[0], e_interp, e_blend });
+        // Motion compensation must beat blending clearly. (testsrc2 also has a
+        // timecode and noise squares regenerated every frame — unpredictable by any
+        // interpolation, counted against both: a floor under the ratio.)
+        try std.testing.expect(e_interp < 0.65 * e_blend);
+    }
+    std.debug.print("optical flow per pair (accelerator): {d:.3} ms\n", .{@as(f64, @floatFromInt(it.of.gpuTimeNs())) / 1e6});
 }
