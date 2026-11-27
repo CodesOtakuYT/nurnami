@@ -240,14 +240,17 @@ pub fn update(e: *Edit, a: *App) void {
     // Inside the current clip (half a frame early counts as its end).
     if (src >= cl.in and src < cl.out - @divTrunc(a.frameNs(), 2)) return;
     if (src < cl.in) {
-        // Before it (a seek in the source): back to its start.
-        p.seek(cl.in, .exact) catch {};
+        // The file looped past the last clip's end (its end is the file's): the
+        // cut again. Else before it (a seek in the source): back to its start.
+        if (c + 1 == t.clips.items.len and p.looping) {
+            e.seekTimeline(a, 0, false) catch {};
+        } else p.seek(cl.in, .exact) catch {};
         return;
     }
     if (c + 1 < t.clips.items.len) {
         e.current = c + 1;
         p.seek(t.clips.items[c + 1].in, .exact) catch {};
-    } else if (p.loop_on_end) {
+    } else if (p.looping) {
         e.seekTimeline(a, 0, false) catch {}; // looping: the cut again
     } else {
         p.setPaused(true); // the cut's end

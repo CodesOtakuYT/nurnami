@@ -65,7 +65,9 @@ converter: *Converter,
 decoder: *Decoder,
 /// Consumer's timeline (waited on before overwriting a returned slot).
 consumer_timeline: *const gpu.Timeline,
-looping: bool,
+/// At the end, rewind and go on (timestamps keep increasing: pts_offset);
+/// switchable any time (the decode thread reads it at the end).
+looping: std.atomic.Value(bool),
 
 thread: std.Thread = undefined,
 /// Written by the thread before the first Ready is published.
@@ -112,7 +114,7 @@ pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converte
         .converter = converter,
         .decoder = try Decoder.open(gpa, device, path),
         .consumer_timeline = consumer_timeline,
-        .looping = o.looping,
+        .looping = .init(o.looping),
         .ready_ev = try sys.EventFd.init(),
         .wake_ev = try sys.EventFd.init(),
     };
@@ -217,7 +219,7 @@ fn loop(s: *VideoSource) !void {
         };
         const f = try s.decoder.next() orelse {
             std.debug.assert(s.free.push(fr));
-            if (!s.looping) {
+            if (!s.looping.load(.acquire)) {
                 while (!s.ready.push(.{ .pts = 0, .slot = 0, .value = 0, .eof = true })) std.atomic.spinLoopHint();
                 s.ready_ev.poke();
                 // Idle until stopped or a seek (seeking back after the end is allowed).

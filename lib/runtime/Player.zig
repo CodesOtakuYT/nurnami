@@ -50,9 +50,7 @@ scrub_then: ?@FieldType(@FieldType(State, "landing"), "then") = null,
 refining: bool = false,
 /// Scrubbing: the last scrub target (repeats of it are no-ops).
 scrub_target: ?i64 = null,
-/// At the end, start over (switchable while playing; `looping` is the decoder's
-/// seamless loop chosen at creation).
-loop_on_end: bool = false,
+
 state: State = .{ .landing = .{ .target = 0, .then = .playing } },
 
 /// The playback state machine. Every transition is in `update` or a command below.
@@ -188,7 +186,7 @@ pub fn update(p: *Player) !void {
             }
         },
         .playing => if ((p.sound == null or p.sound.?.done) and p.video.finished()) {
-            if (p.loop_on_end) try p.seek(0, .exact) else p.to(.ended);
+            p.to(.ended);
         } else if (p.unclocked) try p.followVideo(),
         .paused, .ended => {},
     }
@@ -219,8 +217,38 @@ pub fn paused(p: *const Player) bool {
     };
 }
 
-/// Media time on screen / in the ears now.
+/// File time (ns) on screen / in the ears now.
+///
+/// Looping, decoding goes on past the end with increasing timestamps (media
+/// time: the clocks stay continuous, the loop has no gap). Everything the player
+/// exposes — position, the frame shown, seek targets — is file time; media time
+/// stays inside.
 pub fn position(p: *Player) i64 {
+    if (p.state == .ended) return p.duration();
+    return p.fileTime(p.mediaPosition());
+}
+
+/// Media time → file time.
+pub fn fileTime(p: *const Player, media_ns: i64) i64 {
+    const dur = p.duration();
+    return if (dur > 0) @mod(media_ns, dur) else media_ns;
+}
+
+/// The frame on screen (file time), if one was drawn.
+pub fn shown(p: *const Player) ?i64 {
+    return if (p.view.last_drawn) |t| p.fileTime(t) else null;
+}
+
+/// Loop on/off, any time: seamless (the decoders rewind and decode on; no seek).
+pub fn setLooping(p: *Player, on: bool) !void {
+    p.looping = on;
+    p.video.source.looping.store(on, .release);
+    if (p.sound) |s| s.looping = on;
+    // Already ended (both decoders stopped): start over.
+    if (on and p.state == .ended) try p.seek(0, .exact);
+}
+
+fn mediaPosition(p: *Player) i64 {
     return switch (p.state) {
         .landing => |l| l.target,
         .paused => |at| at,
@@ -271,6 +299,9 @@ pub const SeekMode = enum {
 pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
     const dur = p.duration();
     const t = std.math.clamp(ns, 0, if (dur > 0) dur - 1 else ns);
+    // In media time: this pass of the loop (0 unless it has looped).
+    const raw = if (p.state == .ended) 0 else p.mediaPosition();
+    const m = raw - p.fileTime(raw) + t;
     const how: media.VideoSource.SeekMode = switch (mode) {
         .auto => if (t < p.position()) .keyframe else .exact,
         .scrub => .keyframe,
@@ -292,16 +323,16 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
     const then: Then = if (mode == .scrub) .paused else if (p.scrub_then) |st| st else if (p.paused()) .paused else .playing;
     if (mode != .scrub) p.scrub_then = null;
     if (p.state == .landing and p.video.landed == null and !p.refining) {
-        p.pending = .{ .t = t, .how = how };
-        p.state.landing.target = t;
+        p.pending = .{ .t = m, .how = how };
+        p.state.landing.target = m;
         p.state.landing.then = then;
         return;
     }
     p.pending = null;
     p.refining = false;
     if (p.sound) |s| s.stop();
-    try p.video.seek(t, how);
-    p.to(.{ .landing = .{ .target = t, .then = then } });
+    try p.video.seek(m, how);
+    p.to(.{ .landing = .{ .target = m, .then = then } });
 }
 
 /// Linear volume, 0..2, on every output (kept across audio track switches).

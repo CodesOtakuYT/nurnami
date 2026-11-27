@@ -280,7 +280,7 @@ fn openPlayer(a: *App, path: [:0]const u8) !*rtm.Player {
     const p = try rtm.Player.create(a.rt, a.win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = a.win_layout });
     a.osd.raise(); // controls stay above the new video
     p.setVolume(if (a.muted) 0 else a.volume);
-    p.loop_on_end = a.loop;
+    p.setLooping(a.loop) catch {};
     const title = try std.fmt.allocPrintSentinel(a.rt.gpa, "{s} — nurnami-play", .{std.fs.path.basename(path)}, 0);
     defer a.rt.gpa.free(title);
     a.win.wl_window.setTitle(title);
@@ -563,7 +563,7 @@ fn actOrFail(a: *App, action: Action) !void {
         .toggle_edit => try a.edit.toggle(a),
         .toggle_loop => {
             a.loop = !a.loop;
-            p.loop_on_end = a.loop;
+            try p.setLooping(a.loop);
             a.say(if (a.loop) icons.repeat else icons.@"repeat-off", "{s}", .{if (a.loop) "Loop on" else "Loop off"});
         },
         .edit => |op| try a.edit.apply(a, op),
@@ -622,7 +622,7 @@ pub const Analyser = struct {
 
 /// The presentation time of the frame on screen (strokes are keyed to it).
 pub fn frameTime(a: *App) i64 {
-    return a.player.view.last_drawn orelse a.player.position();
+    return a.player.shown() orelse a.player.position();
 }
 
 /// A frame's duration (ns), from the stream rate.
