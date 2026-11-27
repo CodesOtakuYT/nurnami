@@ -77,7 +77,7 @@ pub fn update(a: *App) void {
 fn content(u: *Ui, a: *App) void {
     const root = u.box(M.init().fillMaxSize(), .{});
     defer root.end();
-    for (u.keys()) |k| if (keymap(k)) |act| a.act(act);
+    for (u.keys()) |k| if ((if (a.focus == .source) sourceKeymap(k) else null) orelse keymap(k)) |act| a.act(act);
     a.dock.ui(u, M.init(), .{ .ctx = a, .label = panelLabel, .content = panelContent });
     toast(u, a);
 }
@@ -85,7 +85,8 @@ fn content(u: *Ui, a: *App) void {
 fn panelLabel(p: App.Panel) []const u8 {
     return switch (p) {
         .media => "Media",
-        .preview => "Preview",
+        .source => "Source",
+        .preview => "Program",
         .inspector => "Inspector",
         .timeline => "Timeline",
     };
@@ -93,8 +94,13 @@ fn panelLabel(p: App.Panel) []const u8 {
 
 fn panelContent(ctx: *anyopaque, u: *Ui, p: App.Panel) void {
     const a: *App = @ptrCast(@alignCast(ctx));
+    // A press anywhere in a panel gives it the keys.
+    const box = u.box(M.init().fillMaxSize().hoverable(), .{});
+    defer box.end();
+    if (box.interaction.began) a.focus = p;
     switch (p) {
         .media => bin(u, a),
+        .source => sourceMonitor(u, a),
         .preview => preview(u, a),
         .inspector => inspector(u, a),
         .timeline => panel(u, a),
@@ -140,7 +146,10 @@ fn bin(u: *Ui, a: *App) void {
             u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{f}{s}{s}", .{ Time{ .ns = src.duration }, if (src.has_video) " · video" else "", if (src.has_audio) " · audio" else "" });
         }
         if (w.iconButton(u, icons.plus, .{ .size = 28, .icon_size = 16, .tooltip = "Place at the playhead (double-click)" }).clicked) a.act(.{ .edit = .{ .place = .{ .source = @intCast(i), .at = s.playhead() } } });
-        if (item.interaction.clicked) a.bin_selected = @intCast(i);
+        if (item.interaction.clicked) {
+            a.bin_selected = @intCast(i);
+            a.act(.{ .source_open = @intCast(i) }); // shown in the source monitor
+        }
         if (item.interaction.double_clicked) a.act(.{ .edit = .{ .place = .{ .source = @intCast(i), .at = s.playhead() } } });
         item.end();
     }
@@ -461,6 +470,74 @@ fn toast(u: *Ui, a: *App) void {
     defer chip.end();
     _ = u.icon(.{}, a.toast.icon, 18, u.theme.colors.primary);
     _ = u.text(.{}, a.toast.buf[0..a.toast.len], .{});
+}
+
+// ── source monitor ────────────────────────────────────────────────────────
+
+/// The bin file chosen, playing in its own player above these controls: play,
+/// step, a scrub bar with the marked span, mark in / out, insert / overwrite.
+fn sourceMonitor(u: *Ui, a: *App) void {
+    const col = u.column(M.init().fillMaxSize(), .{});
+    defer col.end();
+    const src = a.source orelse {
+        const msg = u.box(M.init().fillMaxSize(), .{ .content_align = .{ .center, .center } });
+        defer msg.end();
+        _ = u.text(.{}, "Click a file in Media to view it here", .{ .color = u.theme.colors.on_surface_dim });
+        return;
+    };
+    u.spacer(M.init().weighted(1)); // the picture shows through (its cell is above the controls)
+    const bar = u.row(M.init().fillMaxWidth().height(44).background(u.theme.colors.surface).padding(.xy(6, 4)), .{ .spacing = 2, .cross = .center });
+    defer bar.end();
+    const sp = src.player;
+    const o: w.IconButtonOptions = .{ .size = 30, .icon_size = 16 };
+    if (w.iconButton(u, icons.@"chevron-left", tip(o, "Frame back (←)")).clicked) a.act(.{ .source_step = -1 });
+    if (w.iconButton(u, if (sp.paused() or sp.finished()) icons.play else icons.pause, tip(o, "Play / pause (Space)")).clicked) a.act(.source_toggle);
+    if (w.iconButton(u, icons.@"chevron-right", tip(o, "Frame forward (→)")).clicked) a.act(.{ .source_step = 1 });
+    // Scrub bar with the marked span drawn under it.
+    const dur = @max(1, sp.duration());
+    {
+        const holder = u.box(M.init().weighted(1).height(28), .{});
+        defer holder.end();
+        const Marks = struct {
+            in: ?f32,
+            out: ?f32,
+            col: [4]f32,
+            fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+                const m: *const @This() = @ptrCast(@alignCast(ctx));
+                const x0 = r.x + r.w * (m.in orelse 0);
+                const x1 = r.x + r.w * (m.out orelse 1);
+                if (m.in != null or m.out != null) p.rect(.{ .x = x0, .y = r.y + 2, .w = @max(2, x1 - x0), .h = r.h - 4 }, m.col, 4);
+            }
+        };
+        const mk = u.frameAllocator().create(Marks) catch return;
+        const pc = u.theme.colors.primary;
+        mk.* = .{ .in = if (src.in) |x| @as(f32, @floatFromInt(x)) / @as(f32, @floatFromInt(dur)) else null, .out = if (src.out) |x| @as(f32, @floatFromInt(x)) / @as(f32, @floatFromInt(dur)) else null, .col = .{ pc[0], pc[1], pc[2], 0.3 } };
+        _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = mk, .draw = Marks.draw });
+        const frac = @as(f32, @floatFromInt(sp.position())) / @as(f32, @floatFromInt(dur));
+        const sl = w.slider(u, M.init().fillMaxWidth(), frac, .{ .thumb = 12 });
+        if (sl.dragged) |f| a.act(.{ .source_seek = .{ .frac = f, .scrub = true } });
+        if (sl.interaction.released) a.act(.{ .source_seek = .{ .frac = sl.interaction.fraction[0] } });
+    }
+    u.textf(M.init().margin(.xy(6, 0)), .{ .face = .label }, "{f}", .{Time{ .ns = sp.position() }});
+    if (w.iconButton(u, icons.@"arrow-right-to-line", tip(o, "Mark in (I)")).clicked) a.act(.source_mark_in);
+    if (w.iconButton(u, icons.@"arrow-left-to-line", tip(o, "Mark out (O)")).clicked) a.act(.source_mark_out);
+    if (w.iconButton(u, icons.@"between-horizontal-start", tip(o, "Insert at the playhead: later clips move over (V)")).clicked) a.act(.source_insert);
+    if (w.iconButton(u, icons.replace, tip(o, "Overwrite at the playhead (B)")).clicked) a.act(.source_overwrite);
+}
+
+/// Keys while the source monitor has focus (others fall through to keymap).
+pub fn sourceKeymap(k: Ui.Key) ?App.Action {
+    if (k.ctrl or k.alt) return null;
+    return switch (k.keysym) {
+        ' ', 'k' => if (k.repeat) null else .source_toggle,
+        0xff51, ',' => .{ .source_step = -1 },
+        0xff53, '.' => .{ .source_step = 1 },
+        'i' => if (k.repeat) null else .source_mark_in,
+        'o' => if (k.repeat) null else .source_mark_out,
+        'v' => if (k.repeat) null else .source_insert,
+        'b' => if (k.repeat) null else .source_overwrite,
+        else => null,
+    };
 }
 
 /// Keys: Space play · , . or ←/→ frame · Shift+←/→ 1 s · J/L 5 s · Home/End ·

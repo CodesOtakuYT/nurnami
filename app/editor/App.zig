@@ -21,7 +21,7 @@ const lui = @import("ui");
 const editor = @import("editor");
 const Ui = @import("Ui.zig");
 
-pub const Panel = enum { media, preview, inspector, timeline };
+pub const Panel = enum { media, source, preview, inspector, timeline };
 
 pub const Action = union(enum) {
     toggle_pause,
@@ -34,6 +34,16 @@ pub const Action = union(enum) {
     /// Timeline zoom: ×factor about the playhead; 0 = fit the project.
     zoom: f32,
     edit: editor.ProjectSession.Op,
+    /// The source monitor: the bin file `open` in it; play, step, scrub, mark
+    /// in / out, and put the marked span on the timeline.
+    source_open: u32,
+    source_toggle,
+    source_step: i8,
+    source_seek: struct { frac: f32, scrub: bool = false },
+    source_mark_in,
+    source_mark_out,
+    source_insert,
+    source_overwrite,
     quit,
 };
 
@@ -47,6 +57,12 @@ session: editor.ProjectSession = undefined,
 dock: lui.Dock(Panel) = .{},
 /// The preview cell's place as last set (window logical: x, y, w, h).
 preview_at: [4]f32 = .{ 0, 0, 0, 0 },
+/// The source monitor: a player of one bin file, its marks, its cell.
+source: ?struct { player: *rtm.Player, file: u32, in: ?i64 = null, out: ?i64 = null } = null,
+source_cell: flex.Node = undefined,
+source_at: [4]f32 = .{ 0, 0, 0, 0 },
+/// The panel keys go to (the last one pressed in).
+focus: Panel = .preview,
 view: editor.tracks.View = .{},
 
 atlas: text.Atlas,
@@ -94,9 +110,11 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
     // Placed each frame where the preview panel is (see update).
     a.preview_cell = flex.Node.init(.{ .absolute = true, .width = .{ .points = 1 }, .height = .{ .points = 1 } });
     a.win_layout.add(a.preview_cell);
-    // (media | preview | inspector) over the timeline.
+    a.source_cell = flex.Node.init(.{ .absolute = true, .width = .{ .points = 1 }, .height = .{ .points = 1 } });
+    a.win_layout.add(a.source_cell);
+    // (media | source | program | inspector) over the timeline.
     const d = &a.dock;
-    const row = d.split(false, 0.17, d.leaf(&.{.media}), d.split(false, 0.78, d.leaf(&.{.preview}), d.leaf(&.{.inspector})));
+    const row = d.split(false, 0.15, d.leaf(&.{.media}), d.split(false, 0.45, d.leaf(&.{.source}), d.split(false, 0.72, d.leaf(&.{.preview}), d.leaf(&.{.inspector}))));
     d.setRoot(d.split(true, 0.64, row, d.leaf(&.{.timeline})));
     a.overlay_layout = flex.Node.init(.{});
     a.win = try rtm.Window.create(rt, "nurnami-edit", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.06, 0.06, 0.07, 1 } } });
@@ -122,6 +140,7 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
 }
 
 pub fn deinit(a: *App) void {
+    if (a.source) |src| src.player.destroy();
     a.session.deinit();
     a.win.destroy(); // the player and the overlay live in its tree
     a.dev.ctx.device.deviceWaitIdle() catch {};
@@ -170,6 +189,7 @@ fn actOrFail(a: *App, action: Action) !void {
     const p = a.player();
     switch (action) {
         .toggle_pause => {
+            if (a.source) |src| src.player.setPaused(true);
             if (p.finished()) {
                 try p.seek(0, .exact);
                 p.setPaused(false);
@@ -198,19 +218,74 @@ fn actOrFail(a: *App, action: Action) !void {
             a.view.start = @max(0, head - @as(i64, @intFromFloat(hx * a.view.ns_per_px)));
         },
         .edit => |op| try a.session.apply(op),
+        .source_open => |i| try a.openSource(i),
+        .source_toggle => if (a.source) |src| {
+            const sp = src.player;
+            if (sp.finished()) try sp.seek(src.in orelse 0, .exact);
+            const play = sp.paused() or sp.finished();
+            if (play) a.player().setPaused(true); // one monitor plays at a time
+            sp.setPaused(!play);
+        },
+        .source_step => |d| if (a.source) |src| {
+            src.player.setPaused(true);
+            const f = src.player.view.queue.fps_ns;
+            try src.player.seek(src.player.position() + d * (if (f > 0) f else std.time.ns_per_s / 30), .exact);
+        },
+        .source_seek => |sk| if (a.source) |src| try src.player.seek(@intFromFloat(std.math.clamp(sk.frac, 0, 1) * @as(f32, @floatFromInt(src.player.duration()))), if (sk.scrub) .scrub else .exact),
+        .source_mark_in => if (a.source) |*src| {
+            src.in = src.player.shown() orelse src.player.position();
+            if (src.out) |o| if (o <= src.in.?) {
+                src.out = null;
+            };
+        },
+        .source_mark_out => if (a.source) |*src| {
+            const f = src.player.view.queue.fps_ns;
+            src.out = (src.player.shown() orelse src.player.position()) + @divTrunc(if (f > 0) f else std.time.ns_per_s / 30, 2);
+            if (src.in) |i| if (i >= src.out.?) {
+                src.in = null;
+            };
+        },
+        .source_insert, .source_overwrite => if (a.source) |src| {
+            const span: editor.ProjectSession.Span = .{ .source = src.file, .in = src.in orelse 0, .out = src.out orelse a.session.project.sources.items[src.file].duration };
+            try a.session.apply(if (action == .source_insert) .{ .insert = span } else .{ .overwrite = span });
+        },
         .quit => a.quit = true,
     }
 }
 
-/// Per frame, before the runtime ticks: the video follows the preview panel;
-/// files dropped on the window go into the bin.
-pub fn update(a: *App) !void {
-    const r = a.dock.rectOf(.preview) orelse lui.Ui.Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
-    const at: [4]f32 = .{ r.x, r.y, @max(1, r.w), @max(1, r.h) };
-    if (!std.meta.eql(at, a.preview_at)) {
-        a.preview_at = at;
-        a.preview_cell.setStyle(.{ .absolute = true, .inset = .{ .left = at[0], .top = at[1] }, .width = .{ .points = at[2] }, .height = .{ .points = at[3] } });
+/// The bin file `i` in the source monitor (paused at its start, marks cleared).
+fn openSource(a: *App, i: u32) !void {
+    if (a.source) |src| {
+        if (src.file == i) return;
+        src.player.destroy();
+        a.source = null;
     }
+    const path = a.session.project.sources.items[i].path;
+    const p = try rtm.Player.create(a.rt, a.win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = a.source_cell });
+    p.setPaused(true);
+    a.overlay.raise(); // the panels stay above it
+    a.source = .{ .player = p, .file = i };
+}
+
+/// Monitor `cell`'s place: where the dock shows panel `p` (1×1 when hidden).
+fn placeCell(a: *App, cell: flex.Node, p: Panel, last: *[4]f32) void {
+    const r = a.dock.rectOf(p) orelse lui.Ui.Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
+    // The monitors' controls take the panel's bottom 44 px (source) — the picture
+    // above them.
+    const ctl: f32 = if (p == .source) 44 else 0;
+    const at: [4]f32 = .{ r.x, r.y, @max(1, r.w), @max(1, r.h - ctl) };
+    if (std.meta.eql(at, last.*)) return;
+    last.* = at;
+    cell.setStyle(.{ .absolute = true, .inset = .{ .left = at[0], .top = at[1] }, .width = .{ .points = at[2] }, .height = .{ .points = at[3] } });
+}
+
+/// Per frame, before the runtime ticks: the monitors follow their panels; files
+/// dropped on the window go into the bin.
+pub fn update(a: *App) !void {
+    a.placeCell(a.preview_cell, .preview, &a.preview_at);
+    a.placeCell(a.source_cell, .source, &a.source_at);
+    // One monitor plays at a time.
+    if (a.source) |src| if (!src.player.paused() and !a.player().paused()) src.player.setPaused(true);
     const drops = try a.win.takeDrops();
     defer {
         for (drops) |d| a.rt.gpa.free(d);

@@ -206,7 +206,11 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                     r.select = null;
                     r.op = .{ .toggle_select = c.id };
                     view.drag = .none;
-                } else r.select = if (s.isSelected(c.id) and s.sel.items.len > 1) null else c.id;
+                } else {
+                    r.select = if (s.isSelected(c.id) and s.sel.items.len > 1) null else c.id;
+                    // The playhead goes where the clip was pressed.
+                    r.land = std.math.clamp(t_ptr, 0, dur - 1);
+                }
                 if (!u.mods.shift) {
                     const x0 = xOf(view, c.at);
                     const x1 = xOf(view, c.end());

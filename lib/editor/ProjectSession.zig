@@ -32,6 +32,12 @@ pub const Op = union(enum) {
     duplicate,
     /// The selection (with links) earlier / later by frames.
     nudge: i32,
+    /// A span of a file at the playhead, its video on the first video track and
+    /// its audio on the first audio track (linked): `insert` pushes everything
+    /// from the playhead on (every track) later by its length; `overwrite`
+    /// replaces what's under it on those tracks.
+    insert: Span,
+    overwrite: Span,
     toggle_select: Project.ClipId,
     select_all,
     toggle_snap,
@@ -345,6 +351,8 @@ pub fn frameNs(s: *const ProjectSession) i64 {
     return if (f > 0) f else std.time.ns_per_s / 30;
 }
 
+pub const Span = struct { source: Project.SourceId, in: i64, out: i64 };
+
 pub const Copied = struct {
     track: usize,
     source: Project.SourceId,
@@ -558,6 +566,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try s.sync(head);
             s.sayf(if (op == .set_in) .trimmed_in else .trimmed_out, "Trimmed", .{});
         },
+        .insert, .overwrite => |x| try s.editSpan(x, op == .insert, head),
         .place => |x| {
             const src = p.sources.items[x.source];
             const len = src.duration;
@@ -615,6 +624,77 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         .select => |id| if (id) |x| s.setSelection(&.{x}) else s.setSelection(&.{}),
         .seek => |sk| try s.player.seek(sk.t, if (sk.scrub) .scrub else .exact),
     }
+}
+
+/// Insert / overwrite (see Op): one undo step.
+fn editSpan(s: *ProjectSession, x: Span, insert: bool, at: i64) !void {
+    const p = &s.project;
+    const gpa = s.gpa;
+    const src = p.sources.items[x.source];
+    const len = x.out - x.in;
+    if (len < Project.min_clip) return s.sayf(.refused, "Mark a longer span", .{});
+    // Target tracks: the first of each kind the file has (made if missing).
+    var targets: [2]?usize = .{ null, null };
+    inline for (.{ Project.Kind.video, Project.Kind.audio }, 0..) |k, ki| if (if (k == .video) src.has_video else src.has_audio) {
+        for (p.tracks.items, 0..) |t, i| if (t.kind == k) {
+            targets[ki] = i;
+            break;
+        };
+        if (targets[ki] == null) {
+            try p.apply(.{ .add_track = k });
+            targets[ki] = p.tracks.items.len - 1;
+        }
+    };
+    var edits: std.ArrayList(Project.Edit) = .empty;
+    defer edits.deinit(gpa);
+    // New ids are handed out in order (split and place take the next one): track
+    // them to refer to right parts made by splits.
+    var next = p.next_id;
+    if (insert) {
+        // Every track: split what crosses the playhead, then move everything from
+        // it on later by `len` (latest first, so nothing collides).
+        var movers: std.ArrayList(struct { id: Project.ClipId, track: usize, at: i64 }) = .empty;
+        defer movers.deinit(gpa);
+        for (p.tracks.items, 0..) |*t, ti| for (t.clips.items) |c| {
+            if (c.at >= at) {
+                try movers.append(gpa, .{ .id = c.id, .track = ti, .at = c.at });
+            } else if (c.end() > at and at - c.at >= Project.min_clip and c.end() - at >= Project.min_clip) {
+                try edits.append(gpa, .{ .split = .{ .clip = c.id, .at = at, .right_link = if (c.link != 0) c.link ^ 0x5a5a else 0 } });
+                try movers.append(gpa, .{ .id = next, .track = ti, .at = at });
+                next += 1;
+            }
+        };
+        std.mem.sort(@TypeOf(movers.items[0]), movers.items, {}, struct {
+            fn later(_: void, a: @TypeOf(movers.items[0]), b: @TypeOf(movers.items[0])) bool {
+                return a.at > b.at;
+            }
+        }.later);
+        for (movers.items) |m| try edits.append(gpa, .{ .move = .{ .clip = m.id, .track = m.track, .at = m.at + len } });
+    } else {
+        // The target tracks: clear [at, at+len) — trim what crosses its edges,
+        // split what spans it, remove what's inside.
+        const end = at + len;
+        for (targets) |tg| if (tg) |ti| for (p.tracks.items[ti].clips.items) |c| {
+            if (c.end() <= at or c.at >= end) continue;
+            if (c.at >= at and c.end() <= end) {
+                try edits.append(gpa, .{ .remove = .{ .clip = c.id } });
+            } else if (c.at < at and c.end() > end) {
+                // Spans it: split at the end, trim the left part to the start.
+                try edits.append(gpa, .{ .split = .{ .clip = c.id, .at = end } });
+                next += 1;
+                try edits.append(gpa, .{ .trim_out = .{ .clip = c.id, .out = c.in + (at - c.at) } });
+            } else if (c.at < at) {
+                try edits.append(gpa, .{ .trim_out = .{ .clip = c.id, .out = c.in + (at - c.at) } });
+            } else {
+                try edits.append(gpa, .{ .trim_in = .{ .clip = c.id, .in = c.in + (end - c.at) } });
+            }
+        };
+    }
+    const link = s.newLink();
+    for (targets) |tg| if (tg) |ti| try edits.append(gpa, .{ .place = .{ .track = ti, .source = x.source, .in = x.in, .out = x.out, .at = at, .link = link } });
+    p.applyAll(edits.items) catch |e| return s.refused(e);
+    try s.sync(at);
+    s.sayf(.moved, "{s} {s} ({d:.1} s)", .{ if (insert) "Inserted" else "Overwrote with", std.fs.path.basename(src.path), @as(f64, @floatFromInt(len)) / 1e9 });
 }
 
 /// Sorting clips by time (latest first when moving later).
