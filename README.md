@@ -114,6 +114,8 @@ headless, which is how the test suite runs.
 | `lib/container` | FFmpeg demux / mux (packets only) |
 | `lib/media` | decode, encode, edit lists, playback, audio mix, compositing (`composite.comp`), thumbnails, GPU waveforms, frame interpolation |
 | `lib/text`, `lib/vector`, `lib/flex` | shaping and GPU glyphs (HarfBuzz / FreeType / SheenBidi), vector graphics (ThorVG import, GPU raster), flexbox layout (Yoga) |
+| `lib/ml`, `lib/fft`, `lib/annotate` | cooperative-matrix kernels and optical flow, GPU FFT, drawing over video |
+| `lib/formats`, `lib/geom` | pixel-format tables (DRM / Vulkan / SPA), geometry |
 | `lib/ui` | an immediate-mode UI library (widgets, docking, text input) drawn on the GPU |
 | `lib/scene`, `lib/runtime` | views, input routing, windows and layers, players and the compositor |
 | `lib/timeline` | the editing model: projects, tracks, clips, transforms, keyframes, undo — pure data |
