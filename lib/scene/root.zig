@@ -153,6 +153,11 @@ pub const Painter = struct {
         p.quads.rect(x * p.k, y * p.k, w * p.k, h * p.k, color, radius * p.k) catch {};
     }
 
+    /// Vertical gradient, `top` → `bottom` (premultiplied sRGB, as `rect`), eased.
+    pub fn gradient(p: Painter, x: f32, y: f32, w: f32, h: f32, top: [4]f32, bottom: [4]f32) void {
+        p.quads.gradient(x * p.k, y * p.k, w * p.k, h * p.k, top, bottom) catch {};
+    }
+
     /// 1-unit outline.
     pub fn frame(p: Painter, x: f32, y: f32, w: f32, h: f32, color: [4]f32) void {
         p.rect(x, y, w, 1, color);

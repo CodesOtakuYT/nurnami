@@ -16,7 +16,10 @@ const Shader = @import("Shader.zig");
 const Recorder = @import("Recorder.zig");
 const color = @import("color.zig");
 
-pub const Mode = enum(u32) { solid = 0, image = 1, coverage = 2 };
+/// solid: `color`; image: texture × color; coverage: color × texture.r;
+/// gradient: `color` at the top edge easing to `color_end` at the bottom (smooth,
+/// dithered against banding).
+pub const Mode = enum(u32) { solid = 0, image = 1, coverage = 2, gradient = 3 };
 
 pub const Quad = extern struct {
     /// x, y, w, h in pixels.
@@ -30,6 +33,8 @@ pub const Quad = extern struct {
     texture: u32 = 0,
     sampler: u32 = 0,
     mode: Mode = .solid,
+    /// Gradient end color (bottom edge), linear premultiplied.
+    color_end: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
 ctx: *const Context,
@@ -58,6 +63,12 @@ pub fn add(self: *Quads, q: Quad) !void {
 pub fn rect(self: *Quads, x: f32, y: f32, w: f32, h: f32, srgb: [4]f32, radius: f32) !void {
     if (w <= 0 or h <= 0) return;
     try self.add(.{ .rect = .{ x, y, w, h }, .color = color.srgbToLinear(srgb), .radius = radius });
+}
+
+/// A vertical gradient (colors as for `rect`): `top` at the top edge easing to
+/// `bottom` at the bottom edge.
+pub fn gradient(self: *Quads, x: f32, y: f32, w: f32, h: f32, top: [4]f32, bottom: [4]f32) !void {
+    try self.add(.{ .rect = .{ x, y, w, h }, .color = color.srgbToLinear(top), .color_end = color.srgbToLinear(bottom), .mode = .gradient });
 }
 
 /// Draw everything added since the last draw, in order, into `area` of the current

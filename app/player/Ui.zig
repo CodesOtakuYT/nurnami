@@ -304,12 +304,9 @@ pub fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget)
     }
 
     if (show) {
-        // Shades behind the bar and the title (stacked bands ≈ a gradient).
-        for (0..8) |i| {
-            const f: f32 = @floatFromInt(i);
-            g.rect(0, l.bar.y - 40 + f * 5, w, bar_h + 40 - f * 5, .{ 0, 0, 0, 0.07 });
-            g.rect(0, 0, w, 70 - f * 8, .{ 0, 0, 0, 0.06 });
-        }
+        // Soft shades so the controls read on any picture: eased, dithered.
+        g.gradient(0, l.bar.y - 90, w, bar_h + 90, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0.62 });
+        g.gradient(0, 0, w, 110, .{ 0, 0, 0, 0.5 }, .{ 0, 0, 0, 0 });
         // Title (and playlist position).
         const name = std.fs.path.basename(p.path);
         const tw = d.txt(&a.font_big, 20, 16, white, name);

@@ -1,7 +1,8 @@
 #version 460
 #extension GL_EXT_descriptor_heap : require
 #extension GL_EXT_nonuniform_qualifier : require
-// Modes: 0 solid, 1 image (premultiplied texture × color), 2 coverage (color × r).
+// Modes: 0 solid, 1 image (premultiplied texture × color), 2 coverage (color × r),
+// 3 gradient (color → color_end top to bottom, smoothstep-eased, dithered).
 // Rounded corners by a signed-distance box with a one-pixel antialiased edge.
 // Output is premultiplied (blend: one, one-minus-src-alpha).
 layout(descriptor_heap) uniform texture2D textures[];
@@ -12,10 +13,18 @@ layout(location = 2) in vec2 local;
 layout(location = 3) flat in vec2 half_size;
 layout(location = 4) flat in float radius;
 layout(location = 5) flat in uvec3 tex;
+layout(location = 6) flat in vec4 color_end;
+layout(location = 7) in float along;
 layout(location = 0) out vec4 out_color;
 void main() {
     vec4 c = color;
-    if (tex.z == 1u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv);
+    if (tex.z == 3u) {
+        c = mix(color, color_end, smoothstep(0.0, 1.0, along));
+        // ±½ LSB of 8-bit output: soft gradients don't band after the compositor's
+        // conversion.
+        float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        c += (n - 0.5) / 255.0 * c.a;
+    } else if (tex.z == 1u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv);
     else if (tex.z == 2u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv).r;
     if (radius > 0.0) {
         vec2 d = abs(local) - (half_size - radius);
