@@ -45,6 +45,9 @@ pending: ?struct { t: i64, how: media.VideoSource.SeekMode } = null,
 /// began). Scrub landings hold their frame — playing on between them made the
 /// picture run forward and jump back to the next keyframe.
 scrub_then: ?@FieldType(@FieldType(State, "landing"), "then") = null,
+/// Scrubbing: the landing in flight is the exact refine of a keyframe landing
+/// (the pointer rested long enough for it); a new scrub interrupts it at once.
+refining: bool = false,
 state: State = .{ .landing = .{ .target = 0, .then = .playing } },
 
 /// The playback state machine. Every transition is in `update` or a command below.
@@ -160,9 +163,18 @@ pub fn update(p: *Player) !void {
     switch (p.state) {
         .landing => |l| if (p.video.landed) |at| if (p.pending) |next| {
             p.pending = null;
+            p.refining = false;
             try p.video.seek(next.t, next.how);
             log.debug("landed {d} ms, next seek {d} ms", .{ @divTrunc(at, std.time.ns_per_ms), @divTrunc(next.t, std.time.ns_per_ms) });
+        } else if (p.scrub_then != null and !p.refining and at != l.target) {
+            // Scrubbing and the keyframe is on screen with nothing newer asked:
+            // refine to the exact frame under the pointer (interrupted by the next
+            // scrub). The keyframe stays shown meanwhile.
+            p.refining = true;
+            try p.video.seek(l.target, .exact);
+            log.debug("scrub landed {d} ms, refining to {d} ms", .{ @divTrunc(at, std.time.ns_per_ms), @divTrunc(l.target, std.time.ns_per_ms) });
         } else {
+            p.refining = false;
             // Video is on its first frame at the new position: the clock starts there.
             if (p.sound) |s| try s.restart(at);
             switch (l.then) {
@@ -268,13 +280,14 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
     };
     const then: Then = if (mode == .scrub) .paused else if (p.scrub_then) |st| st else if (p.paused()) .paused else .playing;
     if (mode != .scrub) p.scrub_then = null;
-    if (p.state == .landing and p.video.landed == null) {
+    if (p.state == .landing and p.video.landed == null and !p.refining) {
         p.pending = .{ .t = t, .how = how };
         p.state.landing.target = t;
         p.state.landing.then = then;
         return;
     }
     p.pending = null;
+    p.refining = false;
     if (p.sound) |s| s.stop();
     try p.video.seek(t, how);
     p.to(.{ .landing = .{ .target = t, .then = then } });
