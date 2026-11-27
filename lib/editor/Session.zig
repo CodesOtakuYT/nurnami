@@ -208,6 +208,14 @@ pub fn apply(s: *Session, op: Op) !void {
     }
 }
 
+/// The running export, handed over (to an `Exports`): the session no longer
+/// reports it, and `deinit` doesn't wait for it.
+pub fn detachJob(s: *Session) ?*media.cut.Job {
+    const j = s.job;
+    s.job = null;
+    return j;
+}
+
 /// Per frame: a finished export reports.
 pub fn update(s: *Session) void {
     if (s.job) |j| if (j.done()) {
