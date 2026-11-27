@@ -89,6 +89,9 @@ pub fn save(gpa: std.mem.Allocator, p: *const Project, path: []const u8) ![]u8 {
     };
     var w: std.Io.Writer.Allocating = .init(gpa);
     errdefer w.deinit();
+    // The format is a big type (clips, keys, styles, markers): the serializer
+    // walks it at compile time.
+    @setEvalBranchQuota(20000);
     try std.zon.stringify.serialize(saved, .{ .emit_default_optional_fields = false }, &w.writer);
     try w.writer.writeByte('\n');
     return w.toOwnedSlice();
@@ -108,6 +111,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, path: []const u8, locate:
     defer arena.deinit();
     const a = arena.allocator();
     const src = try a.dupeSentinel(u8, bytes, 0);
+    @setEvalBranchQuota(20000);
     var diag: std.zon.parse.Diagnostics = undefined;
     const saved = std.zon.parse.fromSlice(Saved, .{ .gpa = gpa, .arena = a, .source = src, .diagnostics = &diag, .ignore_unknown_fields = true }) catch |e| {
         if (e == error.ParseZon) diag.log(path);

@@ -442,11 +442,11 @@ fn splitChange(base: *Project.Transform, keys: *Project.Keys, now: Project.Trans
         }
     }
     // Not animatable (fades, dissolve …): the base.
-    inline for (std.meta.fields(Project.Transform)) |fd| {
+    inline for (@typeInfo(Project.Transform).@"struct".field_names) |name| {
         const animatable = comptime for (Project.animated) |a| {
-            if (std.mem.eql(u8, a, fd.name)) break true;
+            if (std.mem.eql(u8, a, name)) break true;
         } else false;
-        if (!animatable) @field(base, fd.name) = @field(want, fd.name);
+        if (!animatable) @field(base, name) = @field(want, name);
     }
 }
 
