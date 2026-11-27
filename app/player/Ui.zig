@@ -26,14 +26,29 @@ const hide_after_ns = 2500 * std.time.ns_per_ms;
 /// App-side UI state (the rest lives in `remember` slots).
 pub const State = struct {
     osd_until: i64 = 0,
-    /// The seek bar is being dragged (scrubbing).
+    /// The seek bar or the timeline strip is being dragged (scrubbing).
     seeking: bool = false,
+    /// While scrubbing: where the pointer is, as a fraction of what's dragged.
+    /// Scrub landings are keyframes (seconds behind), so whatever is dragged shows
+    /// this, not the frame on screen — else it jumps back and forth.
+    drag: ?f32 = null,
+
     /// The pointer is over the control bar (keeps it up).
     over_controls: bool = false,
 
     /// Show the controls for a while (any interaction).
     pub fn poke(s: *State) void {
         s.osd_until = sys.time.monotonicNs() + hide_after_ns;
+    }
+
+    pub fn dragTo(s: *State, f: f32) void {
+        s.seeking = true;
+        s.drag = f;
+    }
+
+    pub fn dragEnd(s: *State) void {
+        s.seeking = false;
+        s.drag = null;
     }
 };
 
@@ -194,18 +209,16 @@ fn seekBar(u: *Ui, a: *App) void {
     defer holder.end();
     // While dragging, the thumb stays where it's dragged: scrub landings are
     // keyframes (seconds apart), and showing those made the thumb jump back and forth.
-    const drag_frac = u.remember(?f32, null);
-    if (!a.ui_state.seeking) drag_frac.* = null;
-    const frac: f32 = drag_frac.* orelse if (dur > 0) std.math.clamp(@as(f32, @floatFromInt(p.position())) / @as(f32, @floatFromInt(dur)), 0, 1) else 0;
+    const frac: f32 = (if (a.edit_dragging) null else a.ui_state.drag) orelse if (dur > 0) std.math.clamp(@as(f32, @floatFromInt(p.position())) / @as(f32, @floatFromInt(dur)), 0, 1) else 0;
     const s = w.slider(u, M.init().fillMaxWidth(), frac, .{ .always_thumb = false, .thumb = 14 });
     const fd: f32 = @floatFromInt(dur);
     if (s.dragged) |f| {
-        a.ui_state.seeking = true;
-        drag_frac.* = f;
+        a.ui_state.dragTo(f);
+        a.edit_dragging = false;
         a.act(.{ .seek_to = .{ .frac = f, .scrub = true } });
     }
     if (s.interaction.released) {
-        a.ui_state.seeking = false;
+        a.ui_state.dragEnd();
         a.act(.{ .seek_to = .{ .frac = s.interaction.fraction[0] } });
     }
     if ((s.interaction.hovered or s.interaction.pressed) and s.interaction.rect.w > 0) {
@@ -422,7 +435,7 @@ fn editPanel(u: *Ui, a: *App) void {
         const bar = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
         defer bar.end();
         _ = u.icon(.{}, icons.scissors, 18, u.theme.colors.primary);
-        const head = e.playhead(a) orelse 0;
+        const head: i64 = if (a.edit_dragging) if (a.ui_state.drag) |f| @intFromFloat(f * @as(f32, @floatFromInt(t.duration()))) else e.playhead(a) orelse 0 else e.playhead(a) orelse 0;
         u.textf(M.init().margin(.xy(8, 0)), .{}, "{f}  /  {f}", .{ Time{ .ns = head }, Time{ .ns = t.duration() } });
         u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} clip{s}", .{ t.clips.items.len, if (t.clips.items.len == 1) "" else "s" });
         u.spacer(M.init().weighted(1));
@@ -449,11 +462,12 @@ fn editPanel(u: *Ui, a: *App) void {
     if (it.pressed and dur > 0) {
         const at: i64 = @intFromFloat(it.fraction[0] * @as(f32, @floatFromInt(dur)));
         if (it.began) if (t.locate(at)) |l| a.act(.{ .edit = .{ .select = l.clip } });
-        a.ui_state.seeking = true;
+        a.ui_state.dragTo(it.fraction[0]);
+        a.edit_dragging = true;
         a.act(.{ .edit = .{ .seek = .{ .t = at, .scrub = true } } });
     }
     if (it.released and dur > 0) {
-        a.ui_state.seeking = false;
+        a.ui_state.dragEnd();
         a.act(.{ .edit = .{ .seek = .{ .t = @intFromFloat(it.fraction[0] * @as(f32, @floatFromInt(dur))) } } });
     }
     const fa = u.frameAllocator();
@@ -492,7 +506,7 @@ fn editPanel(u: *Ui, a: *App) void {
         .tiles = tiles.items,
         .clips = fracs,
         .selected = e.selected,
-        .head = if (e.playhead(a)) |h| @as(f32, @floatFromInt(h)) / @as(f32, @floatFromInt(@max(dur, 1))) else null,
+        .head = if (a.edit_dragging) a.ui_state.drag else if (e.playhead(a)) |h| @as(f32, @floatFromInt(h)) / @as(f32, @floatFromInt(@max(dur, 1))) else null,
         .colors = .{ u.theme.colors.primary, withAlpha(u.theme.colors.primary, 0.6) },
         .outline = u.theme.colors.on_surface,
     };

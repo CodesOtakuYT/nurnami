@@ -175,6 +175,8 @@ trackers: std.ArrayList(*annotate.Tracker) = .empty,
 track_refresh_at: i64 = 0,
 /// Edit mode: the cut timeline of the current file, its preview and export.
 edit: Edit = .{},
+/// The drag in Ui.State.drag is the timeline strip's (not the seek bar's).
+edit_dragging: bool = false,
 quit: bool = false,
 
 // layout (owned; freed after the layers)
