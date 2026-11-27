@@ -41,6 +41,10 @@ volume: f32 = 1,
 /// A seek requested while the previous one is still landing: issued the moment it
 /// lands (scrubbing shows every landing instead of none).
 pending: ?struct { t: i64, how: media.VideoSource.SeekMode } = null,
+/// Scrubbing: what to do after the drag ends (playing or paused, as before it
+/// began). Scrub landings hold their frame — playing on between them made the
+/// picture run forward and jump back to the next keyframe.
+scrub_then: ?@FieldType(@FieldType(State, "landing"), "then") = null,
 state: State = .{ .landing = .{ .target = 0, .then = .playing } },
 
 /// The playback state machine. Every transition is in `update` or a command below.
@@ -255,13 +259,22 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
         .scrub => .keyframe,
         .exact => .exact,
     };
+    const Then = @FieldType(@FieldType(State, "landing"), "then");
+    // Entering a scrub: remember where playback goes after it.
+    if (mode == .scrub and p.scrub_then == null) p.scrub_then = switch (p.state) {
+        .landing => |l| l.then,
+        .paused => .paused,
+        else => .playing,
+    };
+    const then: Then = if (mode == .scrub) .paused else if (p.scrub_then) |st| st else if (p.paused()) .paused else .playing;
+    if (mode != .scrub) p.scrub_then = null;
     if (p.state == .landing and p.video.landed == null) {
         p.pending = .{ .t = t, .how = how };
         p.state.landing.target = t;
+        p.state.landing.then = then;
         return;
     }
     p.pending = null;
-    const then: @FieldType(@FieldType(State, "landing"), "then") = if (p.paused()) .paused else .playing;
     if (p.sound) |s| s.stop();
     try p.video.seek(t, how);
     p.to(.{ .landing = .{ .target = t, .then = then } });

@@ -1187,6 +1187,41 @@ test "player: pause freezes, seek is exact" {
     try std.testing.expect(p.position() < 1900 * std.time.ns_per_ms);
 }
 
+test "player: scrub landings hold their frame; release resumes playing" {
+    const gpa = std.testing.allocator;
+    const rt = try Runtime.create(gpa);
+    defer rt.destroy();
+    const w = try Window.create(rt, "scrub test", .{ .width = 640, .height = 360, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
+    defer w.destroy();
+    const p = try Player.create(rt, w.root, .{ .path = @import("test_media").av, .width = 640, .height = 360, .looping = false });
+    const Playing = struct {
+        fn f(x: *Player) bool {
+            return x.state == .playing and x.position() > 200 * std.time.ns_per_ms;
+        }
+    };
+    try rt.pumpUntil(p, Playing.f);
+    // A drag: several scrub seeks, then let the last land.
+    for ([_]i64{ 800, 1200, 1600 }) |ms| try p.seek(ms * std.time.ns_per_ms, .scrub);
+    const Held = struct {
+        fn f(x: *Player) bool {
+            return x.state == .paused;
+        }
+    };
+    try rt.pumpUntil(p, Held.f);
+    // Held: nothing plays on while the pointer rests mid-drag.
+    const at = p.position();
+    for (0..30) |_| try rt.tick();
+    try std.testing.expectEqual(at, p.position());
+    // Release: an exact seek, and playback resumes as it was before the drag.
+    try p.seek(1600 * std.time.ns_per_ms, .exact);
+    const Resumed = struct {
+        fn f(x: *Player) bool {
+            return x.state == .playing and x.position() > 1700 * std.time.ns_per_ms;
+        }
+    };
+    try rt.pumpUntil(p, Resumed.f);
+}
+
 test "one stream, two views: both draw every frame; slots outlive the slower view" {
     const gpa = std.testing.allocator;
     const rt = try Runtime.create(gpa);
