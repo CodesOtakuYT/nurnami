@@ -3,9 +3,11 @@
 //! state. Editing itself is an editor.ProjectSession (a multi-track project, the
 //! player playing it, thumbnails).
 //!
-//! Layout: the window root is a column — the preview cell (grows; the video is
-//! letterboxed in it) over a fixed-height space for the panel; one transparent
-//! full-window views layer on top draws the panel, the title and toasts (Ui).
+//! Layout: the window root is a column — a row of the media bin's space, the
+//! preview cell (grows; the video tracks are letterboxed in it) and the
+//! inspector's space, over a fixed-height space for the timeline panel; one
+//! transparent full-window views layer on top draws the bin, the inspector, the
+//! panel, the preview handles and toasts (Ui).
 const App = @This();
 const std = @import("std");
 const rtm = @import("runtime");
@@ -20,8 +22,10 @@ const lui = @import("ui");
 const editor = @import("editor");
 const Ui = @import("Ui.zig");
 
-/// The panel's height (logical px).
-pub const panel_h = 330;
+/// The panel's height and the side columns' widths (logical px).
+pub const panel_h = 300;
+pub const bin_w = 260;
+pub const inspector_w = 290;
 
 pub const Action = union(enum) {
     toggle_pause,
@@ -52,6 +56,13 @@ vectors: vector.Renderer,
 toast: struct { buf: [128]u8 = undefined, len: usize = 0, until: i64 = 0, icon: []const u8 = icons.info } = .{},
 loop: bool = false,
 quit: bool = false,
+/// The bin's selected file.
+bin_selected: ?u32 = null,
+/// A transform being dragged (handles, inspector sliders): shown live, applied
+/// as one edit when the drag ends.
+pending: ?struct { clip: u64, xf: @import("timeline").Project.Transform } = null,
+/// The preview handles' drag: what it grabbed and where it started.
+handle: ?struct { mode: enum { move, scale }, start_xf: @import("timeline").Project.Transform, start_ptr: [2]f32, start_box: [4]f32 } = null,
 
 win_layout: flex.Node = undefined,
 preview_cell: flex.Node = undefined,
@@ -81,8 +92,12 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
     };
     // Window: preview cell over the panel's space; the overlay over both.
     a.win_layout = flex.Node.init(.{ .direction = .column });
+    const top = flex.Node.init(.{ .direction = .row, .grow = 1 });
+    a.win_layout.add(top);
+    top.add(flex.Node.init(.{ .width = .{ .points = bin_w } }));
     a.preview_cell = flex.Node.init(.{ .grow = 1, .justify = .center, .align_items = .center });
-    a.win_layout.add(a.preview_cell);
+    top.add(a.preview_cell);
+    top.add(flex.Node.init(.{ .width = .{ .points = inspector_w } }));
     a.win_layout.add(flex.Node.init(.{ .height = .{ .points = panel_h } }));
     a.overlay_layout = flex.Node.init(.{});
     a.win = try rtm.Window.create(rt, "nurnami-edit", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.06, 0.06, 0.07, 1 } } });
@@ -178,8 +193,20 @@ fn actOrFail(a: *App, action: Action) !void {
     }
 }
 
-/// Per frame, before the runtime ticks.
+/// Per frame, before the runtime ticks: files dropped on the window go into the
+/// bin.
 pub fn update(a: *App) !void {
+    const drops = try a.win.takeDrops();
+    defer {
+        for (drops) |d| a.rt.gpa.free(d);
+        a.rt.gpa.free(drops);
+    }
+    if (drops.len > 0) {
+        const files = try a.rt.gpa.alloc([]const u8, drops.len);
+        defer a.rt.gpa.free(files);
+        for (files, drops) |*f, d| f.* = d;
+        _ = try a.session.importFiles(files);
+    }
 
     Ui.update(a);
 }

@@ -75,9 +75,209 @@ fn content(u: *Ui, a: *App) void {
     const root = u.column(M.init().fillMaxSize(), .{});
     defer root.end();
     for (u.keys()) |k| if (keymap(k.keysym, k.repeat)) |act| a.act(act);
-    u.spacer(M.init().weighted(1)); // the preview shows through
+    {
+        const top = u.row(M.init().fillMaxWidth().weighted(1), .{});
+        defer top.end();
+        bin(u, a);
+        preview(u, a);
+        inspector(u, a);
+    }
     panel(u, a);
     toast(u, a);
+}
+
+// ── media bin ─────────────────────────────────────────────────────────────
+
+fn bin(u: *Ui, a: *App) void {
+    const s = &a.session;
+    const pr = &s.project;
+    const col = u.column(M.init().width(App.bin_w).fillMaxHeight().background(u.theme.colors.surface).padding(.xy(10, 10)), .{ .spacing = 6 });
+    defer col.end();
+    {
+        const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
+        defer head.end();
+        _ = u.icon(.{}, icons.@"folder-open", 18, u.theme.colors.primary);
+        _ = u.text(.{}, "Media", .{ .face = .title });
+    }
+    _ = u.text(.{}, "Drop files on the window to import", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    const list = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 4 });
+    defer list.end();
+    for (pr.sources.items, 0..) |src, i| {
+        u.key(i + 1);
+        const on = if (a.bin_selected) |b| b == i else false;
+        const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 5)).rounded(8).background(if (on) .{ 1, 1, 1, 0.10 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 8, .cross = .center });
+        // The thumbnail at the file's middle.
+        const Thumb = struct {
+            tex: ?u32,
+            fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+                const t: *const @This() = @ptrCast(@alignCast(ctx));
+                p.rect(r, .{ 1, 1, 1, 0.08 }, 4);
+                if (t.tex) |x| p.image(r, x, .{ 0, 0, 1, 1 }, 4);
+            }
+        };
+        const th = u.frameAllocator().create(Thumb) catch break;
+        th.* = .{ .tex = if (s.thumbs.items[i]) |t| if (t.nearest(@divTrunc(src.duration, 2))) |pic| pic.sampled.slot() else null else null };
+        _ = u.canvas(M.init().size(64, 36), .{ .ctx = th, .draw = Thumb.draw });
+        {
+            const info = u.column(M.init().weighted(1), .{ .spacing = 1 });
+            defer info.end();
+            _ = u.text(.{}, std.fs.path.basename(src.path), .{});
+            u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{f}{s}{s}", .{ Time{ .ns = src.duration }, if (src.has_video) " · video" else "", if (src.has_audio) " · audio" else "" });
+        }
+        if (w.iconButton(u, icons.plus, .{ .size = 28, .icon_size = 16, .tooltip = "Place at the playhead (double-click)" }).clicked) a.act(.{ .edit = .{ .place = .{ .source = @intCast(i), .at = s.playhead() } } });
+        if (item.interaction.clicked) a.bin_selected = @intCast(i);
+        if (item.interaction.double_clicked) a.act(.{ .edit = .{ .place = .{ .source = @intCast(i), .at = s.playhead() } } });
+        item.end();
+    }
+}
+
+// ── preview handles ───────────────────────────────────────────────────────
+
+/// The selected video clip's box over the preview: drag inside to move it, a
+/// corner to scale it; applied as one edit on release.
+fn preview(u: *Ui, a: *App) void {
+    const s = &a.session;
+    const area = u.box(M.init().weighted(1).fillMaxHeight(), .{});
+    defer area.end();
+    const id = s.selected orelse return;
+    const c = s.project.clip(id) orelse return;
+    if (s.project.tracks.items[s.project.find(id).?.track].kind != .video) return;
+    const pl = a.player().view.placement() orelse return;
+    const origin = area.interaction.rect; // this area's place last frame
+    if (origin.w < 1) return;
+    const xf = if (a.pending) |pd| if (pd.clip == id) pd.xf else c.xf else c.xf;
+    const k = pl.rect[2] / @as(f32, @floatFromInt(s.canvas[0])); // screen px per canvas px
+    const toScreen = struct {
+        fn f(box: [4]f32, place: [4]f32, kk: f32) [4]f32 {
+            return .{ place[0] + box[0] * kk, place[1] + box[1] * kk, box[2] * kk, box[3] * kk };
+        }
+    }.f;
+    const cur = toScreen(s.clipBox(c.source, xf), pl.rect, k);
+    // The grab area stays where the drag began (its pointer is relative to it).
+    const grab = if (a.handle) |h| h.start_box else cur;
+    const hb = u.box(M.init().floatingOver().offsetBy(grab[0] - origin.x, grab[1] - origin.y).size(@max(8, grab[2]), @max(8, grab[3])).hoverable().withCursor(.grab), .{});
+    const it = hb.interaction;
+    const ptr: [2]f32 = .{ grab[0] + it.pointer[0], grab[1] + it.pointer[1] };
+    if (it.began) {
+        const corner = 16;
+        const near = for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |q| {
+            if (@abs(ptr[0] - (cur[0] + q[0] * cur[2])) < corner and @abs(ptr[1] - (cur[1] + q[1] * cur[3])) < corner) break true;
+        } else false;
+        a.handle = .{ .mode = if (near) .scale else .move, .start_xf = xf, .start_ptr = ptr, .start_box = cur };
+    }
+    if (a.handle) |h| if (it.pressed) {
+        var n = h.start_xf;
+        switch (h.mode) {
+            .move => {
+                n.x = h.start_xf.x + (ptr[0] - h.start_ptr[0]) / pl.rect[2];
+                n.y = h.start_xf.y + (ptr[1] - h.start_ptr[1]) / pl.rect[3];
+            },
+            .scale => {
+                const cx = h.start_box[0] + h.start_box[2] / 2;
+                const cy = h.start_box[1] + h.start_box[3] / 2;
+                const d0 = @max(1, @sqrt((h.start_ptr[0] - cx) * (h.start_ptr[0] - cx) + (h.start_ptr[1] - cy) * (h.start_ptr[1] - cy)));
+                const d1 = @sqrt((ptr[0] - cx) * (ptr[0] - cx) + (ptr[1] - cy) * (ptr[1] - cy));
+                n.scale = std.math.clamp(h.start_xf.scale * d1 / d0, 0.05, 8);
+            },
+        }
+        a.pending = .{ .clip = id, .xf = n };
+    };
+    if (it.released) {
+        if (a.pending) |pd| a.act(.{ .edit = .{ .transform = .{ .clip = pd.clip, .xf = pd.xf } } });
+        a.pending = null;
+        a.handle = null;
+    }
+    hb.end();
+    // The outline and corner handles where the clip is (or will be).
+    const Outline = struct {
+        box: [4]f32,
+        at: [2]f32,
+        fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+            _ = r;
+            const o: *const @This() = @ptrCast(@alignCast(ctx));
+            const b = o.box;
+            const x = b[0] - o.at[0];
+            const y = b[1] - o.at[1];
+            const col: [4]f32 = .{ 1, 1, 1, 0.9 };
+            p.rect(.{ .x = x, .y = y, .w = b[2], .h = 2 }, col, 0);
+            p.rect(.{ .x = x, .y = y + b[3] - 2, .w = b[2], .h = 2 }, col, 0);
+            p.rect(.{ .x = x, .y = y, .w = 2, .h = b[3] }, col, 0);
+            p.rect(.{ .x = x + b[2] - 2, .y = y, .w = 2, .h = b[3] }, col, 0);
+            for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |q| p.rect(.{ .x = x + q[0] * b[2] - 6, .y = y + q[1] * b[3] - 6, .w = 12, .h = 12 }, col, 3);
+        }
+    };
+    const ol = u.frameAllocator().create(Outline) catch return;
+    ol.* = .{ .box = cur, .at = .{ 0, 0 } };
+    // Drawn in window coordinates: a canvas over the whole area, offset back.
+    ol.box = .{ cur[0] - origin.x + origin.x, cur[1] - origin.y + origin.y, cur[2], cur[3] };
+    ol.at = .{ 0, 0 };
+    _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = ol, .draw = Outline.draw });
+}
+
+// ── inspector ─────────────────────────────────────────────────────────────
+
+fn inspector(u: *Ui, a: *App) void {
+    const s = &a.session;
+    const pr = &s.project;
+    const col = u.column(M.init().width(App.inspector_w).fillMaxHeight().background(u.theme.colors.surface).padding(.xy(14, 10)), .{ .spacing = 8 });
+    defer col.end();
+    {
+        const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
+        defer head.end();
+        _ = u.icon(.{}, icons.@"sliders-horizontal", 18, u.theme.colors.primary);
+        _ = u.text(.{}, "Inspector", .{ .face = .title });
+    }
+    const id = s.selected orelse {
+        _ = u.text(.{}, "Select a clip on the timeline", .{ .color = u.theme.colors.on_surface_dim });
+        return;
+    };
+    const c = pr.clip(id) orelse return;
+    const ti = pr.find(id).?.track;
+    const tr = &pr.tracks.items[ti];
+    _ = u.text(.{}, std.fs.path.basename(pr.sources.items[c.source].path), .{});
+    u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "on the timeline {f} – {f}", .{ Time{ .ns = c.at }, Time{ .ns = c.end() } });
+    u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "from the file {f} – {f}", .{ Time{ .ns = c.in }, Time{ .ns = c.out } });
+    u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "length {f}", .{Time{ .ns = c.len() }});
+    u.spacer(M.init().height(6));
+    switch (tr.kind) {
+        .video => {
+            _ = u.text(.{}, "Transform", .{ .face = .title });
+            const xf = if (a.pending) |pd| if (pd.clip == id) pd.xf else c.xf else c.xf;
+            var n = xf;
+            var changed = false;
+            var done = false;
+            inline for (.{
+                .{ "Position X", "x", -1.0, 1.0 },
+                .{ "Position Y", "y", -1.0, 1.0 },
+                .{ "Scale", "scale", 0.05, 2.0 },
+                .{ "Opacity", "opacity", 0.0, 1.0 },
+            }, 0..) |f, i| {
+                u.key(100 + i);
+                const lo: f32 = f[2];
+                const hi: f32 = f[3];
+                const v = @field(xf, f[1]);
+                u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{s}  {d:.2}", .{ f[0], v });
+                const sl = w.slider(u, M.init().fillMaxWidth(), (v - lo) / (hi - lo), .{});
+                if (sl.dragged) |fr| {
+                    @field(n, f[1]) = lo + fr * (hi - lo);
+                    changed = true;
+                }
+                if (sl.interaction.released) done = true;
+            }
+            if (changed) a.pending = .{ .clip = id, .xf = n };
+            if (done) {
+                if (a.pending) |pd| a.act(.{ .edit = .{ .transform = .{ .clip = pd.clip, .xf = pd.xf } } });
+                a.pending = null;
+            }
+            if (w.textButton(u, "Reset transform", .{ .icon = icons.@"rotate-ccw" }).clicked) a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = .{} } } });
+        },
+        .audio => {
+            _ = u.text(.{}, "Track", .{ .face = .title });
+            u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "Gain  {d:.2}", .{tr.gain});
+            const sl = w.slider(u, M.init().fillMaxWidth(), tr.gain / 2, .{});
+            if (sl.interaction.released) a.act(.{ .edit = .{ .gain = .{ .track = ti, .gain = sl.interaction.fraction[0] * 2 } } });
+        },
+    }
 }
 
 pub const Time = struct {

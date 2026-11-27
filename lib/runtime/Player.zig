@@ -185,10 +185,25 @@ fn setAudioTracks(p: *Player, audio: []const AudioTrack, output: OutputOptions) 
     p.sound.?.speed = p.speed;
 }
 
-/// A project changed: these tracks play from now on, landing at timeline time `at`.
-pub fn setProject(p: *Player, video: []const media.EditList, audio: []const AudioTrack, at: i64) !void {
+/// A project changed: these tracks (over these files — the old ones plus any
+/// imported since) play from now on, landing at timeline time `at`.
+pub fn setProject(p: *Player, paths: []const []const u8, video: []const media.EditList, audio: []const AudioTrack, at: i64) !void {
     std.debug.assert(video.len > 0 and p.lane_parent != null);
     const gpa = p.rt.gpa;
+    if (paths.len != p.lane_parent.?.paths.len) {
+        const own = try gpa.alloc([]u8, paths.len);
+        for (own) |*x| x.* = &.{};
+        errdefer {
+            for (own) |x| gpa.free(x);
+            gpa.free(own);
+        }
+        for (own, paths) |*d, x| d.* = try gpa.dupe(u8, x);
+        try p.video.source.setPaths(paths);
+        for (p.upper.items) |l| try l.video.source.setPaths(paths);
+        for (p.lane_parent.?.paths) |x| gpa.free(x);
+        gpa.free(p.lane_parent.?.paths);
+        p.lane_parent.?.paths = own;
+    }
     const list = try video[0].clone(gpa);
     errdefer list.deinit(gpa);
     // Lanes: as many as tracks (new ones on top, gone ones from the top).

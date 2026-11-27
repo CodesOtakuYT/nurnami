@@ -30,6 +30,12 @@ pub const Op = union(enum) {
     set_in: struct { clip: Project.ClipId, in: i64 },
     set_out: struct { clip: Project.ClipId, out: i64 },
     add_track: Project.Kind,
+    /// A whole file at timeline time `at`: its video on the first video track with
+    /// room there (a new one on top if none), its audio likewise.
+    place: struct { source: Project.SourceId, at: i64 },
+    /// A clip's place in the picture (one undo step: sent when a drag ends).
+    transform: struct { clip: Project.ClipId, xf: Project.Transform },
+    gain: struct { track: usize, gain: f32 },
     toggle_mute: usize,
     undo,
     redo,
@@ -47,6 +53,8 @@ project: Project,
 player: *rtm.Player,
 /// Thumbnails per source (null: a file without video, or they failed).
 thumbs: std.ArrayList(?*media.Thumbnails) = .empty,
+/// Each source's picture size (0×0 without video), for placing it in the canvas.
+sizes: std.ArrayList([2]u32) = .empty,
 selected: ?Project.ClipId = null,
 canvas: [2]u32,
 
@@ -66,9 +74,12 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     try p.apply(.{ .add_track = .audio });
     var canvas: ?[2]u32 = null;
     var at: i64 = 0;
+    var sizes: std.ArrayList([2]u32) = .empty;
+    errdefer sizes.deinit(gpa);
     for (o.files) |f| {
         const info = try media.tracks.probe(gpa, f);
         const src = try p.addSource(.{ .path = f, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
+        try sizes.append(gpa, info.size);
         if (info.has_video) {
             if (canvas == null) canvas = info.size;
             try p.apply(.{ .place = .{ .track = 0, .source = src, .in = 0, .out = info.duration, .at = at } });
@@ -77,7 +88,7 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
         at += info.duration;
     }
     p.clearHistory(); // the starting point isn't undoable
-    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = canvas orelse .{ 1920, 1080 } };
+    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = canvas orelse .{ 1920, 1080 }, .sizes = sizes };
     const b = try s.build();
     defer b.deinit(gpa);
     const files = try s.paths();
@@ -94,6 +105,7 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
 pub fn deinit(s: *ProjectSession) void {
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
     s.thumbs.deinit(s.gpa);
+    s.sizes.deinit(s.gpa);
     s.project.deinit();
 }
 
@@ -165,7 +177,9 @@ fn build(s: *const ProjectSession) !Built {
 fn sync(s: *ProjectSession, at: i64) !void {
     const b = try s.build();
     defer b.deinit(s.gpa);
-    try s.player.setProject(b.video, b.audio, std.math.clamp(at, 0, @max(0, s.player.duration() - 1)));
+    const files = try s.paths();
+    defer s.gpa.free(files);
+    try s.player.setProject(files, b.video, b.audio, std.math.clamp(at, 0, @max(0, s.player.duration() - 1)));
 }
 
 /// Timeline time of the frame on screen.
@@ -242,6 +256,31 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try s.sync(head);
             s.sayf(.nothing, "{s} track added", .{if (k == .video) "Video" else "Audio"});
         },
+        .place => |x| {
+            const src = p.sources.items[x.source];
+            const len = src.duration;
+            var placed: usize = 0;
+            inline for (.{ Project.Kind.video, Project.Kind.audio }) |k| if (if (k == .video) src.has_video else src.has_audio) {
+                const ti = s.trackWithRoom(k, x.at, len) orelse blk: {
+                    try p.apply(.{ .add_track = k });
+                    break :blk p.tracks.items.len - 1;
+                };
+                try p.apply(.{ .place = .{ .track = ti, .source = x.source, .in = 0, .out = len, .at = x.at } });
+                if (k == .video) s.selected = p.tracks.items[ti].clips.items[p.tracks.items[ti].clipAt(x.at).?].id;
+                placed += 1;
+            };
+            if (placed == 0) return s.sayf(.refused, "Nothing to place", .{});
+            try s.sync(head);
+            s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
+        },
+        .transform => |x| {
+            p.apply(.{ .set_transform = .{ .clip = x.clip, .xf = x.xf } }) catch |e| return s.refused(e);
+            try s.sync(head);
+        },
+        .gain => |x| {
+            p.apply(.{ .set_gain = .{ .track = x.track, .gain = x.gain } }) catch |e| return s.refused(e);
+            try s.sync(head);
+        },
         .toggle_mute => |i| {
             if (i >= p.tracks.items.len) return;
             try p.apply(.{ .set_muted = .{ .track = i, .muted = !p.tracks.items[i].muted } });
@@ -266,6 +305,52 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         .select => |id| s.selected = id,
         .seek => |sk| try s.player.seek(sk.t, if (sk.scrub) .scrub else .exact),
     }
+}
+
+/// The first track of `kind` free over [at, at+len).
+fn trackWithRoom(s: *const ProjectSession, kind: Project.Kind, at: i64, len: i64) ?usize {
+    for (s.project.tracks.items, 0..) |*t, i| {
+        if (t.kind != kind) continue;
+        const free = for (t.clips.items) |c| {
+            if (at < c.end() and c.at < at + len) break false;
+        } else true;
+        if (free) return i;
+    }
+    return null;
+}
+
+/// Add files to the project (the bin), placing nothing. Not an edit (sources
+/// outlive clips); thumbnails start for each.
+pub fn importFiles(s: *ProjectSession, files: []const []const u8) !usize {
+    var n: usize = 0;
+    for (files) |f| {
+        const info = media.tracks.probe(s.gpa, f) catch |e| {
+            s.sayf(.failed, "Can't open {s}: {t}", .{ std.fs.path.basename(f), e });
+            continue;
+        };
+        if (!info.has_video and !info.has_audio) continue;
+        const before = s.project.sources.items.len;
+        const id = try s.project.addSource(.{ .path = f, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
+        if (id < before) continue; // already in
+        const th: ?*media.Thumbnails = if (info.has_video) media.Thumbnails.start(s.gpa, s.ctx, s.heap, f, .{}) catch null else null;
+        try s.thumbs.append(s.gpa, th);
+        try s.sizes.append(s.gpa, info.size);
+        n += 1;
+    }
+    if (n > 0) s.sayf(.nothing, "Imported {d} file{s}", .{ n, if (n == 1) "" else "s" });
+    return n;
+}
+
+/// Where a video clip's picture sits in the canvas (pixels: x, y, w, h) under
+/// transform `xf`: fitted, scaled about the centre, offset.
+pub fn clipBox(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4]f32 {
+    const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
+    const sz = s.sizes.items[source];
+    const ss: [2]f32 = .{ @floatFromInt(@max(1, sz[0])), @floatFromInt(@max(1, sz[1])) };
+    const k = @min(cs[0] / ss[0], cs[1] / ss[1]) * xf.scale;
+    const w = ss[0] * k;
+    const h = ss[1] * k;
+    return .{ (cs[0] - w) / 2 + xf.x * cs[0], (cs[1] - h) / 2 + xf.y * cs[1], w, h };
 }
 
 fn refused(s: *ProjectSession, e: Project.Error) void {

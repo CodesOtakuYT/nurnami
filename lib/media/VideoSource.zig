@@ -77,7 +77,8 @@ ctx: *const gpu.Context,
 heap: *gpu.Heap,
 converter: *Converter,
 device: *Device,
-/// The files spans refer to (owned).
+/// The files spans refer to (owned; replaced under `list_lock` — the decode thread
+/// reads them under it).
 paths: [][]u8,
 /// The first file's duration (fixed after open; readable from any thread).
 duration_ns: i64,
@@ -404,9 +405,35 @@ fn loop(s: *VideoSource) !void {
 /// The decoder of `lane` on file `source` (reopened on a different file).
 fn ensure(s: *VideoSource, lane: *Lane, source: u32) !void {
     if (lane.source == source) return;
+    const path = blk: {
+        s.list_lock.lock();
+        defer s.list_lock.unlock();
+        break :blk try s.gpa.dupe(u8, s.paths[source]);
+    };
+    defer s.gpa.free(path);
     lane.dec.close();
-    lane.dec = try Decoder.open(s.gpa, s.device, s.paths[source]);
+    lane.dec = try Decoder.open(s.gpa, s.device, path);
     lane.source = source;
+}
+
+/// Consumer: the files spans name from now on (copied; sources only ever get
+/// added, so indices already in use keep meaning the same file).
+pub fn setPaths(s: *VideoSource, paths: []const []const u8) !void {
+    const own = try s.gpa.alloc([]u8, paths.len);
+    var made: usize = 0;
+    errdefer {
+        for (own[0..made]) |x| s.gpa.free(x);
+        s.gpa.free(own);
+    }
+    for (own, paths) |*d, x| {
+        d.* = try s.gpa.dupe(u8, x);
+        made += 1;
+    }
+    s.list_lock.lock();
+    defer s.list_lock.unlock();
+    for (s.paths) |x| s.gpa.free(x);
+    s.gpa.free(s.paths);
+    s.paths = own;
 }
 
 /// Play span `span` of the pass at `pass` on the current lane: from timeline time
