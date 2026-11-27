@@ -135,6 +135,12 @@ pub const Node = struct {
         return .{ .x = c.YGNodeLayoutGetLeft(n.ref), .y = c.YGNodeLayoutGetTop(n.ref), .w = c.YGNodeLayoutGetWidth(n.ref), .h = c.YGNodeLayoutGetHeight(n.ref) };
     }
 
+    /// The parent's box (its own parent's coordinates), if it has one.
+    pub fn parentRect(n: Node) ?Rect {
+        const pp = c.YGNodeGetParent(n.ref) orelse return null;
+        return .{ .x = c.YGNodeLayoutGetLeft(pp), .y = c.YGNodeLayoutGetTop(pp), .w = c.YGNodeLayoutGetWidth(pp), .h = c.YGNodeLayoutGetHeight(pp) };
+    }
+
     /// Box relative to the root of its tree.
     pub fn absolute(n: Node) Rect {
         var r = n.rect();

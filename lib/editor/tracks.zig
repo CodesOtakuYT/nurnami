@@ -19,8 +19,9 @@ const ProjectSession = @import("ProjectSession.zig");
 pub const View = struct {
     /// Timeline time at the lanes' left edge.
     start: i64 = 0,
-    /// Zoom; 0: fit the project.
-    ns_per_px: f64 = 0,
+    /// Zoom (ns per pixel); while `fit`, the project's length fills the width.
+    ns_per_px: f64 = 1e7,
+    fit: bool = true,
     drag: Drag = .none,
 };
 
@@ -47,7 +48,7 @@ pub const Options = struct {
     video_h: f32 = 58,
     audio_h: f32 = 38,
     ruler_h: f32 = 22,
-    header_w: f32 = 64,
+    header_w: f32 = 104,
     /// Snap distance (px).
     snap_px: f32 = 8,
     /// Edge grab width (px).
@@ -109,12 +110,17 @@ pub fn tracks(u: *Ui, s: *const ProjectSession, view: *View, m: M, o: Options) R
     const box = u.box(M.init().weighted(1).fillMaxHeight().hoverable().withCursor(.pointer).clipped(), .{});
     defer box.end();
     const it = box.interaction;
+    // Last frame's layout (0 on the very first: nothing to fit to yet).
     const width = @max(1, it.rect.w);
     const dur = @max(p.duration(), std.time.ns_per_s);
-    if (view.ns_per_px == 0) view.ns_per_px = @as(f64, @floatFromInt(dur)) * 1.05 / width;
+    if (view.fit and it.rect.w > 1) {
+        view.ns_per_px = @as(f64, @floatFromInt(dur)) * 1.02 / width;
+        view.start = 0;
+    }
     const head = s.playhead();
     // Wheel: zoom around the playhead.
     if (it.scroll != 0) {
+        view.fit = false;
         const k: f64 = if (it.scroll > 0) 1.25 else 0.8;
         const hx = @as(f64, @floatFromInt(head - view.start)) / view.ns_per_px;
         view.ns_per_px = std.math.clamp(view.ns_per_px * k, 1e5, @as(f64, @floatFromInt(dur)) * 2 / width);
@@ -122,7 +128,7 @@ pub fn tracks(u: *Ui, s: *const ProjectSession, view: *View, m: M, o: Options) R
     }
     // Follow the playhead while playing (a page at a time).
     const span: i64 = @intFromFloat(width * view.ns_per_px);
-    if (!s.player.paused() and view.drag == .none and (head < view.start or head > view.start + span)) view.start = head - @divTrunc(span, 10);
+    if (!view.fit and !s.player.paused() and view.drag == .none and (head < view.start or head > view.start + span)) view.start = head - @divTrunc(span, 10);
     view.start = std.math.clamp(view.start, 0, @max(0, dur - @divTrunc(span, 2)));
 
     const nspp = view.ns_per_px;

@@ -48,6 +48,11 @@ spectrum_work: ?gpu.Resources.BufferId = null,
 /// Letterboxed flex item (aspect ratio set once the stream's size is known).
 letterbox: ?flex.Node = null,
 aspect_set: bool = false,
+/// The letterboxed box in the cell (left, top, w, h), as last set.
+fit: [4]f32 = .{ 0, 0, 0, 0 },
+/// The layer's size when this view last drew: a holding view redraws its frame
+/// when it changes (the buffer a resize brings has nothing in it yet).
+drawn_logical: [2]f32 = .{ 0, 0 },
 /// Debug: outcome and target of the latest plan.
 last_plan: Plan = .waiting_frames,
 last_target: ?i64 = null,
@@ -168,13 +173,25 @@ pub fn setSpectrum(v: *Video, on: bool) void {
     v.spectrum = on;
 }
 
-/// Per tick (from the stream): once the stream's size is known, the letterbox
-/// takes its aspect ratio (the parent's layout does the rest).
+/// Per tick (from the stream): once the stream's size is known, the picture is
+/// fitted into its cell — the largest box of its aspect inside it, centred — and
+/// refitted when the cell's size changes (as laid out last tick).
 pub fn update(v: *Video) void {
     const n = v.letterbox orelse return;
-    if (v.aspect_set) return;
     const e = v.stream.extent orelse return;
-    n.setStyle(letterboxStyle(@as(f32, @floatFromInt(e.width)) / @as(f32, @floatFromInt(e.height))));
+    const cell = n.parentRect() orelse return;
+    if (cell.w < 1 or cell.h < 1) return;
+    const aspect = @as(f32, @floatFromInt(e.width)) / @as(f32, @floatFromInt(e.height));
+    var w = cell.w;
+    var h = w / aspect;
+    if (h > cell.h) {
+        h = cell.h;
+        w = h * aspect;
+    }
+    const fit: [4]f32 = .{ @round((cell.w - w) / 2), @round((cell.h - h) / 2), @round(w), @round(h) };
+    if (v.aspect_set and std.meta.eql(fit, v.fit)) return;
+    n.setStyle(.{ .absolute = true, .inset = .{ .left = fit[0], .top = fit[1] }, .width = .{ .points = fit[2] }, .height = .{ .points = fit[3] } });
+    v.fit = fit;
     v.aspect_set = true;
 }
 
@@ -192,7 +209,14 @@ fn planFn(ctx: *anyopaque, scanout_ns: i64) !?i64 {
     const s = v.stream;
     if (v.finished) return v.say(.finished);
     if (s.awaiting != null) return v.say(.seeking);
-    if (s.mode == .hold and s.landed != null and v.last_drawn != null) return v.say(.holding);
+    if (s.mode == .hold and s.landed != null and v.last_drawn != null) {
+        if (!std.meta.eql(v.layer.logical, v.drawn_logical)) {
+            v.drawn_logical = v.layer.logical;
+            log.debug("holding: redraw for layer {d}×{d}", .{ v.layer.logical[0], v.layer.logical[1] });
+            return v.last_drawn; // the same frame again (`planned` is still held)
+        }
+        return v.say(.holding);
+    }
     const first: ?i64 = if (v.queue.len > 0) v.queue.entries[0].pts else null;
     const want = s.target(first, scanout_ns) orelse return v.say(if (s.mode == .hold) .waiting_frames else .clock_not_running);
     v.last_target = want;
@@ -216,6 +240,7 @@ fn planFn(ctx: *anyopaque, scanout_ns: i64) !?i64 {
     }
     v.planned = mix;
     v.last_drawn = want;
+    v.drawn_logical = v.layer.logical;
     if (s.mode == .hold and s.landed == null) s.landed = mix.pts;
     if (v.last_plan != .drew) log.debug("{t} → drew {d} ms", .{ v.last_plan, @divTrunc(mix.pts, std.time.ns_per_ms) });
     v.last_plan = .drew;

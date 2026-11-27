@@ -735,6 +735,9 @@ test "a project track: two files, a gap between, fitted into one canvas" {
     defer s.destroy();
     var got: std.ArrayList(i64) = .empty;
     defer got.deinit(gpa);
+    // Pixels of the first frame (file 0, fitted: 480×270 is 1.5× 320×180, so it
+    // fills the canvas) and of the gap's frame: opaque picture, transparent gap.
+    var alpha: [2]?[2]u16 = .{ null, null }; // centre alpha, centre max(r,g,b)
     while (true) {
         const r = s.poll() orelse {
             try std.testing.expect(!s.failed.load(.acquire));
@@ -744,8 +747,17 @@ test "a project track: two files, a gap between, fitted into one canvas" {
         if (r.flush) continue;
         if (r.eof) break;
         try got.append(gpa, @divTrunc(r.pts, ms));
+        const which: ?usize = if (got.items.len == 1) 0 else if (got.items.len == 6) 1 else null;
+        if (which) |k| {
+            try s.rec.wait(&single.ctx, r.value);
+            alpha[k] = try centrePixel(&single.ctx, &consumer, s.pool[r.slot].image);
+        }
         s.recycle(r.slot, 0);
     }
+    std.debug.print("canvas centre: frame {any}, gap {any} (alpha, brightest channel; 16-bit)\n", .{ alpha[0], alpha[1] });
+    try std.testing.expectEqual(@as(u16, 0xffff), alpha[0].?[0]);
+    try std.testing.expect(alpha[0].?[1] > 0x1000); // a picture, not black
+    try std.testing.expectEqual(@as(u16, 0), alpha[1].?[0]);
     std.debug.print("project track frames (ms): {any}\n", .{got.items});
     try std.testing.expectEqual(@as(u32, 480), s.extent.width); // the canvas, not either file
     // 5 frames of file 0, the gap's transparent frame at 167, 6 frames of file 1 from 267.
@@ -754,4 +766,25 @@ test "a project track: two files, a gap between, fitted into one canvas" {
     try std.testing.expectEqual(@as(i64, 167), got.items[5]);
     try std.testing.expectEqual(@as(i64, 267), got.items[6]);
     try std.testing.expectApproxEqAbs(@as(f64, 350), @as(f64, @floatFromInt(got.items[11])), 2);
+}
+
+/// The centre texel of an RGBA16 slot image: alpha and the brightest channel.
+fn centrePixel(ctx: *const gpu.Context, rec: *gpu.Recorder, img: *gpu.Image) ![2]u16 {
+    const buf_id = try ctx.resources.createBuffer(ctx, "test: texel readback", 8);
+    defer ctx.resources.destroy(ctx, .buffer, buf_id);
+    const buf = ctx.resources.get(.buffer, buf_id);
+    const cmd = try rec.begin(ctx);
+    gpu.barrier(cmd, gpu.Scope.compute_write, .{ .stage = .{ .copy = true }, .access = .{ .transfer_read = true } });
+    const b, const off = gpu.Arena.bufferOf(buf.range_);
+    cmd.copyImageToBuffer(img.handle, gpu.Image.layout, b, &.{.{
+        .buffer_offset = off,
+        .buffer_row_length = 0,
+        .buffer_image_height = 0,
+        .image_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 },
+        .image_offset = .{ .x = @intCast(img.extent.width / 2), .y = @intCast(img.extent.height / 2), .z = 0 },
+        .image_extent = .{ .width = 1, .height = 1, .depth = 1 },
+    }});
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    const px: *const [4]u16 = @ptrCast(@alignCast(buf.mapped.ptr));
+    return .{ px[3], @max(px[0], @max(px[1], px[2])) };
 }
