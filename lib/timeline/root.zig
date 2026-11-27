@@ -8,6 +8,8 @@
 //! Times: timeline ns from 0 (clip i starts where clip i−1 ends); source ns are
 //! presentation times in a clip's source file.
 const std = @import("std");
+/// Multi-track (layered video, mixed audio, free placement).
+pub const Project = @import("Project.zig");
 
 pub const SourceId = u32;
 
@@ -305,4 +307,8 @@ test "sources are shared by path" {
     const b = try t.addSource("b.mkv", s_);
     try testing.expectEqual(a, try t.addSource("a.mkv", s_));
     try testing.expect(a != b);
+}
+
+test {
+    _ = Project;
 }

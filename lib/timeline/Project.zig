@@ -1,0 +1,442 @@
+//! A multi-track project: sources (files), and tracks of clips placed freely in
+//! time (gaps are black / silence). Video tracks stack — a higher track is drawn
+//! over the ones below — and audio tracks mix.
+//!
+//! Every change is an `Edit` through `apply`, validated first (refused edits
+//! change nothing). Clips on a track never overlap (an edit that would is
+//! refused: error.Overlap); clips keep stable ids across edits, so selections and
+//! views can hold them. Each applied edit snapshots the tracks for undo; a new
+//! edit drops redo.
+//!
+//! Times: timeline ns from 0; source ns are presentation times in a clip's file.
+const Project = @This();
+const std = @import("std");
+
+pub const SourceId = u32;
+pub const ClipId = u64;
+
+pub const Kind = enum { video, audio };
+
+pub const Source = struct {
+    path: []u8,
+    duration: i64,
+    has_video: bool,
+    has_audio: bool,
+};
+
+pub const Clip = struct {
+    id: ClipId,
+    source: SourceId,
+    /// Source span [in, out).
+    in: i64,
+    out: i64,
+    /// Timeline time it starts at.
+    at: i64,
+
+    pub fn len(c: Clip) i64 {
+        return c.out - c.in;
+    }
+    pub fn end(c: Clip) i64 {
+        return c.at + c.len();
+    }
+    /// Source time shown at timeline time `t` (inside the clip).
+    pub fn sourceAt(c: Clip, t: i64) i64 {
+        return c.in + (t - c.at);
+    }
+};
+
+pub const Track = struct {
+    kind: Kind,
+    /// Sorted by `at`, never overlapping.
+    clips: std.ArrayList(Clip) = .empty,
+    muted: bool = false,
+    /// Audio gain (linear) / video opacity.
+    gain: f32 = 1,
+
+    pub fn clone(t: Track, gpa: std.mem.Allocator) !Track {
+        var c = t;
+        c.clips = .empty;
+        try c.clips.appendSlice(gpa, t.clips.items);
+        return c;
+    }
+
+    /// The clip under timeline time `t`.
+    pub fn clipAt(t: *const Track, at: i64) ?usize {
+        for (t.clips.items, 0..) |c, i| if (at >= c.at and at < c.end()) return i;
+        return null;
+    }
+
+    pub fn find(t: *const Track, id: ClipId) ?usize {
+        for (t.clips.items, 0..) |c, i| if (c.id == id) return i;
+        return null;
+    }
+
+    pub fn end(t: *const Track) i64 {
+        return if (t.clips.items.len == 0) 0 else t.clips.items[t.clips.items.len - 1].end();
+    }
+
+    /// Would [at, at+len) overlap a clip other than `except`?
+    fn overlaps(t: *const Track, at: i64, len: i64, except: ?ClipId) bool {
+        for (t.clips.items) |c| {
+            if (except != null and c.id == except.?) continue;
+            if (at < c.end() and c.at < at + len) return true;
+        }
+        return false;
+    }
+
+    fn insertSorted(t: *Track, gpa: std.mem.Allocator, c: Clip) !void {
+        var i: usize = 0;
+        while (i < t.clips.items.len and t.clips.items[i].at < c.at) i += 1;
+        try t.clips.insert(gpa, i, c);
+    }
+};
+
+/// Shortest clip an edit may leave (ns).
+pub const min_clip: i64 = std.time.ns_per_ms;
+
+/// Where a clip is: its track and index there.
+pub const Where = struct { track: usize, index: usize };
+
+pub const Edit = union(enum) {
+    add_track: Kind,
+    /// Only an empty track.
+    remove_track: usize,
+    /// A clip of `source` [in, out) on `track` at `at`.
+    place: struct { track: usize, source: SourceId, in: i64, out: i64, at: i64 },
+    /// To `track` (same kind) at `at`.
+    move: struct { clip: ClipId, track: usize, at: i64 },
+    /// New start in the source; the clip's end stays where it is on the timeline.
+    trim_in: struct { clip: ClipId, in: i64 },
+    /// New end in the source; the start stays.
+    trim_out: struct { clip: ClipId, out: i64 },
+    /// Cut the clip in two at timeline time `at` (the right part gets a new id).
+    split: struct { clip: ClipId, at: i64 },
+    /// Delete; `ripple`: later clips on its track move back by its length.
+    remove: struct { clip: ClipId, ripple: bool = false },
+    set_muted: struct { track: usize, muted: bool },
+    set_gain: struct { track: usize, gain: f32 },
+};
+
+pub const Error = error{ OutOfRange, TooShort, UnknownSource, UnknownClip, Overlap, WrongKind, TrackNotEmpty, NothingToUndo, NothingToRedo } || std.mem.Allocator.Error;
+
+gpa: std.mem.Allocator,
+sources: std.ArrayList(Source) = .empty,
+tracks: std.ArrayList(Track) = .empty,
+undo_stack: std.ArrayList(Snapshot) = .empty,
+redo_stack: std.ArrayList(Snapshot) = .empty,
+next_id: ClipId = 1,
+/// Bumped by every change (views and playback rebuild on it).
+version: u64 = 0,
+
+const Snapshot = struct {
+    tracks: []Track,
+    next_id: ClipId,
+
+    fn free(s: Snapshot, gpa: std.mem.Allocator) void {
+        for (s.tracks) |*t| t.clips.deinit(gpa);
+        gpa.free(s.tracks);
+    }
+};
+
+pub fn init(gpa: std.mem.Allocator) Project {
+    return .{ .gpa = gpa };
+}
+
+pub fn deinit(p: *Project) void {
+    for (p.sources.items) |s| p.gpa.free(s.path);
+    p.sources.deinit(p.gpa);
+    for (p.tracks.items) |*t| t.clips.deinit(p.gpa);
+    p.tracks.deinit(p.gpa);
+    for (p.undo_stack.items) |s| s.free(p.gpa);
+    p.undo_stack.deinit(p.gpa);
+    for (p.redo_stack.items) |s| s.free(p.gpa);
+    p.redo_stack.deinit(p.gpa);
+}
+
+/// Register a file (shared by path). Not an edit: sources outlive their clips.
+pub fn addSource(p: *Project, s: struct { path: []const u8, duration: i64, has_video: bool, has_audio: bool }) !SourceId {
+    for (p.sources.items, 0..) |x, i| if (std.mem.eql(u8, x.path, s.path)) return @intCast(i);
+    try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, s.path), .duration = s.duration, .has_video = s.has_video, .has_audio = s.has_audio });
+    return @intCast(p.sources.items.len - 1);
+}
+
+/// The project's length: the latest clip end on any track.
+pub fn duration(p: *const Project) i64 {
+    var d: i64 = 0;
+    for (p.tracks.items) |*t| d = @max(d, t.end());
+    return d;
+}
+
+pub fn find(p: *const Project, id: ClipId) ?Where {
+    for (p.tracks.items, 0..) |*t, ti| if (t.find(id)) |i| return .{ .track = ti, .index = i };
+    return null;
+}
+
+pub fn clip(p: *const Project, id: ClipId) ?Clip {
+    const w = p.find(id) orelse return null;
+    return p.tracks.items[w.track].clips.items[w.index];
+}
+
+pub fn apply(p: *Project, e: Edit) Error!void {
+    try p.check(e);
+    const before = try p.snapshot();
+    errdefer before.free(p.gpa);
+    try p.undo_stack.ensureUnusedCapacity(p.gpa, 1);
+    try p.change(e);
+    p.undo_stack.appendAssumeCapacity(before);
+    for (p.redo_stack.items) |s| s.free(p.gpa);
+    p.redo_stack.clearRetainingCapacity();
+    p.version += 1;
+}
+
+pub fn canUndo(p: *const Project) bool {
+    return p.undo_stack.items.len > 0;
+}
+
+pub fn canRedo(p: *const Project) bool {
+    return p.redo_stack.items.len > 0;
+}
+
+pub fn undo(p: *Project) Error!void {
+    return p.swap(&p.undo_stack, &p.redo_stack, error.NothingToUndo);
+}
+
+pub fn redo(p: *Project) Error!void {
+    return p.swap(&p.redo_stack, &p.undo_stack, error.NothingToRedo);
+}
+
+/// Forget history (a fresh starting point, e.g. after opening).
+pub fn clearHistory(p: *Project) void {
+    for (p.undo_stack.items) |s| s.free(p.gpa);
+    p.undo_stack.clearRetainingCapacity();
+    for (p.redo_stack.items) |s| s.free(p.gpa);
+    p.redo_stack.clearRetainingCapacity();
+}
+
+fn snapshot(p: *const Project) !Snapshot {
+    const ts = try p.gpa.alloc(Track, p.tracks.items.len);
+    var made: usize = 0;
+    errdefer {
+        for (ts[0..made]) |*t| t.clips.deinit(p.gpa);
+        p.gpa.free(ts);
+    }
+    for (ts, p.tracks.items) |*d, t| {
+        d.* = try t.clone(p.gpa);
+        made += 1;
+    }
+    return .{ .tracks = ts, .next_id = p.next_id };
+}
+
+fn swap(p: *Project, from: *std.ArrayList(Snapshot), to: *std.ArrayList(Snapshot), empty: Error) Error!void {
+    if (from.items.len == 0) return empty;
+    // Everything that can fail first: the swap itself can't.
+    try to.ensureUnusedCapacity(p.gpa, 1);
+    try p.tracks.ensureTotalCapacity(p.gpa, from.items[from.items.len - 1].tracks.len);
+    const now = try p.snapshot();
+    const snap = from.pop().?;
+    for (p.tracks.items) |*t| t.clips.deinit(p.gpa);
+    p.tracks.clearRetainingCapacity();
+    p.tracks.appendSliceAssumeCapacity(snap.tracks); // the clip lists move in
+    p.gpa.free(snap.tracks);
+    p.next_id = snap.next_id;
+    to.appendAssumeCapacity(now);
+    p.version += 1;
+}
+
+fn checkSpan(p: *const Project, source: SourceId, in: i64, out: i64) Error!void {
+    if (source >= p.sources.items.len) return error.UnknownSource;
+    if (in < 0 or out > p.sources.items[source].duration) return error.OutOfRange;
+    if (out - in < min_clip) return error.TooShort;
+}
+
+fn kindFits(p: *const Project, source: SourceId, k: Kind) bool {
+    const s = p.sources.items[source];
+    return switch (k) {
+        .video => s.has_video,
+        .audio => s.has_audio,
+    };
+}
+
+/// Validate without changing anything.
+fn check(p: *const Project, e: Edit) Error!void {
+    const nt = p.tracks.items.len;
+    switch (e) {
+        .add_track => {},
+        .remove_track => |i| {
+            if (i >= nt) return error.OutOfRange;
+            if (p.tracks.items[i].clips.items.len > 0) return error.TrackNotEmpty;
+        },
+        .place => |x| {
+            if (x.track >= nt) return error.OutOfRange;
+            try p.checkSpan(x.source, x.in, x.out);
+            if (!p.kindFits(x.source, p.tracks.items[x.track].kind)) return error.WrongKind;
+            if (x.at < 0) return error.OutOfRange;
+            if (p.tracks.items[x.track].overlaps(x.at, x.out - x.in, null)) return error.Overlap;
+        },
+        .move => |x| {
+            const c = p.clip(x.clip) orelse return error.UnknownClip;
+            if (x.track >= nt) return error.OutOfRange;
+            if (p.tracks.items[p.find(x.clip).?.track].kind != p.tracks.items[x.track].kind) return error.WrongKind;
+            if (x.at < 0) return error.OutOfRange;
+            if (p.tracks.items[x.track].overlaps(x.at, c.len(), c.id)) return error.Overlap;
+        },
+        .trim_in => |x| {
+            const c = p.clip(x.clip) orelse return error.UnknownClip;
+            if (x.in < 0) return error.OutOfRange;
+            if (c.out - x.in < min_clip) return error.TooShort;
+            const at = c.at + (x.in - c.in);
+            if (at < 0) return error.OutOfRange;
+            const t = &p.tracks.items[p.find(x.clip).?.track];
+            if (t.overlaps(at, c.out - x.in, c.id)) return error.Overlap;
+        },
+        .trim_out => |x| {
+            const c = p.clip(x.clip) orelse return error.UnknownClip;
+            if (x.out > p.sources.items[c.source].duration) return error.OutOfRange;
+            if (x.out - c.in < min_clip) return error.TooShort;
+            const t = &p.tracks.items[p.find(x.clip).?.track];
+            if (t.overlaps(c.at, x.out - c.in, c.id)) return error.Overlap;
+        },
+        .split => |x| {
+            const c = p.clip(x.clip) orelse return error.UnknownClip;
+            if (x.at - c.at < min_clip or c.end() - x.at < min_clip) return error.TooShort;
+        },
+        .remove => |x| if (p.clip(x.clip) == null) return error.UnknownClip,
+        .set_muted => |x| if (x.track >= nt) return error.OutOfRange,
+        .set_gain => |x| {
+            if (x.track >= nt) return error.OutOfRange;
+            if (!(x.gain >= 0 and x.gain <= 4)) return error.OutOfRange;
+        },
+    }
+}
+
+/// Checked already; only allocation can fail.
+fn change(p: *Project, e: Edit) !void {
+    const gpa = p.gpa;
+    switch (e) {
+        .add_track => |k| try p.tracks.append(gpa, .{ .kind = k }),
+        .remove_track => |i| {
+            var t = p.tracks.orderedRemove(i);
+            t.clips.deinit(gpa);
+        },
+        .place => |x| {
+            try p.tracks.items[x.track].insertSorted(gpa, .{ .id = p.next_id, .source = x.source, .in = x.in, .out = x.out, .at = x.at });
+            p.next_id += 1;
+        },
+        .move => |x| {
+            const w = p.find(x.clip).?;
+            var c = p.tracks.items[w.track].clips.orderedRemove(w.index);
+            c.at = x.at;
+            try p.tracks.items[x.track].insertSorted(gpa, c);
+        },
+        .trim_in => |x| {
+            const w = p.find(x.clip).?;
+            const c = &p.tracks.items[w.track].clips.items[w.index];
+            c.at += x.in - c.in;
+            c.in = x.in;
+        },
+        .trim_out => |x| {
+            const w = p.find(x.clip).?;
+            p.tracks.items[w.track].clips.items[w.index].out = x.out;
+        },
+        .split => |x| {
+            const w = p.find(x.clip).?;
+            const cl = &p.tracks.items[w.track].clips;
+            const c = cl.items[w.index];
+            const cut = c.sourceAt(x.at);
+            try cl.insert(gpa, w.index + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = x.at });
+            p.next_id += 1;
+            cl.items[w.index].out = cut;
+        },
+        .remove => |x| {
+            const w = p.find(x.clip).?;
+            const cl = &p.tracks.items[w.track].clips;
+            const c = cl.orderedRemove(w.index);
+            if (x.ripple) for (cl.items[w.index..]) |*later| {
+                later.at -= c.len();
+            };
+        },
+        .set_muted => |x| p.tracks.items[x.track].muted = x.muted,
+        .set_gain => |x| p.tracks.items[x.track].gain = x.gain,
+    }
+}
+
+const testing = std.testing;
+const s_ = std.time.ns_per_s;
+
+fn testProject() !Project {
+    var p = init(testing.allocator);
+    errdefer p.deinit();
+    _ = try p.addSource(.{ .path = "a.mkv", .duration = 10 * s_, .has_video = true, .has_audio = true });
+    _ = try p.addSource(.{ .path = "music.flac", .duration = 60 * s_, .has_video = false, .has_audio = true });
+    try p.apply(.{ .add_track = .video });
+    try p.apply(.{ .add_track = .video });
+    try p.apply(.{ .add_track = .audio });
+    p.clearHistory();
+    return p;
+}
+
+test "free placement: gaps, stacking, no overlaps on a track" {
+    var p = try testProject();
+    defer p.deinit();
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = 4 * s_, .at = 0 } });
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 6 * s_, .out = 8 * s_, .at = 5 * s_ } }); // a 1 s gap
+    try p.apply(.{ .place = .{ .track = 1, .source = 0, .in = 0, .out = 2 * s_, .at = 3 * s_ } }); // over both
+    try testing.expectEqual(7 * s_, p.duration());
+    try testing.expect(p.tracks.items[0].clipAt(4500 * std.time.ns_per_ms) == null); // the gap
+    try testing.expectEqual(@as(?usize, 1), p.tracks.items[0].clipAt(6 * s_));
+    // Overlap on one track, a video-less file on a video track: refused, nothing changes.
+    const v = p.version;
+    try testing.expectError(error.Overlap, p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = 2 * s_, .at = 3 * s_ } }));
+    try testing.expectError(error.WrongKind, p.apply(.{ .place = .{ .track = 0, .source = 1, .in = 0, .out = s_, .at = 9 * s_ } }));
+    try testing.expectEqual(v, p.version);
+    // Music under it all.
+    try p.apply(.{ .place = .{ .track = 2, .source = 1, .in = 0, .out = 7 * s_, .at = 0 } });
+}
+
+test "move between tracks, trims keep the other edge, split, ripple remove" {
+    var p = try testProject();
+    defer p.deinit();
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = 4 * s_, .at = 0 } });
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 6 * s_, .out = 8 * s_, .at = 5 * s_ } });
+    const a = p.tracks.items[0].clips.items[0].id;
+    const b = p.tracks.items[0].clips.items[1].id;
+    // B up a track and earlier.
+    try p.apply(.{ .move = .{ .clip = b, .track = 1, .at = 2 * s_ } });
+    try testing.expectEqual(@as(usize, 1), p.find(b).?.track);
+    try testing.expectError(error.WrongKind, p.apply(.{ .move = .{ .clip = b, .track = 2, .at = 0 } }));
+    // Trim in: the end stays put on the timeline.
+    try p.apply(.{ .trim_in = .{ .clip = a, .in = s_ } });
+    try testing.expectEqual(s_, p.clip(a).?.at);
+    try testing.expectEqual(4 * s_, p.clip(a).?.end());
+    // Split at 2 s: a [1,2) and a new clip from source 2 s.
+    try p.apply(.{ .split = .{ .clip = a, .at = 2 * s_ } });
+    const t0 = &p.tracks.items[0];
+    try testing.expectEqual(@as(usize, 2), t0.clips.items.len);
+    try testing.expectEqual(2 * s_, t0.clips.items[1].in);
+    try testing.expect(t0.clips.items[1].id != a);
+    // Ripple remove of the first: the second moves back by 1 s.
+    try p.apply(.{ .remove = .{ .clip = a, .ripple = true } });
+    try testing.expectEqual(s_, p.tracks.items[0].clips.items[0].at);
+}
+
+test "undo/redo restore tracks and ids exactly" {
+    var p = try testProject();
+    defer p.deinit();
+    try p.apply(.{ .place = .{ .track = 0, .source = 0, .in = 0, .out = 4 * s_, .at = 0 } });
+    const a = p.tracks.items[0].clips.items[0].id;
+    try p.apply(.{ .split = .{ .clip = a, .at = 2 * s_ } });
+    const b = p.tracks.items[0].clips.items[1].id;
+    try p.apply(.{ .remove = .{ .clip = b } });
+    try p.undo();
+    try testing.expectEqual(b, p.tracks.items[0].clips.items[1].id);
+    try p.undo();
+    try testing.expectEqual(@as(usize, 1), p.tracks.items[0].clips.items.len);
+    try testing.expectEqual(4 * s_, p.clip(a).?.out);
+    // Redo makes the same id again.
+    try p.redo();
+    try testing.expectEqual(b, p.tracks.items[0].clips.items[1].id);
+    try p.apply(.{ .set_muted = .{ .track = 2, .muted = true } });
+    try testing.expectError(error.NothingToRedo, p.redo());
+    try p.undo();
+    try testing.expect(!p.tracks.items[2].muted);
+}
