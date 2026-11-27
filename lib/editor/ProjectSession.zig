@@ -71,6 +71,10 @@ pub const Op = union(enum) {
     toggle_key: ?Project.ClipId,
     /// How the clip's key `index` goes on to the next.
     key_ease: struct { clip: Project.ClipId, index: usize, ease: Project.Ease },
+    /// A property's stopwatch: animate it (a key at the playhead with its value
+    /// now) or stop animating it (it keeps its value at the playhead). `clip`
+    /// null: the camera. `field`: an index in Project.animated.
+    toggle_anim: struct { clip: ?Project.ClipId, field: u8 },
     /// A marker at the playhead (or, on one already, removed).
     toggle_marker,
     /// The playhead to the previous / next marker.
@@ -151,6 +155,9 @@ export_path: ?[]u8 = null,
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
 /// The camera being dragged (likewise).
 live_camera: ?Project.Transform = null,
+/// Camera mode: the monitor shows the whole scene (no camera), the camera's
+/// frame drawn over it to move, zoom and roll. Exports always go through it.
+camera_view: bool = false,
 
 pub const Options = struct {
     /// Files placed one after another on V1 / A1.
@@ -416,6 +423,35 @@ pub fn xfAt(s: *const ProjectSession, c: Project.Clip, t: i64) Project.Transform
 
 /// Keys within half a frame (60 fps) are the same key.
 pub const key_tol: i64 = std.time.ns_per_s / 120;
+/// A change from `now` (as shown) to `want`: each animated property that
+/// changed and is animated goes into its key at `t`; the rest into `base`.
+fn splitChange(base: *Project.Transform, keys: *Project.Keys, now: Project.Transform, want: Project.Transform, t: i64) void {
+    inline for (Project.animated, 0..) |f, fi| {
+        const v = @field(want, f);
+        if (v != @field(now, f)) {
+            if (keys.animates(fi)) _ = keys.setField(fi, t, v, key_tol) else @field(base, f) = v;
+        }
+    }
+    // Not animatable (fades, dissolve …): the base.
+    inline for (std.meta.fields(Project.Transform)) |fd| {
+        const animatable = comptime for (Project.animated) |a| {
+            if (std.mem.eql(u8, a, fd.name)) break true;
+        } else false;
+        if (!animatable) @field(base, fd.name) = @field(want, fd.name);
+    }
+}
+
+fn fieldOf(xf: Project.Transform, fi: usize) f32 {
+    inline for (Project.animated, 0..) |f, i| if (i == fi) return @field(xf, f);
+    unreachable;
+}
+
+fn copyField(dst: *Project.Transform, src: Project.Transform, fi: usize) void {
+    inline for (Project.animated, 0..) |f, i| if (i == fi) {
+        @field(dst, f) = @field(src, f);
+    };
+}
+
 /// How many marker colours there are (the interface's palette).
 pub const marker_colors = 6;
 
@@ -460,12 +496,36 @@ pub fn cameraXf(s: *const ProjectSession, t: i64) Project.Transform {
 
 fn cameraAt(ctx: *anyopaque, t: i64) media.Composite.Camera {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    if (s.camera_view) return .{ .x = 0, .y = 0, .zoom = 1, .roll = 0 };
     return s.scene().camera(s.wrap(t));
 }
 
 /// A canvas point as the camera shows it: where scene point `q` lands in the frame.
-pub fn throughCamera(s: *const ProjectSession, q: [2]f32) [2]f32 {
+/// The camera the monitor shows through: the project's, or none in camera mode.
+fn shownCamera(s: *const ProjectSession) Project.Transform {
+    return if (s.camera_view) .{} else s.cameraXf(s.playhead());
+}
+
+/// The scene points the output frame's corners show (TL, TR, BR, BL) — where
+/// the camera looks — at the playhead.
+pub fn cameraFrame(s: *const ProjectSession) [4][2]f32 {
     const cam = s.cameraXf(s.playhead());
+    const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
+    const corners = [4][2]f32{ .{ 0, 0 }, .{ cs[0], 0 }, .{ cs[0], cs[1] }, .{ 0, cs[1] } };
+    var out: [4][2]f32 = undefined;
+    for (corners, &out) |q, *o| o.* = sceneOf(cam, cs, q);
+    return out;
+}
+
+fn sceneOf(cam: Project.Transform, cs: [2]f32, q: [2]f32) [2]f32 {
+    const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
+    const r = cam.rotation * std.math.pi / 180;
+    const d: [2]f32 = .{ (q[0] - c[0]) / cam.scale, (q[1] - c[1]) / cam.scale };
+    return .{ c[0] + cam.x * cs[0] + @cos(r) * d[0] - @sin(r) * d[1], c[1] + cam.y * cs[1] + @sin(r) * d[0] + @cos(r) * d[1] };
+}
+
+pub fn throughCamera(s: *const ProjectSession, q: [2]f32) [2]f32 {
+    const cam = s.shownCamera();
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
     const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
     const r = cam.rotation * std.math.pi / 180;
@@ -477,12 +537,14 @@ pub fn throughCamera(s: *const ProjectSession, q: [2]f32) [2]f32 {
 
 /// The inverse: the scene point shown at frame point `q`.
 pub fn fromCamera(s: *const ProjectSession, q: [2]f32) [2]f32 {
-    const cam = s.cameraXf(s.playhead());
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
-    const c: [2]f32 = .{ cs[0] / 2, cs[1] / 2 };
-    const r = cam.rotation * std.math.pi / 180;
-    const d: [2]f32 = .{ (q[0] - c[0]) / cam.scale, (q[1] - c[1]) / cam.scale };
-    return .{ c[0] + cam.x * cs[0] + @cos(r) * d[0] - @sin(r) * d[1], c[1] + cam.y * cs[1] + @sin(r) * d[0] + @cos(r) * d[1] };
+    return sceneOf(s.shownCamera(), cs, q);
+}
+
+/// Camera mode on / off (the monitor shows the scene, or the camera's view).
+pub fn setCameraView(s: *ProjectSession, on: bool) void {
+    s.camera_view = on;
+    s.player.invalidate();
 }
 
 fn isText(s: *const ProjectSession, src: Project.SourceId) bool {
@@ -1119,10 +1181,33 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         .camera => |xf| {
             s.live_camera = null;
             var cam = p.camera;
-            if (cam.keys.n > 0) {
-                _ = cam.keys.put(.{ .t = head, .xf = xf }, key_tol);
-            } else cam.xf = xf;
+            splitChange(&cam.xf, &cam.keys, cam.at(head), xf, head);
             p.apply(.{ .set_camera = cam }) catch |e| return s.refused(e);
+            s.player.invalidate();
+        },
+        .toggle_anim => |x| {
+            const fi: usize = x.field;
+            if (fi >= Project.animated.len) return;
+            if (x.clip) |id| {
+                const c = p.clip(id) orelse return;
+                var k = c.keys;
+                var base = c.xf;
+                const now = c.transformAt(std.math.clamp(head, c.at, c.end() - 1));
+                const st = c.in + (std.math.clamp(head, c.at, c.end() - 1) - c.at);
+                if (k.animates(fi)) {
+                    k.clearField(fi);
+                    copyField(&base, now, fi); // it keeps its value here
+                } else if (!k.setField(fi, st, fieldOf(now, fi), key_tol)) return s.sayf(.refused, "At most {d} keyframes", .{Project.Keys.max});
+                p.applyAll(&.{ .{ .set_keys = .{ .clip = id, .keys = k } }, .{ .set_transform = .{ .clip = id, .xf = base } } }) catch |e| return s.refused(e);
+            } else {
+                var cam = p.camera;
+                const now = cam.at(head);
+                if (cam.keys.animates(fi)) {
+                    cam.keys.clearField(fi);
+                    copyField(&cam.xf, now, fi);
+                } else if (!cam.keys.setField(fi, head, fieldOf(now, fi), key_tol)) return s.sayf(.refused, "At most {d} keyframes", .{Project.Keys.max});
+                p.apply(.{ .set_camera = cam }) catch |e| return s.refused(e);
+            }
             s.player.invalidate();
         },
         .toggle_marker => {
@@ -1186,12 +1271,13 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         },
         .transform => |x| {
             s.live = null;
-            // Animated: what changed goes into the key at the playhead (one
-            // there if none yet); the timing fields stay the clip's.
+            // Animated: each changed property animated goes into its key at the
+            // playhead; the others into the clip itself.
             if (p.clip(x.clip)) |c| if (c.keys.n > 0) {
                 var k = c.keys;
-                _ = k.put(.{ .t = c.in + (std.math.clamp(head, c.at, c.end() - 1) - c.at), .xf = x.xf }, key_tol);
                 var base = c.xf;
+                const hc = std.math.clamp(head, c.at, c.end() - 1);
+                splitChange(&base, &k, c.transformAt(hc), x.xf, c.in + (hc - c.at));
                 base.fade_in = x.xf.fade_in;
                 base.fade_out = x.xf.fade_out;
                 base.dissolve = x.xf.dissolve;

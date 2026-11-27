@@ -94,7 +94,23 @@ pub const Key = struct {
     t: i64,
     xf: Transform,
     ease: Ease = .spline,
+    /// Which animated properties this key sets (bit i: `animated[i]`); the
+    /// others pass through it. All: a key of the whole picture.
+    mask: u32 = all_fields,
+
+    pub fn sets(k: Key, fi: usize) bool {
+        return k.mask & (@as(u32, 1) << @intCast(fi)) != 0;
+    }
 };
+
+/// Every animated property's bit.
+pub const all_fields: u32 = (@as(u32, 1) << animated.len) - 1;
+
+/// The index of property `name` in `animated`.
+pub fn fieldIndex(comptime name: []const u8) usize {
+    inline for (animated, 0..) |f, i| if (comptime std.mem.eql(u8, f, name)) return i;
+    @compileError("not an animated property: " ++ name);
+}
 
 /// A named point on the timeline (a beat, a cue, a note to come back to).
 pub const Marker = struct {
@@ -168,7 +184,7 @@ pub const Markers = struct {
 
 /// A clip's keyframes, by time (inline: clips stay plain values).
 pub const Keys = struct {
-    pub const max = 16;
+    pub const max = 32;
     n: u8 = 0,
     items: [max]Key = undefined,
 
@@ -186,7 +202,11 @@ pub const Keys = struct {
     /// False if full.
     pub fn put(k: *Keys, key: Key, tol: i64) bool {
         if (k.find(key.t, tol)) |i| {
-            k.items[i].xf = key.xf;
+            // What the new key sets goes into the one there.
+            inline for (animated, 0..) |f, fi| if (key.sets(fi)) {
+                @field(k.items[i].xf, f) = @field(key.xf, f);
+            };
+            k.items[i].mask |= key.mask;
             return true;
         }
         if (k.n == max) return false;
@@ -206,41 +226,105 @@ pub const Keys = struct {
     /// stay): before the first key its value, after the last key its value;
     /// between, by the earlier key's ease — the spline a non-uniform
     /// Catmull-Rom (tangents from the neighbours over their time span).
+    /// Each animated property between the keys that set it (its bit in
+    /// `mask`); a property no key sets keeps `base`'s value.
     pub fn eval(k: *const Keys, base: Transform, t: i64) Transform {
         var out = base;
-        const ks = k.slice();
-        if (ks.len == 0) return out;
-        if (t <= ks[0].t) return withAnimated(out, ks[0].xf);
-        if (t >= ks[ks.len - 1].t) return withAnimated(out, ks[ks.len - 1].xf);
-        var i: usize = 0;
-        while (ks[i + 1].t < t) i += 1;
-        const a = ks[i];
-        const b = ks[i + 1];
-        const dt: f32 = @floatFromInt(b.t - a.t);
-        const u = @as(f32, @floatFromInt(t - a.t)) / dt;
-        inline for (animated) |f| {
-            const p1 = @field(a.xf, f);
-            const p2 = @field(b.xf, f);
-            @field(out, f) = switch (a.ease) {
-                .hold => p1,
-                .linear => p1 + (p2 - p1) * u,
-                .spline => blk: {
-                    // Tangents (per ns), one-sided at the ends.
-                    const m1 = if (i > 0) (p2 - @field(ks[i - 1].xf, f)) / @as(f32, @floatFromInt(b.t - ks[i - 1].t)) else (p2 - p1) / dt;
-                    const m2 = if (i + 2 < ks.len) (@field(ks[i + 2].xf, f) - p1) / @as(f32, @floatFromInt(ks[i + 2].t - a.t)) else (p2 - p1) / dt;
-                    const uu = u * u;
-                    const uuu = uu * u;
-                    break :blk (2 * uuu - 3 * uu + 1) * p1 + (uuu - 2 * uu + u) * dt * m1 + (-2 * uuu + 3 * uu) * p2 + (uuu - uu) * dt * m2;
-                },
-            };
+        inline for (animated, 0..) |f, fi| {
+            if (k.valueOf(fi, t)) |v| @field(out, f) = v;
         }
         return out;
     }
 
-    fn withAnimated(base: Transform, from: Transform) Transform {
-        var out = base;
-        inline for (animated) |f| @field(out, f) = @field(from, f);
-        return out;
+    /// Property `fi` (index in `animated`) at `t`, from the keys that set it;
+    /// null if none does.
+    pub fn valueOf(k: *const Keys, fi: usize, t: i64) ?f32 {
+        var idx: [max]u8 = undefined;
+        var n: usize = 0;
+        for (k.slice(), 0..) |key, i| if (key.sets(fi)) {
+            idx[n] = @intCast(i);
+            n += 1;
+        };
+        if (n == 0) return null;
+        const ks = k.slice();
+        const get = struct {
+            fn f(key: Key, comptime_fi: usize) f32 {
+                inline for (animated, 0..) |name, i| if (i == comptime_fi) return @field(key.xf, name);
+                unreachable;
+            }
+        }.f;
+        if (t <= ks[idx[0]].t) return get(ks[idx[0]], fi);
+        if (t >= ks[idx[n - 1]].t) return get(ks[idx[n - 1]], fi);
+        var i: usize = 0;
+        while (ks[idx[i + 1]].t < t) i += 1;
+        const a = ks[idx[i]];
+        const b = ks[idx[i + 1]];
+        const p1 = get(a, fi);
+        const p2 = get(b, fi);
+        const dt: f32 = @floatFromInt(b.t - a.t);
+        const u = @as(f32, @floatFromInt(t - a.t)) / dt;
+        return switch (a.ease) {
+            .hold => p1,
+            .linear => p1 + (p2 - p1) * u,
+            .spline => blk: {
+                // Tangents (per ns), one-sided at the ends.
+                const m1 = if (i > 0) (p2 - get(ks[idx[i - 1]], fi)) / @as(f32, @floatFromInt(b.t - ks[idx[i - 1]].t)) else (p2 - p1) / dt;
+                const m2 = if (i + 2 < n) (get(ks[idx[i + 2]], fi) - p1) / @as(f32, @floatFromInt(ks[idx[i + 2]].t - a.t)) else (p2 - p1) / dt;
+                const uu = u * u;
+                const uuu = uu * u;
+                break :blk (2 * uuu - 3 * uu + 1) * p1 + (uuu - 2 * uu + u) * dt * m1 + (-2 * uuu + 3 * uu) * p2 + (uuu - uu) * dt * m2;
+            },
+        };
+    }
+
+    /// Some key sets property `fi` (its stopwatch is on).
+    pub fn animates(k: *const Keys, fi: usize) bool {
+        for (k.slice()) |key| if (key.sets(fi)) return true;
+        return false;
+    }
+
+    /// Property `fi` gets value `v` at `t`: in the key there (it now sets it),
+    /// else a new key setting only it. False if full.
+    pub fn setField(k: *Keys, fi: usize, t: i64, v: f32, tol: i64) bool {
+        if (k.find(t, tol)) |i| {
+            setXf(&k.items[i].xf, fi, v);
+            k.items[i].mask |= bit(fi);
+            return true;
+        }
+        var key: Key = .{ .t = t, .xf = .{}, .mask = bit(fi) };
+        setXf(&key.xf, fi, v);
+        if (k.n == max) return false;
+        var i: usize = k.n;
+        while (i > 0 and k.items[i - 1].t > key.t) : (i -= 1) k.items[i] = k.items[i - 1];
+        k.items[i] = key;
+        k.n += 1;
+        return true;
+    }
+
+    /// Property `fi` animated no more: out of every key (keys left setting
+    /// nothing go).
+    pub fn clearField(k: *Keys, fi: usize) void {
+        var i: usize = 0;
+        while (i < k.n) {
+            k.items[i].mask &= ~bit(fi);
+            if (k.items[i].mask == 0) k.remove(i) else i += 1;
+        }
+    }
+
+    /// The key at `t` (within `tol`) that sets property `fi`, if any.
+    pub fn fieldKey(k: *const Keys, fi: usize, t: i64, tol: i64) ?usize {
+        const i = k.find(t, tol) orelse return null;
+        return if (k.items[i].sets(fi)) i else null;
+    }
+
+    pub fn bit(fi: usize) u32 {
+        return @as(u32, 1) << @intCast(fi);
+    }
+
+    fn setXf(xf: *Transform, fi: usize, v: f32) void {
+        inline for (animated, 0..) |name, i| if (i == fi) {
+            @field(xf, name) = v;
+        };
     }
 };
 
@@ -736,7 +820,9 @@ fn change(p: *Project, e: Edit) !void {
             const cl = &p.tracks.items[w.track].clips;
             const c = cl.items[w.index];
             const cut = c.sourceAt(x.at);
-            try cl.insert(gpa, w.index + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = x.at, .xf = c.xf, .link = x.right_link });
+            // Both halves keep the keys (source times: each half is animated as
+            // the clip was over its own footage).
+            try cl.insert(gpa, w.index + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = x.at, .xf = c.xf, .keys = c.keys, .link = x.right_link });
             p.next_id += 1;
             cl.items[w.index].out = cut;
         },
@@ -980,4 +1066,46 @@ test "markers: in time order, replaced nearby, found either way, undone" {
     try std.testing.expectEqual(@as(u16, 0), p.markers.n);
     try p.redo();
     try std.testing.expectEqual(@as(u16, 2), p.markers.n);
+}
+
+test "keys per property: each property between the keys that set it" {
+    var k: Keys = .{};
+    const xi = comptime fieldIndex("x");
+    const si = comptime fieldIndex("scale");
+    // x keyed at 0 and 2 s; scale keyed only at 1 s.
+    try std.testing.expect(k.setField(xi, 0, 0, 0));
+    try std.testing.expect(k.setField(xi, 2 * s_, 1, 0));
+    try std.testing.expect(k.setField(si, s_, 3, 0));
+    k.items[0].ease = .linear;
+    const base: Transform = .{ .scale = 1, .y = 0.5 };
+    const at1 = k.eval(base, s_);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), at1.x, 1e-4); // halfway 0 → 1
+    try std.testing.expectEqual(@as(f32, 3), at1.scale); // its one key, everywhere
+    try std.testing.expectEqual(@as(f32, 3), k.eval(base, 0).scale);
+    try std.testing.expectEqual(@as(f32, 0.5), at1.y); // never keyed: the base
+    try std.testing.expect(k.animates(xi) and k.animates(si) and !k.animates(comptime fieldIndex("y")));
+    // The stopwatch off for x: its keys go; scale's stays.
+    k.clearField(xi);
+    try std.testing.expect(!k.animates(xi));
+    try std.testing.expectEqual(@as(u8, 1), k.n);
+    try std.testing.expectEqual(@as(f32, 0.5), k.eval(base, s_).y);
+}
+
+test "split: both halves keep the animation" {
+    const gpa = std.testing.allocator;
+    var p = Project.init(gpa);
+    defer p.deinit();
+    try p.apply(.{ .add_track = .video });
+    const src = try p.addSource(.{ .path = "a.mkv", .duration = 10 * s_, .has_video = true, .has_audio = false });
+    try p.apply(.{ .place = .{ .track = 0, .source = src, .in = 0, .out = 10 * s_, .at = 0 } });
+    const id = p.tracks.items[0].clips.items[0].id;
+    var k: Keys = .{};
+    _ = k.setField(comptime fieldIndex("x"), 0, 0, 0);
+    _ = k.setField(comptime fieldIndex("x"), 10 * s_, 1, 0);
+    k.items[0].ease = .linear;
+    try p.apply(.{ .set_keys = .{ .clip = id, .keys = k } });
+    const before = p.clip(id).?.transformAt(7 * s_).x;
+    try p.apply(.{ .split = .{ .clip = id, .at = 5 * s_ } });
+    const right = p.tracks.items[0].clips.items[1];
+    try std.testing.expectApproxEqAbs(before, right.transformAt(7 * s_).x, 1e-4);
 }

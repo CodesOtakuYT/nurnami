@@ -195,6 +195,7 @@ fn programBar(u: *Ui, a: *App) void {
     }
     u.textf(M.init().margin(.{ .left = 8 }), .{ .color = u.theme.colors.on_surface_dim }, "/ {f}", .{Time{ .ns = s.project.duration() }});
     u.spacer(M.init().weighted(1));
+    if (w.iconButton(u, icons.video, .{ .size = 30, .icon_size = 16, .tint = if (s.camera_view) u.theme.colors.primary else null, .tooltip = if (s.camera_view) "Camera mode: the whole scene, the camera's frame on it — drag it to aim (Shift+C)" else "Camera mode: aim the camera on the scene (Shift+C)" }).clicked) a.act(.toggle_camera_view);
     if (w.iconButton(u, icons.maximize, tip(o, "Fit the frame (Shift+F) · Ctrl+wheel zooms; wheel, Shift+wheel or middle-drag pans")).clicked) p.fitView();
     if (w.iconButton(u, if (a.loop) icons.repeat else icons.@"repeat-off", .{ .size = 30, .icon_size = 16, .tint = if (a.loop) u.theme.colors.primary else null, .tooltip = "Loop (Shift+L)" }).clicked) a.act(.toggle_loop);
 }
@@ -233,6 +234,9 @@ fn pictureArea(u: *Ui, a: *App) void {
             panning.* = ptr;
         } else if (over and !was_down.*) panning.* = ptr; // pressed here, just now
     }
+    // Camera mode: the camera's frame is what's edited here (clips: through
+    // the timeline and inspector).
+    if (s.camera_view) return cameraHandles(u, a, area);
     if (area.interaction.began) if (a.player().placement()) |place| {
         const hit = clipUnder(s, place, area_ptr);
         if (u.mods.shift) {
@@ -376,6 +380,101 @@ fn pictureArea(u: *Ui, a: *App) void {
     const ol = u.frameAllocator().create(Outline) catch return;
     ol.* = .{ .pts = pts, .knob = knob, .top_mid = top_mid };
     _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = ol, .draw = Outline.draw });
+}
+
+/// Camera mode: the camera's frame on the scene, with handles — drag inside to
+/// look elsewhere, a corner to zoom, the knob to roll. Live while dragging, one
+/// edit at the end (a key at the playhead when the camera has keys).
+fn cameraHandles(u: *Ui, a: *App, area: Ui.Scope) void {
+    const s = &a.session;
+    const pl = a.player().placement() orelse return;
+    const origin = area.interaction.rect;
+    if (origin.w < 1) return;
+    const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
+    const k = pl[2] / cs[0]; // screen px per canvas px
+    var pts = s.cameraFrame();
+    for (&pts) |*q| q.* = .{ pl[0] + q[0] * k, pl[1] + q[1] * k };
+    const centre: [2]f32 = .{ (pts[0][0] + pts[2][0]) / 2, (pts[0][1] + pts[2][1]) / 2 };
+    const top_mid: [2]f32 = .{ (pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2 };
+    const up = norm(.{ top_mid[0] - centre[0], top_mid[1] - centre[1] });
+    const knob: [2]f32 = .{ top_mid[0] + up[0] * 28, top_mid[1] + up[1] * 28 };
+    const ptr: [2]f32 = .{ origin.x + area.interaction.pointer[0], origin.y + area.interaction.pointer[1] };
+    const drag = u.remember(?struct { mode: enum { move, zoom, roll }, start: @import("timeline").Project.Transform, start_ptr: [2]f32 }, null);
+    if (area.interaction.began) {
+        const near = struct {
+            fn f(p: [2]f32, q: [2]f32, r: f32) bool {
+                return @abs(p[0] - q[0]) < r and @abs(p[1] - q[1]) < r;
+            }
+        }.f;
+        const mode: @TypeOf(drag.*.?.mode) = if (near(ptr, knob, 14)) .roll else for (pts) |q| {
+            if (near(ptr, q, 14)) break .zoom;
+        } else .move;
+        drag.* = .{ .mode = mode, .start = s.cameraXf(s.playhead()), .start_ptr = ptr };
+    }
+    if (drag.*) |d| if (area.interaction.pressed) {
+        var n = d.start;
+        switch (d.mode) {
+            // The frame follows the pointer across the scene.
+            .move => {
+                n.x = d.start.x + (ptr[0] - d.start_ptr[0]) / k / cs[0];
+                n.y = d.start.y + (ptr[1] - d.start_ptr[1]) / k / cs[1];
+            },
+            // A bigger frame shows more: zoom is the inverse of its size.
+            .zoom => {
+                const d0 = @max(1, dist(d.start_ptr, centre));
+                n.scale = std.math.clamp(d.start.scale * d0 / @max(1, dist(ptr, centre)), 0.25, 8);
+            },
+            .roll => {
+                const a0 = std.math.atan2(d.start_ptr[1] - centre[1], d.start_ptr[0] - centre[0]);
+                const a1 = std.math.atan2(ptr[1] - centre[1], ptr[0] - centre[0]);
+                var deg = d.start.rotation + (a1 - a0) * 180 / std.math.pi;
+                const snapped = @round(deg / 15) * 15;
+                if (@abs(deg - snapped) < 2) deg = snapped;
+                n.rotation = deg;
+            },
+        }
+        s.previewCamera(n);
+    };
+    if (area.interaction.released) {
+        if (s.live_camera) |l| a.act(.{ .edit = .{ .camera = l } });
+        drag.* = null;
+    }
+    const Frame = struct {
+        pts: [4][2]f32,
+        knob: [2]f32,
+        top_mid: [2]f32,
+        fn draw(ctx: *const anyopaque, p: Ui.Painter, _: Ui.Rect) void {
+            const o: *const @This() = @ptrCast(@alignCast(ctx));
+            const col: [4]f32 = .{ 0.98, 0.56, 0.12, 1 };
+            for (0..4) |i| {
+                const q0 = o.pts[i];
+                const q1 = o.pts[(i + 1) % 4];
+                p.line(q0[0], q0[1], q1[0], q1[1], 2.5, col);
+            }
+            // Thirds: where a framing usually puts things.
+            for ([_]f32{ 1.0 / 3.0, 2.0 / 3.0 }) |f| {
+                const a0 = lerp(o.pts[0], o.pts[1], f);
+                const b0 = lerp(o.pts[3], o.pts[2], f);
+                p.line(a0[0], a0[1], b0[0], b0[1], 1, .{ 1, 1, 1, 0.3 });
+                const a1 = lerp(o.pts[0], o.pts[3], f);
+                const b1 = lerp(o.pts[1], o.pts[2], f);
+                p.line(a1[0], a1[1], b1[0], b1[1], 1, .{ 1, 1, 1, 0.3 });
+            }
+            p.line(o.top_mid[0], o.top_mid[1], o.knob[0], o.knob[1], 2, col);
+            for (o.pts) |q| p.rect(.{ .x = q[0] - 6, .y = q[1] - 6, .w = 12, .h = 12 }, col, 3);
+            p.rect(.{ .x = o.knob[0] - 7, .y = o.knob[1] - 7, .w = 14, .h = 14 }, col, 7);
+        }
+        fn lerp(a_: [2]f32, b: [2]f32, f: f32) [2]f32 {
+            return .{ a_[0] + (b[0] - a_[0]) * f, a_[1] + (b[1] - a_[1]) * f };
+        }
+    };
+    const fr = u.frameAllocator().create(Frame) catch return;
+    fr.* = .{ .pts = pts, .knob = knob, .top_mid = top_mid };
+    _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = fr, .draw = Frame.draw });
+    // Its name on it.
+    const lb = u.box(M.init().floatingOver().offsetBy(pts[0][0] - origin.x + 6, pts[0][1] - origin.y + 6).padding(.xy(6, 2)).rounded(4).background(.{ 0.98, 0.56, 0.12, 0.9 }), .{});
+    _ = u.text(.{}, "Camera", .{ .face = .label, .color = .{ 0.08, 0.05, 0.02, 1 } });
+    lb.end();
 }
 
 /// The topmost video clip whose composited picture contains window point `at`
@@ -1040,6 +1139,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         't' => if (rep) null else .{ .edit = .{ .add_text = "Title" } },
         'K' => if (rep) null else .{ .edit = .{ .toggle_key = null } }, // Shift+K
         'm' => if (rep) null else .{ .edit = .toggle_marker }, // a marker here (or off)
+        'C' => if (rep) null else .toggle_camera_view, // Shift+C: camera mode
         'M' => .{ .edit = .{ .jump_marker = 1 } }, // Shift+M: next marker
         '[' => .{ .edit = .{ .jump_key = -1 } },
         ']' => .{ .edit = .{ .jump_key = 1 } },

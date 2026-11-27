@@ -38,6 +38,9 @@ pub const Action = union(enum) {
     toggle_loop,
     /// The program monitor back to the whole frame.
     fit_view,
+    /// Camera mode: the monitor shows the whole scene and the camera's frame
+    /// on it (move, zoom, roll it there); and back.
+    toggle_camera_view,
     /// The camera in the source monitor (a preview to record from), and out.
     camera_open,
     camera_close,
@@ -247,6 +250,10 @@ fn actOrFail(a: *Workspace, action: Action) !void {
         .seek_by_s => |s| try p.seek(p.position() + @as(i64, @intFromFloat(s * std.time.ns_per_s)), .exact),
         .seek_to => |f| try p.seek(@intFromFloat(std.math.clamp(f, 0, 1) * @as(f32, @floatFromInt(p.duration()))), .exact),
         .fit_view => a.player().fitView(),
+        .toggle_camera_view => {
+            a.session.setCameraView(!a.session.camera_view);
+            a.toastf(icons.video, "{s}", .{if (a.session.camera_view) "Camera mode: drag the frame to aim the camera (Shift+C to leave)" else "Through the camera"});
+        },
         .camera_open => if (a.camera == null) {
             // The source monitor shows the camera instead of a file.
             if (a.source) |src| {

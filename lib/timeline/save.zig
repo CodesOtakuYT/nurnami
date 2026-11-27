@@ -7,7 +7,7 @@ const Project = @import("Project.zig");
 
 pub const format_version = 1;
 
-const SavedKey = struct { t: i64, xf: Project.Transform, ease: Project.Ease = .spline };
+const SavedKey = struct { t: i64, xf: Project.Transform, ease: Project.Ease = .spline, mask: u32 = Project.all_fields };
 const SavedClip = struct {
     id: Project.ClipId,
     xf: Project.Transform = .{},
@@ -41,14 +41,15 @@ const SavedMarker = struct { t: i64, label: []const u8 = "", color: u8 = 0 };
 
 fn keysOut(a: std.mem.Allocator, k: Project.Keys) ![]SavedKey {
     const out = try a.alloc(SavedKey, k.n);
-    for (out, k.slice()) |*o, x| o.* = .{ .t = x.t, .xf = x.xf, .ease = x.ease };
+    for (out, k.slice()) |*o, x| o.* = .{ .t = x.t, .xf = x.xf, .ease = x.ease, .mask = x.mask };
     return out;
 }
 
 fn keysIn(ks: []const SavedKey) !Project.Keys {
     var k: Project.Keys = .{};
     if (ks.len > Project.Keys.max) return error.TooManyKeys;
-    for (ks) |x| if (!k.put(.{ .t = x.t, .xf = x.xf, .ease = x.ease }, 0)) return error.TooManyKeys;
+    // (Files before per-property keys: every key sets everything.)
+    for (ks) |x| if (!k.put(.{ .t = x.t, .xf = x.xf, .ease = x.ease, .mask = if (x.mask & Project.all_fields == 0) Project.all_fields else x.mask & Project.all_fields }, 0)) return error.TooManyKeys;
     return k;
 }
 
