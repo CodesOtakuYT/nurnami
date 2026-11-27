@@ -506,7 +506,7 @@ fn editPanel(u: *Ui, a: *App) void {
         .tiles = tiles.items,
         .clips = fracs,
         .selected = e.selected,
-        .head = (if (a.edit_dragging) a.ui_state.drag else null) orelse @as(f32, @floatFromInt(e.shownHead(a))) / @as(f32, @floatFromInt(@max(dur, 1))),
+        .head = (if (a.edit_dragging) a.ui_state.drag else null) orelse (@as(f32, @floatFromInt(e.shownHead(a))) / @as(f32, @floatFromInt(@max(dur, 1)))),
         .colors = .{ u.theme.colors.primary, withAlpha(u.theme.colors.primary, 0.6) },
         .outline = u.theme.colors.on_surface,
     };
