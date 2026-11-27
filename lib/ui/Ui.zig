@@ -234,7 +234,7 @@ pub fn deinit(u: *Ui) void {
     var ii = u.icons.valueIterator();
     while (ii.next()) |e| {
         std.debug.assert(e.*.pic.image == null);
-        e.*.pic.doc.deinit();
+        e.*.pic.deinitCpu();
         u.gpa.destroy(e.*);
     }
     u.icons.deinit(u.gpa);
@@ -738,8 +738,8 @@ pub fn lottie(u: *Ui, m: Modifier, pic: *vec.Picture, o: LottieOptions) Interact
         u.animating = true;
     }
     st.last = u.now;
-    const frames = pic.doc.frames();
-    const dur = pic.doc.duration();
+    const frames = pic.frames();
+    const dur = pic.duration();
     var frame: f32 = if (dur > 0) st.t / dur * frames else 0;
     frame = if (o.loop) @mod(frame, @max(1, frames)) else @min(frame, @max(0, frames - 1));
     return u.addPicture(m, pic, @floor(frame), o.tint);
@@ -747,7 +747,7 @@ pub fn lottie(u: *Ui, m: Modifier, pic: *vec.Picture, o: LottieOptions) Interact
 
 fn addPicture(u: *Ui, m: Modifier, pic: *vec.Picture, frame: f32, tint: ?[4]f32) Interaction {
     var mm = m;
-    const ds = pic.doc.size();
+    const ds = pic.docSize();
     if (mm.size_w == .wrap) mm.size_w = .{ .fixed = ds[0] };
     if (mm.size_h == .wrap) mm.size_h = .{ .fixed = ds[1] };
     const i = u.add(.picture, mm);
@@ -774,7 +774,7 @@ pub fn renderPictures(u: *Ui, r: *vec.Renderer, ctx: *const gpu.Context, heap: *
     for (dead[0..n_dead]) |k| {
         const e = u.icons.fetchRemove(k).?.value;
         e.pic.retire(ctx, heap, rec);
-        e.pic.doc.deinit();
+        if (e.pic.source == .doc) e.pic.source.doc.deinit();
         u.gpa.destroy(e);
     }
 }

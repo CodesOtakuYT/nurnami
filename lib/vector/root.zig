@@ -628,7 +628,14 @@ pub const Renderer = struct {
 /// only when the pixel size, the frame, or the tint changes. Sample it with
 /// `sampled` (rgba16f, linear premultiplied).
 pub const Picture = struct {
-    doc: Doc,
+    /// What it shows: a document (SVG / Lottie), or a scene the app builds and
+    /// re-versions (drawings) in a `scene_size` document space.
+    source: union(enum) {
+        doc: Doc,
+        scene: struct { s: ?*const Scene = null, version: u64 = 0, size: [2]f32 },
+    },
+    /// The scene version last rendered.
+    rendered_version: u64 = std.math.maxInt(u64),
     gpa: std.mem.Allocator,
     image: ?gpu.ImageId = null,
     storage: ?gpu.Heap.Index = null,
@@ -638,12 +645,51 @@ pub const Picture = struct {
     tint: ?[4]f32 = null,
 
     pub fn init(gpa: std.mem.Allocator, bytes: []const u8, kind: Doc.Kind) !Picture {
-        return .{ .doc = try Doc.load(bytes, kind), .gpa = gpa };
+        return .{ .source = .{ .doc = try Doc.load(bytes, kind) }, .gpa = gpa };
+    }
+
+    /// A picture of app-built scenes in a `size` document space (e.g. a video
+    /// frame's pixels); set what it shows with `setScene`.
+    pub fn initScene(gpa: std.mem.Allocator, size: [2]f32) Picture {
+        return .{ .source = .{ .scene = .{ .size = size } }, .gpa = gpa };
+    }
+
+    /// Show `s` (valid until the next `update` returns); a new `version` re-renders.
+    pub fn setScene(p: *Picture, s: ?*const Scene, version: u64, size: [2]f32) void {
+        p.source.scene = .{ .s = s, .version = version, .size = size };
+    }
+
+    /// Document size (units the picture is laid out by).
+    pub fn docSize(p: *const Picture) [2]f32 {
+        return switch (p.source) {
+            .doc => |d| d.size(),
+            .scene => |sc| sc.size,
+        };
+    }
+
+    /// Frames and duration of an animated document (0 for scenes and stills).
+    pub fn frames(p: *const Picture) f32 {
+        return switch (p.source) {
+            .doc => |d| d.frames(),
+            .scene => 0,
+        };
+    }
+    pub fn duration(p: *const Picture) f32 {
+        return switch (p.source) {
+            .doc => |d| d.duration(),
+            .scene => 0,
+        };
+    }
+
+    /// The document's CPU side only (no GPU image was made: never updated).
+    pub fn deinitCpu(p: *Picture) void {
+        std.debug.assert(p.image == null);
+        if (p.source == .doc) p.source.doc.deinit();
     }
 
     pub fn deinit(p: *Picture, ctx: *const gpu.Context, heap: *gpu.Heap) void {
         p.release(ctx, heap);
-        p.doc.deinit();
+        if (p.source == .doc) p.source.doc.deinit();
     }
 
     /// Hand the image to ctx.retire (frames in flight may still sample it): for
@@ -674,7 +720,11 @@ pub const Picture = struct {
     pub fn update(p: *Picture, r: *Renderer, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, size: [2]u32, frame: f32, tint: ?[4]f32) !void {
         if (size[0] == 0 or size[1] == 0) return;
         const same_tint = if (p.tint == null and tint == null) true else if (p.tint != null and tint != null) std.mem.eql(f32, &p.tint.?, &tint.?) else false;
-        if (p.image != null and std.mem.eql(u32, &p.size, &size) and p.frame == frame and same_tint) return;
+        const same_content = switch (p.source) {
+            .doc => p.frame == frame,
+            .scene => |sc| p.rendered_version == sc.version,
+        };
+        if (p.image != null and std.mem.eql(u32, &p.size, &size) and same_content and same_tint) return;
         if (!std.mem.eql(u32, &p.size, &size)) {
             p.retire(ctx, heap, rec); // frames in flight may still sample the old one
             const id = try ctx.resources.createImage(ctx, "vector: picture", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = size[0], .height = size[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
@@ -685,10 +735,20 @@ pub const Picture = struct {
             img.initBarrier(cmd, gpu.Scope.compute_write);
             p.size = size;
         } else gpu.barrier(cmd, gpu.Scope.fragment_sample, gpu.Scope.compute_write); // last frame's sampling first
-        if (p.doc.frames() > 0) try p.doc.setFrame(frame);
-        var s = try p.doc.scene(p.gpa);
-        defer s.deinit();
-        try r.record(ctx, rec, cmd, &s, p.storage.?, size, Renderer.fit(p.doc.size(), size), tint);
+        switch (p.source) {
+            .doc => |*d| {
+                if (d.frames() > 0) try d.setFrame(frame);
+                var s = try d.scene(p.gpa);
+                defer s.deinit();
+                try r.record(ctx, rec, cmd, &s, p.storage.?, size, Renderer.fit(d.size(), size), tint);
+            },
+            .scene => |sc| {
+                var empty = Scene.init(p.gpa);
+                defer empty.deinit();
+                try r.record(ctx, rec, cmd, sc.s orelse &empty, p.storage.?, size, Renderer.fit(sc.size, size), tint);
+                p.rendered_version = sc.version;
+            },
+        }
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.fragment_sample);
         p.frame = frame;
         p.tint = tint;
