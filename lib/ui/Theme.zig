@@ -2,7 +2,7 @@
 //! the widgets read). Colors are sRGB, straight alpha.
 const Theme = @This();
 
-pub const Face = enum { body, title, label, icon };
+pub const Face = enum { body, title, label };
 
 pub const Colors = struct {
     primary: [4]f32,
@@ -17,14 +17,13 @@ pub const Colors = struct {
 };
 
 colors: Colors,
-/// Font data per face (TTF/OTF bytes; `icon` maps codepoints to glyphs).
+/// Font data (TTF/OTF bytes). Icons are SVGs (Ui.icon), not a font.
 text_font: []const u8,
-icon_font: []const u8,
 sizes: struct { body: f32 = 15, title: f32 = 22, label: f32 = 13 } = .{},
 /// Corner radius of surfaces (menus, toasts).
 corner: f32 = 12,
 
-pub fn dark(text_font: []const u8, icon_font: []const u8) Theme {
+pub fn dark(text_font: []const u8) Theme {
     return .{
         .colors = .{
             .primary = .{ 0.98, 0.56, 0.12, 1 },
@@ -37,12 +36,12 @@ pub fn dark(text_font: []const u8, icon_font: []const u8) Theme {
             .scrim = .{ 0, 0, 0, 0.6 },
         },
         .text_font = text_font,
-        .icon_font = icon_font,
     };
 }
 
 pub fn faceBytes(t: *const Theme, f: Face) []const u8 {
-    return if (f == .icon) t.icon_font else t.text_font;
+    _ = f;
+    return t.text_font;
 }
 
 pub fn typeSize(t: *const Theme, f: Face) f32 {
@@ -50,6 +49,5 @@ pub fn typeSize(t: *const Theme, f: Face) f32 {
         .body => t.sizes.body,
         .title => t.sizes.title,
         .label => t.sizes.label,
-        .icon => 20,
     };
 }

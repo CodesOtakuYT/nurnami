@@ -19,7 +19,7 @@ pub const IconButtonOptions = struct {
 };
 
 /// A round, hover-highlighted icon button (the highlight fades in/out).
-pub fn iconButton(u: *Ui, cp: u21, o: IconButtonOptions) Ui.Interaction {
+pub fn iconButton(u: *Ui, icon: Ui.Icon, o: IconButtonOptions) Ui.Interaction {
     var m = Modifier.init().size(o.size, o.size).circle();
     if (o.enabled) m = m.clickable();
     const s = u.box(m, .{ .content_align = .{ .center, .center } });
@@ -27,7 +27,7 @@ pub fn iconButton(u: *Ui, cp: u21, o: IconButtonOptions) Ui.Interaction {
     const t = u.animate(if (s.interaction.pressed) 1.6 else if (s.interaction.hovered) 1 else 0, 120);
     s.background(withAlpha(u.theme.colors.state, t));
     const tint = o.tint orelse u.theme.colors.on_surface;
-    _ = u.icon(.{}, cp, o.icon_size, if (o.enabled) tint else withAlpha(tint, 0.38));
+    _ = u.icon(.{}, icon, o.icon_size, if (o.enabled) tint else withAlpha(tint, 0.38));
     if (o.tooltip) |tip| tooltip(u, s.interaction, tip, 600);
     return if (o.enabled) s.interaction else .{};
 }
@@ -104,7 +104,7 @@ pub fn surface(u: *Ui, m: Modifier) Ui.Scope {
 pub const MenuItem = struct { label: []const u8, selected: bool = false };
 
 /// A titled list of choices (checked = selected); returns the index clicked.
-pub fn menu(u: *Ui, m: Modifier, title: []const u8, items: []const MenuItem, check_icon: u21) ?usize {
+pub fn menu(u: *Ui, m: Modifier, title: []const u8, items: []const MenuItem, check_icon: Ui.Icon) ?usize {
     const s = surface(u, m.padding(.xy(6, 8)));
     defer s.end();
     _ = u.text(Modifier.init().padding(.xy(10, 4)), title, .{ .color = u.theme.colors.on_surface_dim, .face = .label });
@@ -126,14 +126,14 @@ pub fn menu(u: *Ui, m: Modifier, title: []const u8, items: []const MenuItem, che
 
 test "iconButton click through a frame script" {
     const testing = std.testing;
-    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular, @import("test_fonts").inter_regular));
+    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular));
     defer u.deinit();
     var clicked = false;
     const script = [_][]const Ui.Input{ &.{}, &.{.{ .motion = .{ 20, 20 } }}, &.{ .{ .button = .{ .pressed = true } }, .{ .button = .{ .pressed = false } } } };
     for (script) |ev| {
         for (ev) |e| u.feed(e);
         u.begin(.{ 200, 100 }, 1, 0);
-        if (iconButton(&u, 'x', .{}).clicked) clicked = true;
+        if (iconButton(&u, test_icon, .{}).clicked) clicked = true;
         u.end();
     }
     try testing.expect(clicked);
@@ -141,7 +141,7 @@ test "iconButton click through a frame script" {
 
 test "slider reports the dragged fraction" {
     const testing = std.testing;
-    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular, @import("test_fonts").inter_regular));
+    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular));
     defer u.deinit();
     var got: ?f32 = null;
     const script = [_][]const Ui.Input{ &.{}, &.{ .{ .motion = .{ 25, 10 } }, .{ .button = .{ .pressed = true } } }, &.{.{ .motion = .{ 50, 10 } }} };
@@ -203,7 +203,7 @@ pub fn switchToggle(u: *Ui, on: bool) ?bool {
 }
 
 /// A checkbox with a label; returns the new state when toggled this frame.
-pub fn checkbox(u: *Ui, checked: bool, label: []const u8, check_icon: u21) ?bool {
+pub fn checkbox(u: *Ui, checked: bool, label: []const u8, check_icon: Ui.Icon) ?bool {
     const r = u.row(Modifier.init().height(32).padding(.xy(4, 0)).rounded(6).clickable(), .{ .spacing = 8 });
     defer r.end();
     const b = u.box(Modifier.init().size(18, 18).rounded(4).bordered(2, if (checked) u.theme.colors.primary else u.theme.colors.on_surface_dim), .{ .content_align = .{ .center, .center } });
@@ -329,7 +329,7 @@ test "TextBuffer: insert, UTF-8 backspace/delete, cursor moves" {
 
 test "text field takes typed keys while focused; the app doesn't see them" {
     const testing = std.testing;
-    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular, @import("test_fonts").inter_regular));
+    var u = Ui.init(testing.allocator, Ui.Theme.dark(@import("test_fonts").inter_regular));
     defer u.deinit();
     var buf: TextBuffer = .{};
     const k = struct {
@@ -349,3 +349,7 @@ test "text field takes typed keys while focused; the app doesn't see them" {
     try testing.expectEqualStrings("hi", buf.text());
     try testing.expectEqual(@as(usize, 0), app_keys);
 }
+
+const test_icon: Ui.Icon =
+    \\<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M5 5 L19 19" stroke="#000" stroke-width="2"/></svg>
+;

@@ -527,6 +527,20 @@ pub const Picture = struct {
         p.doc.deinit();
     }
 
+    /// Hand the image to ctx.retire (frames in flight may still sample it): for
+    /// pictures dropped while rendering continues.
+    pub fn retire(p: *Picture, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder) void {
+        if (p.image) |id| {
+            const after = rec.timeline.value + 1;
+            ctx.retire.after(&rec.timeline, after, .{ .image = id });
+            ctx.retire.after(&rec.timeline, after, .{ .heap_slot = .{ .heap = heap, .index = p.storage.? } });
+            ctx.retire.after(&rec.timeline, after, .{ .heap_slot = .{ .heap = heap, .index = p.sampled.? } });
+        }
+        p.image = null;
+        p.storage = null;
+        p.sampled = null;
+    }
+
     fn release(p: *Picture, ctx: *const gpu.Context, heap: *gpu.Heap) void {
         if (p.storage) |s| heap.release(s);
         if (p.sampled) |s| heap.release(s);
@@ -543,13 +557,7 @@ pub const Picture = struct {
         const same_tint = if (p.tint == null and tint == null) true else if (p.tint != null and tint != null) std.mem.eql(f32, &p.tint.?, &tint.?) else false;
         if (p.image != null and std.mem.eql(u32, &p.size, &size) and p.frame == frame and same_tint) return;
         if (!std.mem.eql(u32, &p.size, &size)) {
-            // The old image may still be sampled by frames in flight: retire it.
-            if (p.image) |id| {
-                ctx.retire.after(&rec.timeline, rec.timeline.value + 1, .{ .image = id });
-                ctx.retire.after(&rec.timeline, rec.timeline.value + 1, .{ .heap_slot = .{ .heap = heap, .index = p.storage.? } });
-                ctx.retire.after(&rec.timeline, rec.timeline.value + 1, .{ .heap_slot = .{ .heap = heap, .index = p.sampled.? } });
-                p.image = null;
-            }
+            p.retire(ctx, heap, rec); // frames in flight may still sample the old one
             const id = try ctx.resources.createImage(ctx, "vector: picture", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = size[0], .height = size[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
             const img = ctx.resources.get(.image, id);
             p.image = id;
@@ -849,4 +857,23 @@ test "blend modes: the four non-separable ones match the reference (up to luma w
     const d = try Doc.load(bytes, .svg);
     defer d.deinit();
     try expectMatchesReferenceWithin(d, bytes, .svg, 0, 4.0);
+}
+
+test "Lucide-style icon: currentColor strokes are kept (tinted when drawn)" {
+    const svg =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        \\  <path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" />
+        \\</svg>
+    ;
+    const d = try Doc.load(svg, .svg);
+    defer d.deinit();
+    var s = try d.scene(std.testing.allocator);
+    defer s.deinit();
+    var stroked: usize = 0;
+    for (s.shapes.items) |sh| if (sh.stroke_paint != none) {
+        stroked += 1;
+        try std.testing.expectEqual(@as(u32, 1), sh.cap); // round
+        try std.testing.expectEqual(@as(u32, 1), sh.join);
+    };
+    try std.testing.expectEqual(@as(usize, 1), stroked);
 }

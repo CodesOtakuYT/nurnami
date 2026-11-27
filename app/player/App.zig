@@ -142,7 +142,7 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
         .player = undefined,
         .osd = undefined,
         .resume_store = try Resume.load(gpa, o.io, o.env),
-        .ui = lui.Ui.init(gpa, lui.Theme.dark(fonts.inter_regular, icons.font)),
+        .ui = lui.Ui.init(gpa, lui.Theme.dark(fonts.inter_regular)),
         .vectors = try vector.Renderer.init(&dev.ctx),
         .spinner = try vector.Picture.init(gpa, @embedFile("assets/spinner.json"), .lottie),
         .atlas = try text.Atlas.init(gpa),
@@ -178,6 +178,7 @@ pub fn deinit(a: *App) void {
     a.osd_layout.deinit();
     a.quads.deinit();
     a.atlas.deinit();
+    a.ui.releasePictures(&a.dev.ctx, &a.dev.heap);
     a.ui.deinit();
     a.spinner.deinit(&a.dev.ctx, &a.dev.heap);
     a.vectors.deinit(&a.dev.ctx);

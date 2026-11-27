@@ -108,19 +108,29 @@ pub fn build(b: *std.Build) void {
         ) });
     };
 
-    // UI icons: the Lucide icon font (pinned) and its name → codepoint map, generated
-    // into a module at configure time (`icons.play`, `icons.@"volume-2"`, …).
+    // UI icons: the Lucide SVGs (pinned), one declaration per icon generated at
+    // configure time (`icons.play`, `icons.@"volume-2"`, … — SVG bytes, drawn by
+    // lib/vector). Only the icons referenced get embedded.
     const icons = blk: {
         const lucide = b.dependency("lucide", .{});
         const wf = b.addWriteFiles();
-        _ = wf.addCopyFile(lucide.path("font/lucide.ttf"), "lucide.ttf");
+        _ = wf.addCopyDirectory(lucide.path("icons"), "icons", .{ .include_extensions = &.{".svg"} });
         const root = lucide.builder.root;
-        const json = root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ root.sub_path, "font/codepoints.json" }), b.allocator, .limited(1 << 22)) catch @panic("lucide codepoints.json");
-        const parsed = std.json.parseFromSlice(std.json.Value, b.allocator, json, .{}) catch @panic("lucide codepoints.json: bad JSON");
+        var dir = root.root_dir.handle.openDir(b.graph.io, b.pathJoin(&.{ root.sub_path, "icons" }), .{ .iterate = true }) catch @panic("lucide icons/");
+        defer dir.close(b.graph.io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (it.next(b.graph.io) catch @panic("lucide icons/")) |e| {
+            if (e.kind == .file and std.mem.endsWith(u8, e.name, ".svg")) names.append(b.allocator, b.dupe(e.name[0 .. e.name.len - 4])) catch @panic("oom");
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lt);
         var src: std.ArrayList(u8) = .empty;
-        src.appendSlice(b.allocator, "pub const font = @embedFile(\"lucide.ttf\");\n") catch @panic("oom");
-        var it = parsed.value.object.iterator();
-        while (it.next()) |e| src.print(b.allocator, "pub const @\"{s}\": u21 = {d};\n", .{ e.key_ptr.*, e.value_ptr.integer }) catch @panic("oom");
+        src.appendSlice(b.allocator, "//! Lucide icons (ISC): SVG bytes per name.\n") catch @panic("oom");
+        for (names.items) |n| src.print(b.allocator, "pub const @\"{s}\": []const u8 = @embedFile(\"icons/{s}.svg\");\n", .{ n, n }) catch @panic("oom");
         break :blk b.createModule(.{ .root_source_file = wf.add("icons.zig", src.items) });
     };
 

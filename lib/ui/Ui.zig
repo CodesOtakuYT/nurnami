@@ -72,7 +72,7 @@ pub const Input = union(enum) {
     key: Key,
 };
 
-const Kind = enum { box, row, column, text, icon, spacer, canvas, picture };
+const Kind = enum { box, row, column, text, spacer, canvas, picture };
 
 pub const TextStyle = struct {
     /// Logical size; null = the theme's body size.
@@ -114,10 +114,11 @@ const Node = struct {
     // leaves
     str: []const u8 = "",
     style: TextStyle = .{},
-    icon: u21 = 0,
     canvas: ?Canvas = null,
     /// A vector picture drawn here (rendered to its own image before drawing).
-    picture: ?struct { pic: *vec.Picture, frame: f32, tint: ?[4]f32 } = null,
+    /// `color`: multiplies the image when drawn (icons: rendered white once,
+    /// colored per draw — hover fades don't re-render).
+    picture: ?struct { pic: *vec.Picture, frame: f32, tint: ?[4]f32, color: ?[4]f32 = null } = null,
     /// Scroll container: its remembered state (content offset, sizes).
     scroll: ?*ScrollState = null,
     // results
@@ -159,6 +160,7 @@ gpa: std.mem.Allocator,
 theme: Theme,
 lib: txt.Font.Library,
 fonts: std.AutoHashMapUnmanaged(FontKey, *txt.Font) = .empty,
+icons: std.AutoHashMapUnmanaged(IconKey, *IconEntry) = .empty,
 /// Logical → pixel scale of the target.
 scale: f32 = 1,
 size: [2]f32 = .{ 0, 0 },
@@ -206,6 +208,14 @@ pub fn deinit(u: *Ui) void {
         u.gpa.destroy(f.*);
     }
     u.fonts.deinit(u.gpa);
+    // Icons never rendered hold no GPU memory; others need releasePictures first.
+    var ii = u.icons.valueIterator();
+    while (ii.next()) |e| {
+        std.debug.assert(e.*.pic.image == null);
+        e.*.pic.doc.deinit();
+        u.gpa.destroy(e.*);
+    }
+    u.icons.deinit(u.gpa);
     var si = u.slots.valueIterator();
     while (si.next()) |s| u.gpa.free(s.bytes);
     u.slots.deinit(u.gpa);
@@ -594,13 +604,43 @@ pub fn textf(u: *Ui, m: Modifier, style: TextStyle, comptime f: []const u8, args
     _ = u.text(m, s, style);
 }
 
-/// A glyph of the theme's icon font, `size` logical units square.
-pub fn icon(u: *Ui, m: Modifier, cp: u21, size: f32, color: ?[4]f32) Interaction {
-    const i = u.add(.icon, m);
-    const n = &u.nodes.items[i];
-    n.icon = cp;
-    n.style = .{ .size = size, .color = color, .face = .icon };
-    return if (m.interactive) u.interactionOf(n.id) else .{};
+/// An icon: SVG bytes (e.g. `icons.play`), single color, `size` logical units
+/// square, drawn in `color` (default on_surface).
+pub const Icon = []const u8;
+
+pub fn icon(u: *Ui, m: Modifier, svg: Icon, size: f32, color: ?[4]f32) Interaction {
+    const pic = u.iconPicture(svg, size);
+    const i = u.add(.picture, m.size(size, size));
+    u.nodes.items[i].picture = .{ .pic = pic, .frame = 0, .tint = .{ 1, 1, 1, 1 }, .color = color orelse u.theme.colors.on_surface };
+    return if (m.interactive) u.interactionOf(u.nodes.items[i].id) else .{};
+}
+
+/// Icon pictures, one per (SVG, logical size) — shared by every place showing it;
+/// dropped (GPU image retired) after `icon_idle_frames` frames unused.
+const IconKey = struct { svg: usize, size: u32 };
+const IconEntry = struct { pic: vec.Picture, used: u64 };
+const icon_idle_frames = 600;
+
+fn iconPicture(u: *Ui, svg: Icon, size: f32) *vec.Picture {
+    const k: IconKey = .{ .svg = @intFromPtr(svg.ptr), .size = @bitCast(size) };
+    const g = u.icons.getOrPut(u.gpa, k) catch @panic("oom");
+    if (!g.found_existing) {
+        const e = u.gpa.create(IconEntry) catch @panic("oom");
+        e.* = .{ .pic = vec.Picture.init(u.gpa, svg, .svg) catch |err| std.debug.panic("icon SVG: {t}", .{err}), .used = u.frame };
+        g.value_ptr.* = e;
+    }
+    g.value_ptr.*.used = u.frame;
+    return &g.value_ptr.*.pic;
+}
+
+/// Free every GPU picture the UI owns (icons). Before deinit, the GPU idle.
+pub fn releasePictures(u: *Ui, ctx: *const gpu.Context, heap: *gpu.Heap) void {
+    var it = u.icons.valueIterator();
+    while (it.next()) |e| {
+        e.*.pic.deinit(ctx, heap);
+        u.gpa.destroy(e.*);
+    }
+    u.icons.clearRetainingCapacity();
 }
 
 pub fn spacer(u: *Ui, m: Modifier) void {
@@ -672,6 +712,20 @@ pub fn renderPictures(u: *Ui, r: *vec.Renderer, ctx: *const gpu.Context, heap: *
         const h: u32 = @intFromFloat(@max(1, @round(n.rect.h * u.scale)));
         pc.pic.update(r, ctx, heap, rec, cmd, .{ w, h }, pc.frame, pc.tint) catch |e| std.log.scoped(.ui).err("vector render: {t}", .{e});
     };
+    // Icons unused for a while: retire their images.
+    var it = u.icons.iterator();
+    var dead: [16]IconKey = undefined;
+    var n_dead: usize = 0;
+    while (it.next()) |e| if (u.frame - e.value_ptr.*.used > icon_idle_frames and n_dead < dead.len) {
+        dead[n_dead] = e.key_ptr.*;
+        n_dead += 1;
+    };
+    for (dead[0..n_dead]) |k| {
+        const e = u.icons.fetchRemove(k).?.value;
+        e.pic.retire(ctx, heap, rec);
+        e.pic.doc.deinit();
+        u.gpa.destroy(e);
+    }
 }
 
 /// Identity of the element being composed right now (the innermost open scope).
@@ -777,11 +831,6 @@ fn measureContent(u: *Ui, i: u32, c: Constraints) [2]f32 {
     const n = &u.nodes.items[i];
     switch (n.kind) {
         .spacer, .canvas, .picture => return .{ 0, 0 },
-        .icon => {
-            const s = n.style.size.?;
-            n.font = u.font(.icon, s);
-            return .{ s, s };
-        },
         .text => {
             const size = n.style.size orelse u.theme.typeSize(n.style.face);
             const f = u.font(n.style.face, size);
@@ -1045,22 +1094,11 @@ fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
     const inner: Rect = .{ .x = r.x + n.m.inner.left, .y = r.y + n.m.inner.top, .w = r.w - n.m.inner.horizontal(), .h = r.h - n.m.inner.vertical() };
     switch (n.kind) {
         .text => u.drawText(n, p, inner),
-        .icon => {
-            var buf: [4]u8 = undefined;
-            const len = std.unicode.utf8Encode(n.icon, &buf) catch return;
-            const f = n.font.?;
-            const run = f.shape(u.gpa, buf[0..len]) catch return;
-            defer run.deinit(u.gpa);
-            const s = n.style.size.?;
-            const x = inner.x + (inner.w - run.advance / u.scale) / 2;
-            const y = inner.y + (inner.h - s) / 2;
-            txt.draw.run(p.quads, p.atlas, f, run, @round(x * u.scale), @round(y * u.scale + f.ascent()), p.fade(n.style.color orelse u.theme.colors.on_surface)) catch {};
-        },
         .canvas => if (n.canvas) |c| c.draw(c.ctx, p, inner),
         .picture => if (n.picture) |pc| if (pc.pic.sampled) |slot| {
             p.quads.add(.{
                 .rect = .{ inner.x * u.scale, inner.y * u.scale, inner.w * u.scale, inner.h * u.scale },
-                .color = .{ p.alpha, p.alpha, p.alpha, p.alpha },
+                .color = if (pc.color) |c| gpu.color.srgbToLinear(p.fade(gpu.color.premultiply(c))) else .{ p.alpha, p.alpha, p.alpha, p.alpha },
                 .texture = slot.slot(),
                 .sampler = p.quads.heap.linear,
                 .mode = .image,
@@ -1112,7 +1150,7 @@ fn drawText(u: *Ui, n: *Node, p: Painter, inner: Rect) void {
 const testing = std.testing;
 
 fn testUi() Ui {
-    return Ui.init(testing.allocator, Theme.dark(@import("test_fonts").inter_regular, @import("test_fonts").inter_regular));
+    return Ui.init(testing.allocator, Theme.dark(@import("test_fonts").inter_regular));
 }
 
 test "row: fixed children, weight takes the rest, cross-axis centered" {
