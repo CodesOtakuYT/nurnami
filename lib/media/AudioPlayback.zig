@@ -78,6 +78,8 @@ pub fn deinit(p: *AudioPlayback) void {
 /// Source `source`'s decoder (opened on first use), or null if it has no audio.
 fn decoder(p: *AudioPlayback, source: u32) !?*AudioDecoder {
     if (source == 0) return p.adec;
+    // `init` (one file) has only source 0; more need `initFiles`.
+    std.debug.assert(source < p.paths.len);
     if (p.silent[source]) return null;
     if (p.decs[source]) |d| return d;
     const d = AudioDecoder.open(p.gpa, p.paths[source], p.adec.out, null) catch |e| switch (e) {
@@ -168,7 +170,9 @@ pub fn next(p: *AudioPlayback) !?Chunk {
         if (c.pts_ns + p.framesNs(samples.len / ch) > sp.out) samples = samples[0 .. p.nsFrames(sp.out - c.pts_ns) * ch];
         var pts = p.list.timelineOf(p.pass, p.span, c.pts_ns);
         if (pts < p.from) {
-            const skip = @min(samples.len / ch, p.nsFrames(p.from - pts) + 1);
+            // The first frame at or after `from` (sample-exact: ceil, not floor + 1).
+            const ahead: usize = @intCast(std.math.divCeil(i64, (p.from - pts) * p.adec.out.rate, std.time.ns_per_s) catch unreachable);
+            const skip = @min(samples.len / ch, ahead);
             samples = samples[skip * ch ..];
             pts += p.framesNs(skip);
         }

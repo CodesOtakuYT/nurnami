@@ -17,6 +17,7 @@
 //! scaling or conversion here); the output carries the first's stream parameters,
 //! with each span's parameter sets in band at its start (MKV).
 const std = @import("std");
+const sys = @import("sys");
 const c = @import("c");
 const gpu = @import("gpu");
 const container = @import("container");
@@ -363,7 +364,7 @@ pub const Job = struct {
     heap: *gpu.Heap,
     spans: []Span,
     out: []u8,
-    thread: std.Thread = undefined,
+    thread: sys.thread.Thread = undefined,
     done_spans: std.atomic.Value(usize) = .init(0),
     finished: std.atomic.Value(bool) = .init(false),
     result: anyerror!Stats = error.NotFinished,
@@ -381,13 +382,16 @@ pub const Job = struct {
             d.* = .{ .path = try gpa.dupe(u8, x.path), .in = x.in, .out = x.out };
             made += 1;
         }
-        j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .spans = copy, .out = try gpa.dupe(u8, out) };
-        j.thread = try std.Thread.spawn(.{}, run, .{j});
+        const out_copy = try gpa.dupe(u8, out);
+        errdefer gpa.free(out_copy);
+        j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .spans = copy, .out = out_copy };
+        j.thread = try sys.thread.spawn("cut", run, .{j});
         return j;
     }
 
     /// 0 … 1 (by spans).
     pub fn progress(j: *const Job) f32 {
+        if (j.spans.len == 0) return 1;
         return @as(f32, @floatFromInt(j.done_spans.load(.acquire))) / @as(f32, @floatFromInt(j.spans.len));
     }
 

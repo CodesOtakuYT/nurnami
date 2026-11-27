@@ -28,11 +28,25 @@ pub fn open(self: *File, path: []const u8, mode: Mode) !void {
         .write => .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
     };
     const r = linux.openat(linux.AT.FDCWD, z, flags, 0o644);
-    if (linux.errno(r) != .SUCCESS) return if (mode == .read) error.FileNotFound else error.CannotCreate;
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT => return error.FileNotFound,
+        .ACCES, .PERM => return error.AccessDenied,
+        .ISDIR => return error.IsDir,
+        .NOTDIR => return error.NotDir,
+        .NOSPC => return error.NoSpaceLeft,
+        .ROFS => return error.ReadOnlyFileSystem,
+        else => |e| {
+            std.log.scoped(.container).err("open {s}: {t}", .{ path, e });
+            return error.OpenFailed;
+        },
+    }
     const fd: linux.fd_t = @intCast(r);
+    errdefer _ = linux.close(fd);
     var st: linux.Statx = undefined;
     if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS) return error.Stat;
     const buf: [*]u8 = @ptrCast(c.av_malloc(buffer_size) orelse return error.OutOfMemory);
+    errdefer c.av_free(buf);
     self.* = .{
         .fd = fd,
         .size = st.size,

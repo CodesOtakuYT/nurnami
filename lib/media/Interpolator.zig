@@ -93,6 +93,10 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     const accum_size: u64 = (@as(u64, est[0]) * est[1] + 1) * 16;
     const accum_id = try ctx.resources.createDeviceBuffer(ctx, "media: interpolation accumulator", accum_size);
     errdefer ctx.resources.destroy(ctx, .buffer, accum_id);
+    const luma = try gpu.Shader.create(ctx, spirv.@"luma.comp");
+    errdefer gpu.Shader.destroy(ctx, luma);
+    const splat = try gpu.Shader.create(ctx, spirv.@"splat.comp");
+    errdefer gpu.Shader.destroy(ctx, splat);
     return .{
         .gpa = gpa,
         .ctx = ctx,
@@ -100,8 +104,8 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
         .of = of,
         .outputs = outputs,
         .slot_flow = slot_flow,
-        .luma = try gpu.Shader.create(ctx, spirv.@"luma.comp"),
-        .splat = try gpu.Shader.create(ctx, spirv.@"splat.comp"),
+        .luma = luma,
+        .splat = splat,
         .resolve = try gpu.Shader.create(ctx, spirv.@"resolve.comp"),
         .est = est,
         .accum_id = accum_id,
