@@ -91,8 +91,10 @@ quads: gpu.Quads,
 // debug overlay
 page: Debug.Page = .hidden,
 dbg: Debug = .{},
-/// Frame capture: requested → recording (one tick) → stored in `dbg.frame`.
+/// Frame capture: requested → recording (until a drawn frame was submitted, at
+/// most 1 s) → stored in `dbg.frame`.
 capture: enum { idle, requested, recording } = .idle,
+capture_since: i64 = 0,
 
 // state
 volume: f32 = 1,
@@ -445,18 +447,20 @@ pub fn update(a: *App) !void {
     }
     Ui.update(a);
     if (a.page != .hidden) a.dbg.sample(a.player);
-    // A capture spans exactly one tick: started before it, ended after it (here,
-    // on the next update).
+    // A capture covers one displayed frame: from the request until a submission
+    // carrying a render pass went out (ticks without drawing just wait), capped at
+    // 1 s so a paused, undrawn window still ends it.
     switch (a.capture) {
         .idle => {},
         .requested => {
             gpu.Trace.beginCapture();
             a.capture = .recording;
+            a.capture_since = sys.time.monotonicNs();
         },
-        .recording => {
+        .recording => if (gpu.Trace.capturedFrame() or sys.time.monotonicNs() - a.capture_since > std.time.ns_per_s) {
             a.capture = .idle;
             const f = try gpu.Trace.endCapture(a.rt.gpa);
             a.dbg.setFrame(a.rt.gpa, f, &a.dev.ctx);
-        },
+        } else a.rt.loop.wakeAt(sys.time.monotonicNs() + 4 * std.time.ns_per_ms),
     }
 }

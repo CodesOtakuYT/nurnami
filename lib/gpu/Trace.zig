@@ -205,6 +205,23 @@ pub fn beginCapture() void {
     capturing.store(true, .release);
 }
 
+/// What the running capture holds so far: has a render pass been recorded *and*
+/// submitted since it began (i.e. a frame was drawn)?
+pub fn capturedFrame() bool {
+    cap.lock.lock();
+    defer cap.lock.unlock();
+    var cmds: [64]vk.CommandBuffer = undefined;
+    var n: usize = 0;
+    for (cap.commands[0..cap.n]) |c| if (c.what == .begin_rendering and n < cmds.len) {
+        cmds[n] = c.cmd;
+        n += 1;
+    };
+    for (cap.submits[0..cap.n_submits]) |s| for (s.cmds[0..s.n_cmds]) |cb| {
+        if (std.mem.indexOfScalar(vk.CommandBuffer, cmds[0..n], cb) != null) return true;
+    };
+    return false;
+}
+
 pub fn isCapturing() bool {
     return capturing.load(.acquire);
 }

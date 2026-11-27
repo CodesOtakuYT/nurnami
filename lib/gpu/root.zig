@@ -331,7 +331,9 @@ test "trace capture: commands with arguments, nesting, submissions, GPU times" {
     barrier(cmd, Scope.compute_write, Scope.render_target);
     beginRendering(cmd, img.view, .{ .width = 64, .height = 64 }, .{ 0, 0, 0, 1 });
     cmd.endRendering();
+    try std.testing.expect(!Trace.capturedFrame()); // recorded, not submitted yet
     _ = try rec.submit(ctx, &.{}, &.{});
+    try std.testing.expect(Trace.capturedFrame());
     const f = try Trace.endCapture(gpa);
     defer Trace.freeFrame(gpa, f);
 
