@@ -46,6 +46,59 @@ pub fn delete(f: Files, path: []const u8) void {
     std.Io.Dir.cwd().deleteFile(f.io, path) catch {};
 }
 
+/// The user's folders apps save into (the XDG user dirs).
+pub const UserDir = enum { pictures, videos };
+
+/// <the user's `which` folder>/nurnami, made on first use: where screenshots and
+/// exports go. The folder is the XDG user dir ($XDG_CONFIG_HOME/user-dirs.dirs,
+/// XDG_PICTURES_DIR / XDG_VIDEOS_DIR), or $HOME/Pictures / $HOME/Videos when the
+/// user set none (the spec's default). Caller frees.
+pub fn outputDir(f: Files, gpa: std.mem.Allocator, which: UserDir) ![]u8 {
+    const home = f.env.get("HOME") orelse return error.NoHome;
+    const cfg = if (f.env.get("XDG_CONFIG_HOME")) |c| try std.fs.path.join(gpa, &.{ c, "user-dirs.dirs" }) else try std.fs.path.join(gpa, &.{ home, ".config", "user-dirs.dirs" });
+    defer gpa.free(cfg);
+    const bytes: ?[]u8 = f.read(gpa, cfg, 64 << 10) catch |e| switch (e) {
+        error.FileNotFound => null,
+        else => return e,
+    };
+    defer if (bytes) |b| gpa.free(b);
+    const key, const default = switch (which) {
+        .pictures => .{ "XDG_PICTURES_DIR", "Pictures" },
+        .videos => .{ "XDG_VIDEOS_DIR", "Videos" },
+    };
+    const base = try userDirFrom(gpa, bytes orelse "", key, home) orelse try std.fs.path.join(gpa, &.{ home, default });
+    defer gpa.free(base);
+    const dir = try std.fs.path.join(gpa, &.{ base, "nurnami" });
+    errdefer gpa.free(dir);
+    try std.Io.Dir.cwd().createDirPath(f.io, dir);
+    return dir;
+}
+
+/// `key="…"` from a user-dirs.dirs file, $HOME expanded (null: not set).
+fn userDirFrom(gpa: std.mem.Allocator, bytes: []const u8, key: []const u8, home: []const u8) !?[]u8 {
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, key) or line.len <= key.len or line[key.len] != '=') continue;
+        const v = std.mem.trim(u8, line[key.len + 1 ..], "\"");
+        if (v.len == 0) return null;
+        if (std.mem.startsWith(u8, v, "$HOME")) return try std.mem.concat(gpa, u8, &.{ home, v[5..] });
+        return try gpa.dupe(u8, v);
+    }
+    return null;
+}
+
+/// <dir>/<stem>.<ext>, or <stem>-2.<ext>, -3 … when that exists: a save never
+/// overwrites an earlier one. Caller frees.
+pub fn uniquePath(f: Files, gpa: std.mem.Allocator, dir: []const u8, stem: []const u8, ext: []const u8) ![]u8 {
+    var i: u32 = 1;
+    while (true) : (i += 1) {
+        const p = if (i == 1) try std.fmt.allocPrint(gpa, "{s}/{s}.{s}", .{ dir, stem, ext }) else try std.fmt.allocPrint(gpa, "{s}/{s}-{d}.{s}", .{ dir, stem, i, ext });
+        if (!f.exists(p)) return p;
+        gpa.free(p);
+    }
+}
+
 /// For tests: files under a temporary state directory.
 pub const Testing = struct {
     tmp: std.testing.TmpDir,
@@ -60,6 +113,8 @@ pub const Testing = struct {
         const root = try gpa.dupe(u8, buf[0..n]);
         var env: std.process.Environ.Map = .init(gpa);
         try env.put("XDG_STATE_HOME", root);
+        try env.put("XDG_CONFIG_HOME", root);
+        try env.put("HOME", root);
         return .{ .tmp = tmp, .env = env, .root = root };
     }
     pub fn files(t: *Testing, app: []const u8) Files {
@@ -91,4 +146,33 @@ test "files: atomic writes, reads, the state directory" {
     try std.testing.expect(std.fs.path.isAbsolute(abs));
     f.delete(p);
     try std.testing.expect(!f.exists(p));
+}
+
+test "files: output folders from the user dirs, unique names" {
+    const gpa = std.testing.allocator;
+    var t = try Testing.init(gpa);
+    defer t.deinit(gpa);
+    const f = t.files("test-app");
+    // No user-dirs.dirs: $HOME/Videos.
+    const v = try f.outputDir(gpa, .videos);
+    defer gpa.free(v);
+    const want_v = try std.fs.path.join(gpa, &.{ t.root, "Videos", "nurnami" });
+    defer gpa.free(want_v);
+    try std.testing.expectEqualStrings(want_v, v);
+    // Set: the user's folder, $HOME expanded.
+    const cfg = try std.fs.path.join(gpa, &.{ t.root, "user-dirs.dirs" });
+    defer gpa.free(cfg);
+    try f.writeAtomic(cfg, "# comment\nXDG_PICTURES_DIR=\"$HOME/Bilder\"\n");
+    const p = try f.outputDir(gpa, .pictures);
+    defer gpa.free(p);
+    const want_p = try std.fs.path.join(gpa, &.{ t.root, "Bilder", "nurnami" });
+    defer gpa.free(want_p);
+    try std.testing.expectEqualStrings(want_p, p);
+    // Names never collide.
+    const a = try f.uniquePath(gpa, p, "shot", "png");
+    defer gpa.free(a);
+    try f.writeAtomic(a, "x");
+    const b = try f.uniquePath(gpa, p, "shot", "png");
+    defer gpa.free(b);
+    try std.testing.expect(std.mem.endsWith(u8, b, "/shot-2.png"));
 }

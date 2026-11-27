@@ -4,6 +4,7 @@
 const std = @import("std");
 pub const Files = @import("Files.zig");
 pub const Document = @import("Document.zig");
+pub const Positions = @import("Positions.zig");
 
 test {
     std.testing.refAllDecls(@This());
