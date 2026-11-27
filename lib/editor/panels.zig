@@ -774,7 +774,11 @@ fn panel(u: *Ui, a: *App) void {
         if (w.textButton(u, "Camera", .{ .icon = icons.webcam, .tooltip = "Record from the camera (into the media bin)" }).clicked) a.act(.camera_open);
     }
     const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } };
+    // More tracks than fit: they scroll (the panel keeps its size — the ruler
+    // and the toolbar never overlap).
+    const lanes = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{});
     const r = editor.tracks.tracks(u, s, &a.view, M.init(), topts);
+    lanes.end();
     editor.tracks.scrollbar(u, s, &a.view, topts.header_w);
     if (r.select) |sel| a.act(.{ .edit = .{ .select = sel } });
     if (r.scrub) |t| {

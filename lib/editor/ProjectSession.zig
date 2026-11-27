@@ -954,12 +954,41 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             var edits: std.ArrayList(Project.Edit) = .empty;
             defer edits.deinit(gpa);
             std.mem.sort(Project.ClipId, others, ProjectAt{ .p = p, .later_first = d > 0 }, ProjectAt.less);
+            // The dragged clip goes where it was dropped; the clips moving with it
+            // (selection, links — a file's audio) keep their tracks if there's
+            // room there, else take another track of their kind with room, else a
+            // new one: moving a picture onto another layer never needs its sound's
+            // track cleared by hand.
+            const tracks_before = p.tracks.items.len;
+            var added: std.ArrayList(Project.Kind) = .empty; // tracks to add first
+            defer added.deinit(gpa);
+            var placed: std.ArrayList(Placed) = .empty;
+            defer placed.deinit(gpa);
             for (others) |id| {
                 const o = p.clip(id).?;
-                const tr = if (id == m.clip) m.track else p.find(id).?.track;
-                try edits.append(gpa, .{ .move = .{ .clip = id, .track = tr, .at = o.at + d } });
+                const at = o.at + d;
+                const kind = p.tracks.items[p.find(id).?.track].kind;
+                const tr = if (id == m.clip) m.track else blk: {
+                    const own = p.find(id).?.track;
+                    if (s.roomFor(own, at, o.len(), others, placed.items)) break :blk own;
+                    for (0..tracks_before + added.items.len) |ti| {
+                        const k = if (ti < tracks_before) p.tracks.items[ti].kind else added.items[ti - tracks_before];
+                        if (k == kind and ti != own and s.roomFor(ti, at, o.len(), others, placed.items)) break :blk ti;
+                    }
+                    try added.append(gpa, kind);
+                    break :blk tracks_before + added.items.len - 1;
+                };
+                try placed.append(gpa, .{ .track = tr, .at = at, .len = o.len() });
+                try edits.append(gpa, .{ .move = .{ .clip = id, .track = tr, .at = at } });
             }
-            p.applyAll(edits.items) catch |e| return s.refused(e);
+            if (added.items.len > 0) {
+                // New tracks first, in the same undo step.
+                var all: std.ArrayList(Project.Edit) = .empty;
+                defer all.deinit(gpa);
+                for (added.items) |k| try all.append(gpa, .{ .add_track = k });
+                try all.appendSlice(gpa, edits.items);
+                p.applyAll(all.items) catch |e| return s.refused(e);
+            } else p.applyAll(edits.items) catch |e| return s.refused(e);
             try s.sync(head);
             s.sayf(.moved, "Moved {d} clip{s}", .{ others.len, if (others.len == 1) "" else "s" });
         },
@@ -1303,6 +1332,20 @@ fn pasteAt(s: *ProjectSession, at: i64, verb: []const u8) !void {
 }
 
 /// The first track of `kind` free over [at, at+len).
+const Placed = struct { track: usize, at: i64, len: i64 };
+
+/// Track `ti` has room for [at, at + len): no clip there but the ones moving
+/// (`moving`), and none already placed on it this move overlaps. A track not
+/// made yet (past the end) is empty.
+fn roomFor(s: *const ProjectSession, ti: usize, at: i64, len: i64, moving: []const Project.ClipId, placed: []const Placed) bool {
+    if (ti < s.project.tracks.items.len) for (s.project.tracks.items[ti].clips.items) |c| {
+        if (std.mem.indexOfScalar(Project.ClipId, moving, c.id) != null) continue;
+        if (at < c.end() and c.at < at + len) return false;
+    };
+    for (placed) |x| if (x.track == ti and at < x.at + x.len and x.at < at + len) return false;
+    return true;
+}
+
 fn trackWithRoom(s: *const ProjectSession, kind: Project.Kind, at: i64, len: i64) ?usize {
     for (s.project.tracks.items, 0..) |*t, i| {
         if (t.kind != kind) continue;
