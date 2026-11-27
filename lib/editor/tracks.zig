@@ -380,6 +380,8 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     }
     // The ghost: where the dragged clip would be.
     var ghost: ?struct { row: usize, at: i64, len: i64 } = null;
+    // A clip being trimmed: drawn at its new extent (the clip itself, no ghost).
+    var trimmed: ?struct { clip: Project.ClipId, at: i64, end: i64 } = null;
     var commit: ?ProjectSession.Op = null;
     switch (view.drag) {
         .none => {},
@@ -422,19 +424,13 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         },
         .trim_in => |id| if (p.clip(id)) |c| {
             const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at - c.in, c.end() - Project.min_clip), head, id, if (s.snap) o.snap_px else 0);
-            const ri = for (order, 0..) |ti, i| {
-                if (ti == p.find(id).?.track) break i;
-            } else 0;
-            ghost = .{ .row = ri, .at = edge, .len = c.end() - edge };
+            trimmed = .{ .clip = id, .at = edge, .end = c.end() };
             if (it.released and edge != c.at) commit = .{ .set_in = .{ .clip = id, .in = c.in + (edge - c.at), .alone = u.mods.alt } };
         },
         .trim_out => |id| if (p.clip(id)) |c| {
             const src_left = p.sources.items[c.source].duration - c.out;
             const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at + Project.min_clip, c.end() + src_left), head, id, if (s.snap) o.snap_px else 0);
-            const ri = for (order, 0..) |ti, i| {
-                if (ti == p.find(id).?.track) break i;
-            } else 0;
-            ghost = .{ .row = ri, .at = c.at, .len = edge - c.at };
+            trimmed = .{ .clip = id, .at = c.at, .end = edge };
             if (it.released and edge != c.end()) commit = .{ .set_out = .{ .clip = id, .out = c.out + (edge - c.end()), .alone = u.mods.alt } };
         },
     }
@@ -455,12 +451,12 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         const tr = &p.tracks.items[ti];
         lanes.append(fa, .{ .y = top, .h = h, .video = tr.kind == .video, .muted = tr.muted }) catch {};
         for (tr.clips.items) |c| {
-            const x0 = xOf(view, c.at);
-            const x1 = xOf(view, c.end());
+            const tr_now = if (trimmed) |tm| (if (tm.clip == c.id) tm else null) else null;
+            const x0 = xOf(view, if (tr_now) |tm| tm.at else c.at);
+            const x1 = xOf(view, if (tr_now) |tm| tm.end else c.end());
             if (x1 < 0 or x0 > width) continue;
             const dragged = switch (view.drag) {
                 .move => |mv| mv.clip == c.id and ghost != null,
-                .trim_in, .trim_out => |id| id == c.id,
                 else => false,
             };
             // The fade nodes: on video and audio clips alike.
@@ -756,11 +752,12 @@ const Draw = struct {
             p.rect(.{ .x = r.x + nd.x - 4, .y = r.y + nd.y - 4, .w = 8, .h = 8 }, .{ 1, 1, 1, 0.95 }, 4);
         }
         if (d.ghost) |g| {
-            // The track it lands on, lit.
-            p.rect(.{ .x = r.x, .y = r.y + g.y, .w = r.w, .h = g.h - 1 }, .{ 1, 1, 1, 0.035 }, 0);
-            const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 2, .w = @max(2, g.x1 - g.x0), .h = g.h - 5 };
-            p.rect(.{ .x = gr.x - 2, .y = gr.y - 2, .w = gr.w + 4, .h = gr.h + 4 }, .{ 1, 1, 1, 0.9 }, 6);
-            p.rect(gr, .{ 1, 1, 1, 0.25 }, 5);
+            // Where it lands: a thin outline in the accent colour.
+            const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 3, .w = @max(2, g.x1 - g.x0), .h = g.h - 7 };
+            const o_ = d.outline;
+            p.rect(.{ .x = gr.x - 1.5, .y = gr.y - 1.5, .w = gr.w + 3, .h = gr.h + 3 }, o_, 6);
+            p.rect(gr, .{ 0.02, 0.02, 0.025, 1 }, 5);
+            p.rect(gr, .{ o_[0], o_[1], o_[2], 0.12 }, 5);
         }
         // The playhead: a line through every track and a handle on the ruler.
         const hx = r.x + d.head_x;

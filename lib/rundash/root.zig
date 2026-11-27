@@ -63,8 +63,8 @@ pub const Dashboard = struct {
         d.gpa.free(d.dir);
     }
 
-    pub fn shouldClose(d: *const Dashboard) bool {
-        return d.shell.shouldClose();
+    pub fn shouldClose(d: *Dashboard) bool {
+        return d.shell.takeCloseRequest();
     }
 
     /// Per frame, before the runtime ticks: new runs, new lines, fresh samples.

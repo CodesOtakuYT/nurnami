@@ -329,6 +329,10 @@ pub const Window = struct {
     pending: ?platform.Configure,
     close_requested: bool = false,
     serial: u32 = 1,
+    /// What the app asked of the window manager (tests read these).
+    moves: u32 = 0,
+    last_edge: ?platform.Edge = null,
+    minimized: bool = false,
 
     pub fn destroy(w: *Window) void {
         w.root.deinit();
@@ -355,6 +359,14 @@ pub const Window = struct {
     }
     pub fn closeRequested(w: *const Window) bool {
         return w.close_requested;
+    }
+    pub fn setMaximized(w: *Window, on: bool) void {
+        const o = w.platform.o.size;
+        w.serial += 1;
+        w.pending = if (on)
+            .{ .serial = w.serial, .width = @intCast(o[0]), .height = @intCast(o[1]), .constrained = true, .maximized = true }
+        else
+            .{ .serial = w.serial, .width = w.size[0], .height = w.size[1] };
     }
     /// As if the user resized the window.
     pub fn resize(w: *Window, width: u32, height: u32) void {

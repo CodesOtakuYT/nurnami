@@ -102,16 +102,7 @@ pub fn input(ctx: *anyopaque, e: scene.Event) void {
 /// Per frame (after composing): the view's cursor, and frames while animating.
 pub fn update(a: *App) void {
     const v = &a.osd.views.items[App.v_ui];
-    v.cursor = if (!controlsShown(a)) .hidden else switch (a.ui.cursor()) {
-        .default => .default,
-        .pointer => .pointer,
-        .text => .text,
-        .grab => .grab,
-        .grabbing => .grabbing,
-        .ew_resize => .ew_resize,
-        .ns_resize => .ns_resize,
-        .crosshair => .crosshair,
-    };
+    v.cursor = if (!controlsShown(a)) .hidden else std.meta.stringToEnum(@TypeOf(v.cursor), @tagName(a.ui.cursor())).?;
     if (controlsShown(a)) a.rt.loop.wakeAt(a.ui_state.osd_until);
     if (a.ui.animating) a.rt.loop.wakeAt(sys.time.monotonicNs());
 }

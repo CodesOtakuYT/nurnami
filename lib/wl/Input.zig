@@ -38,6 +38,8 @@ keyboard: ?*c.struct_wl_keyboard = null,
 pointer: ?*c.struct_wl_pointer = null,
 pointer_surface: ?*c.struct_wl_surface = null,
 pointer_serial: u32 = 0,
+/// The latest button press (a window move/resize must name it).
+press_serial: u32 = 0,
 xkb: *c.struct_xkb_context,
 keymap: ?*c.struct_xkb_keymap = null,
 state: ?*c.struct_xkb_state = null,
@@ -262,8 +264,9 @@ const pointer_l = listener.fill(c.struct_wl_pointer_listener, struct {
         const self = from(data);
         if (self.pointer_surface) |s| self.push(.{ .pointer_motion = .{ .surface = s, .x = fixed(x), .y = fixed(y) } });
     }
-    pub fn button(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, _: u32, b: u32, state: u32) callconv(.c) void {
+    pub fn button(data: ?*anyopaque, _: ?*c.struct_wl_pointer, serial: u32, _: u32, b: u32, state: u32) callconv(.c) void {
         const self = from(data);
+        if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) self.press_serial = serial;
         // The keyboard's modifiers at the press (shift-click, alt-drag).
         self.push(.{ .pointer_button = .{ .button = b, .pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED, .mods = if (self.state) |st| modsOf(st) else .{} } });
     }

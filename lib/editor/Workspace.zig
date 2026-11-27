@@ -116,7 +116,6 @@ export_settings: editor.Export.Settings = .{},
 settings_draft: @import("timeline").Project.Settings = .{},
 quit: bool = false,
 /// The window's close request was taken (once).
-close_seen: bool = false,
 /// The bin's selected file.
 bin_selected: ?u32 = null,
 /// The preview handles' drag: what it grabbed, where it started (the grab area
@@ -421,10 +420,7 @@ fn noTransform(_: *anyopaque, _: usize, _: i64) media.Composite.Transform {
 /// dropped on the window go into the bin.
 pub fn update(a: *Workspace) !void {
     // The window's close button: like Quit (asked first when unsaved).
-    if (a.shell.shouldClose() and !a.close_seen) {
-        a.close_seen = true;
-        a.act(.quit);
-    }
+    if (a.shell.takeCloseRequest()) a.act(.quit);
     if (a.doc.quit_ok) a.quit = true;
     a.session.poll();
     if (a.camera) |c| _ = c.update() catch |e| {

@@ -1,4 +1,6 @@
-//! xdg_toplevel on a root Surface, server-side decorations.
+//! xdg_toplevel on a root Surface. Decorations are the client's (drawn by the
+//! app's shell: not every compositor offers server-side ones — GNOME doesn't);
+//! moving, resizing, maximizing and minimizing are asked for here.
 //! Children are plain Surfaces attached with `Surface.attachTo(&window.root)`.
 const Window = @This();
 const std = @import("std");
@@ -10,7 +12,6 @@ const listener = @import("listener.zig");
 root: Surface,
 xdg_surface: *c.struct_xdg_surface,
 toplevel: *c.struct_xdg_toplevel,
-decoration: *c.struct_zxdg_toplevel_decoration_v1,
 /// Configure state machine. xdg_toplevel.configure fills `incoming`; the closing
 /// xdg_surface.configure (serial) turns it into `pending`. The owner then applies
 /// `pending` to its content and acks the serial *in the commit that shows it*
@@ -30,7 +31,11 @@ pub const Configure = struct {
     /// Maximized/fullscreen/tiled: the compositor dictates the size.
     constrained: bool = false,
     fullscreen: bool = false,
+    maximized: bool = false,
 };
+
+/// A window edge or corner (xdg_toplevel.resize_edge).
+pub const Edge = enum(u32) { top = 1, bottom = 2, left = 4, top_left = 5, bottom_left = 6, right = 8, top_right = 9, bottom_right = 10 };
 
 /// In place. Blocks (roundtrips) until the first configure arrives (left pending for
 /// the owner to apply and ack).
@@ -40,7 +45,6 @@ pub fn init(self: *Window, d: *Display, title: [:0]const u8, width: i32, height:
         .root = self.root,
         .xdg_surface = c.xdg_wm_base_get_xdg_surface(d.globals.xdg_wm_base, self.root.surface).?,
         .toplevel = undefined,
-        .decoration = undefined,
         .floating = .{ width, height },
     };
     _ = c.xdg_surface_add_listener(self.xdg_surface, &xdg_surface_l, self);
@@ -49,8 +53,6 @@ pub fn init(self: *Window, d: *Display, title: [:0]const u8, width: i32, height:
     _ = c.xdg_toplevel_add_listener(self.toplevel, &toplevel_l, self);
     c.xdg_toplevel_set_title(self.toplevel, title);
     c.xdg_toplevel_set_app_id(self.toplevel, "nurnami");
-    self.decoration = c.zxdg_decoration_manager_v1_get_toplevel_decoration(d.globals.zxdg_decoration_manager_v1, self.toplevel).?;
-    c.zxdg_toplevel_decoration_v1_set_mode(self.decoration, c.ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
     _ = self.root.commit(); // initial commit, no buffer: asks for the first configure
     while (self.pending == null) d.roundtrip();
 }
@@ -59,12 +61,28 @@ pub fn setFullscreen(self: *Window, on: bool) void {
     if (on) c.xdg_toplevel_set_fullscreen(self.toplevel, null) else c.xdg_toplevel_unset_fullscreen(self.toplevel);
 }
 
+/// Move with the pointer (from the press `serial` on `seat`): the compositor drags.
+pub fn move(self: *Window, seat: *c.struct_wl_seat, serial: u32) void {
+    c.xdg_toplevel_move(self.toplevel, seat, serial);
+}
+
+pub fn resize(self: *Window, seat: *c.struct_wl_seat, serial: u32, edge: Edge) void {
+    c.xdg_toplevel_resize(self.toplevel, seat, serial, @intFromEnum(edge));
+}
+
+pub fn setMaximized(self: *Window, on: bool) void {
+    if (on) c.xdg_toplevel_set_maximized(self.toplevel) else c.xdg_toplevel_unset_maximized(self.toplevel);
+}
+
+pub fn minimize(self: *Window) void {
+    c.xdg_toplevel_set_minimized(self.toplevel);
+}
+
 pub fn setTitle(self: *Window, title: [:0]const u8) void {
     c.xdg_toplevel_set_title(self.toplevel, title);
 }
 
 pub fn deinit(self: *Window) void {
-    c.zxdg_toplevel_decoration_v1_destroy(self.decoration);
     c.xdg_toplevel_destroy(self.toplevel);
     c.xdg_surface_destroy(self.xdg_surface);
     self.root.deinit();
@@ -93,7 +111,11 @@ const toplevel_l = listener.fill(c.struct_xdg_toplevel_listener, struct {
                 cfg.fullscreen = true;
                 cfg.constrained = true;
             },
-            c.XDG_TOPLEVEL_STATE_MAXIMIZED, c.XDG_TOPLEVEL_STATE_TILED_LEFT, c.XDG_TOPLEVEL_STATE_TILED_RIGHT, c.XDG_TOPLEVEL_STATE_TILED_TOP, c.XDG_TOPLEVEL_STATE_TILED_BOTTOM => cfg.constrained = true,
+            c.XDG_TOPLEVEL_STATE_MAXIMIZED => {
+                cfg.maximized = true;
+                cfg.constrained = true;
+            },
+            c.XDG_TOPLEVEL_STATE_TILED_LEFT, c.XDG_TOPLEVEL_STATE_TILED_RIGHT, c.XDG_TOPLEVEL_STATE_TILED_TOP, c.XDG_TOPLEVEL_STATE_TILED_BOTTOM => cfg.constrained = true,
             else => {},
         };
         // 0 = we choose: the floating size.

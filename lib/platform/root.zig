@@ -34,11 +34,12 @@ pub const ColorParams = wl.Color.Params;
 /// A window's size and state to apply (the platform acks it with the next commit).
 pub const Configure = wl.Window.Configure;
 pub const Mods = wl.Input.Mods;
+pub const Edge = wl.Window.Edge;
 
 /// The surface feedback ring a presentation tracker reads.
 pub const FeedbackLog = struct { log: *const [log_len]Feedback, total: u64 };
 
-pub const Cursor = enum { hidden, default, pointer, text, grab, grabbing, ew_resize, ns_resize, crosshair };
+pub const Cursor = enum { hidden, default, pointer, text, grab, grabbing, ew_resize, ns_resize, nwse_resize, nesw_resize, crosshair };
 
 /// Input, aimed at the owner of a surface (`Surface.setOwner`; null: not one of ours).
 pub const Event = union(enum) {
@@ -347,6 +348,52 @@ pub const Window = union(Kind) {
         return switch (w) {
             inline else => |x| x.closeRequested(),
         };
+    }
+
+    /// A close asked for since the last call (the app may decline it: asked
+    /// again, it's seen again).
+    pub fn takeCloseRequest(w: Window) bool {
+        return switch (w) {
+            .wayland => |x| blk: {
+                const r = x.window.close_requested;
+                x.window.close_requested = false;
+                break :blk r;
+            },
+            .headless => |x| blk: {
+                const r = x.close_requested;
+                x.close_requested = false;
+                break :blk r;
+            },
+        };
+    }
+
+    /// The compositor moves the window with the pointer of `seat` (its latest
+    /// press started it).
+    pub fn move(w: Window, seat: Seat) void {
+        switch (w) {
+            .wayland => |x| x.window.move(seat.wayland.input.seat, seat.wayland.input.press_serial),
+            .headless => |x| x.moves += 1,
+        }
+    }
+
+    pub fn resize(w: Window, seat: Seat, edge: Edge) void {
+        switch (w) {
+            .wayland => |x| x.window.resize(seat.wayland.input.seat, seat.wayland.input.press_serial, edge),
+            .headless => |x| x.last_edge = edge,
+        }
+    }
+
+    pub fn setMaximized(w: Window, on: bool) void {
+        switch (w) {
+            inline else => |x| x.setMaximized(on),
+        }
+    }
+
+    pub fn minimize(w: Window) void {
+        switch (w) {
+            .wayland => |x| x.window.minimize(),
+            .headless => |x| x.minimized = true,
+        }
     }
 };
 

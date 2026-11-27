@@ -46,6 +46,8 @@ pub fn setCursor(w: *Wayland, input: *wl.Input, cu: platform.Cursor) void {
         .grabbing => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING,
         .ew_resize => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
         .ns_resize => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+        .nwse_resize => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE,
+        .nesw_resize => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE,
         .crosshair => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR,
     });
 }
@@ -186,6 +188,9 @@ pub const Window = struct {
     }
     pub fn setFullscreen(w: *Window, on: bool) void {
         w.window.setFullscreen(on);
+    }
+    pub fn setMaximized(w: *Window, on: bool) void {
+        w.window.setMaximized(on);
     }
 };
 

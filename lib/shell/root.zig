@@ -3,7 +3,9 @@
 //! app's lib/ui interface (input, cursor, frame pacing, pictures, glyphs), docked
 //! panels (lib/ui Dock) the app fills, native picture layers (video monitors …)
 //! kept under the panels that show them (`cell`), toasts, files dropped on the
-//! window, and the document's title.
+//! window, and the document's title — drawn in its own title bar (client-side
+//! decorations: moving, resizing, maximizing, minimizing, closing), the same
+//! for every app.
 //!
 //! The app supplies its panels' content and keys (`Host`); per frame it calls
 //! `update` before the runtime ticks.
@@ -66,6 +68,13 @@ pub fn Shell(comptime Panel: type) type {
         win_layout: flex.Node,
         overlay_layout: flex.Node,
         title_buf: [256]u8 = undefined,
+        title_len: usize = 0,
+        /// The title bar: a press on it (a drag past a few px moves the window),
+        /// the last press (two quick ones maximize).
+        bar_press: ?[2]f32 = null,
+        bar_last: i64 = 0,
+        /// Close asked from the title bar.
+        close_clicked: bool = false,
 
         /// In place (the views point back at it). Lay out `dock` before `update`.
         pub fn init(s: *Self, rt: *rtm.Runtime, first_focus: Panel, o: Options) !void {
@@ -123,12 +132,17 @@ pub fn Shell(comptime Panel: type) type {
             s.overlay.raise();
         }
 
-        pub fn shouldClose(s: *const Self) bool {
-            return s.win.shouldClose();
+        /// The window's close (its own button, or the compositor's) was asked
+        /// for since the last call: once per ask, so the app may decline.
+        pub fn takeCloseRequest(s: *Self) bool {
+            const r = s.win.takeCloseRequest() or s.close_clicked;
+            s.close_clicked = false;
+            return r;
         }
 
         pub fn setTitle(s: *Self, t: []const u8) void {
             const z = std.fmt.bufPrintSentinel(&s.title_buf, "{s}", .{t}, 0) catch return;
+            s.title_len = z.len;
             s.win.setTitle(z);
         }
 
@@ -157,16 +171,7 @@ pub fn Shell(comptime Panel: type) type {
                 c.node.setStyle(.{ .absolute = true, .inset = .{ .left = at[0], .top = at[1] }, .width = .{ .points = at[2] }, .height = .{ .points = at[3] } });
             }
             const v = &s.overlay.views.items[0];
-            v.cursor = switch (s.ui.cursor()) {
-                .default => .default,
-                .pointer => .pointer,
-                .text => .text,
-                .grab => .grab,
-                .grabbing => .grabbing,
-                .ew_resize => .ew_resize,
-                .ns_resize => .ns_resize,
-                .crosshair => .crosshair,
-            };
+            v.cursor = std.meta.stringToEnum(@TypeOf(v.cursor), @tagName(s.ui.cursor())).?;
             const now = sys.time.monotonicNs();
             const busy = if (s.host.busy) |b| b(s.host.ctx) else false;
             if (s.ui.animating or busy or now < s.toast_state.until) s.rt.loop.wakeAt(now + 16 * std.time.ns_per_ms);
@@ -210,14 +215,132 @@ pub fn Shell(comptime Panel: type) type {
         }
 
         fn compose(s: *Self, u: *Ui) void {
-            const root = u.box(M.init().fillMaxSize(), .{});
+            const root = u.column(M.init().fillMaxSize(), .{});
             defer root.end();
-            s.host.frame(s.host.ctx, u);
-            s.dock.ui(u, M.init(), .{ .ctx = s, .label = s.host.label, .content = panelContent });
+            if (!s.win.fullscreen) s.titleBar(u);
+            {
+                const body = u.box(M.init().fillMaxWidth().weighted(1), .{});
+                defer body.end();
+                s.host.frame(s.host.ctx, u);
+                s.dock.ui(u, M.init(), .{ .ctx = s, .label = s.host.label, .content = panelContent });
+            }
+            if (!s.win.fullscreen and !s.win.maximized) s.resizeEdges(u);
             if (s.host.overlay) |o| o(s.host.ctx, u);
             s.drawToast(u);
             // An open context menu, over everything.
             lui.widgets.contextLayer(u);
+        }
+
+        pub const bar_h = 30;
+
+        /// The window's title bar: its title, and minimize / maximize / close.
+        /// Dragging it moves the window; a double press maximizes.
+        fn titleBar(s: *Self, u: *Ui) void {
+            const bar = u.row(M.init().fillMaxWidth().height(bar_h).padding(.{ .left = 12 }).background(.{ 0.035, 0.035, 0.045, 1 }).hoverable(), .{ .cross = .center, .spacing = 0 });
+            defer bar.end();
+            _ = u.text(M.init().weighted(1), s.title_buf[0..s.title_len], .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+            const it = bar.interaction;
+            if (it.began) {
+                const now = sys.time.monotonicNs();
+                if (now - s.bar_last < 400 * std.time.ns_per_ms) {
+                    s.win.setMaximized(!s.win.maximized);
+                    s.bar_last = 0;
+                    s.bar_press = null;
+                } else {
+                    s.bar_last = now;
+                    s.bar_press = .{ it.pointer[0], it.pointer[1] };
+                }
+            }
+            // A drag past 4 px: the compositor takes over (and keeps the
+            // release; the interface lets go now).
+            if (s.bar_press) |p0| if (it.pressed) {
+                if (@abs(it.pointer[0] - p0[0]) + @abs(it.pointer[1] - p0[1]) > 4) {
+                    s.bar_press = null;
+                    s.win.beginMove();
+                    u.feed(.{ .button = .{ .pressed = false } });
+                }
+            } else {
+                s.bar_press = null;
+            };
+            inline for (.{ Glyph.minimize, if (s.win.maximized) Glyph.restore else Glyph.maximize, Glyph.close }) |g| {
+                const b = u.box(M.init().size(46, bar_h).clickable(), .{});
+                const hot = u.animate(if (b.interaction.hovered) 1 else 0, 90);
+                b.background(if (g == .close) .{ 0.85, 0.2, 0.2, hot * 0.9 } else .{ 1, 1, 1, hot * 0.08 });
+                const d = u.frameAllocator().create(Glyph) catch return;
+                d.* = g;
+                _ = u.canvas(M.init().fillMaxSize(), .{ .ctx = d, .draw = Glyph.draw });
+                b.end();
+                if (b.interaction.clicked) switch (g) {
+                    .minimize => s.win.minimize(),
+                    .maximize, .restore => s.win.setMaximized(!s.win.maximized),
+                    .close => s.close_clicked = true,
+                };
+            }
+        }
+
+        const Glyph = enum {
+            minimize,
+            maximize,
+            restore,
+            close,
+            fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+                const g: *const Glyph = @ptrCast(@alignCast(ctx));
+                const cx = r.x + r.w / 2;
+                const cy = r.y + r.h / 2;
+                const col: [4]f32 = .{ 0.85, 0.85, 0.88, 1 };
+                const k: f32 = 5;
+                switch (g.*) {
+                    .minimize => p.line(cx - k, cy, cx + k, cy, 1.2, col),
+                    .maximize => box(p, cx - k, cy - k, 2 * k, col),
+                    .restore => {
+                        box(p, cx - k, cy - k + 2, 2 * k - 2, col);
+                        p.line(cx - k + 2, cy - k, cx + k, cy - k, 1.2, col);
+                        p.line(cx + k, cy - k, cx + k, cy + k - 2, 1.2, col);
+                    },
+                    .close => {
+                        p.line(cx - k, cy - k, cx + k, cy + k, 1.2, col);
+                        p.line(cx + k, cy - k, cx - k, cy + k, 1.2, col);
+                    },
+                }
+            }
+            fn box(p: Ui.Painter, x: f32, y: f32, w: f32, col: [4]f32) void {
+                p.line(x, y, x + w, y, 1.2, col);
+                p.line(x + w, y, x + w, y + w, 1.2, col);
+                p.line(x + w, y + w, x, y + w, 1.2, col);
+                p.line(x, y + w, x, y, 1.2, col);
+            }
+        };
+
+        /// Invisible borders (and corners) a press on resizes the window from.
+        fn resizeEdges(s: *Self, u: *Ui) void {
+            const t: f32 = 5; // thickness
+            const c: f32 = 14; // corner reach
+            const W = u.size[0];
+            const H = u.size[1];
+            const Zone = struct { x: f32, y: f32, w: f32, h: f32, edge: rtm.platform.Edge, cursor: M.Cursor };
+            const zones = [_]Zone{
+                .{ .x = c, .y = 0, .w = W - 2 * c, .h = t, .edge = .top, .cursor = .ns_resize },
+                .{ .x = c, .y = H - t, .w = W - 2 * c, .h = t, .edge = .bottom, .cursor = .ns_resize },
+                .{ .x = 0, .y = c, .w = t, .h = H - 2 * c, .edge = .left, .cursor = .ew_resize },
+                .{ .x = W - t, .y = c, .w = t, .h = H - 2 * c, .edge = .right, .cursor = .ew_resize },
+                .{ .x = 0, .y = 0, .w = c, .h = t, .edge = .top_left, .cursor = .nwse_resize },
+                .{ .x = 0, .y = 0, .w = t, .h = c, .edge = .top_left, .cursor = .nwse_resize },
+                .{ .x = W - c, .y = 0, .w = c, .h = t, .edge = .top_right, .cursor = .nesw_resize },
+                .{ .x = W - t, .y = 0, .w = t, .h = c, .edge = .top_right, .cursor = .nesw_resize },
+                .{ .x = 0, .y = H - t, .w = c, .h = t, .edge = .bottom_left, .cursor = .nesw_resize },
+                .{ .x = 0, .y = H - c, .w = t, .h = c, .edge = .bottom_left, .cursor = .nesw_resize },
+                .{ .x = W - c, .y = H - t, .w = c, .h = t, .edge = .bottom_right, .cursor = .nwse_resize },
+                .{ .x = W - t, .y = H - c, .w = t, .h = c, .edge = .bottom_right, .cursor = .nwse_resize },
+            };
+            for (zones, 0..) |z, i| {
+                u.key(90000 + i);
+                const b = u.box(M.init().floatingOver().offsetBy(z.x, z.y).size(@max(1, z.w), @max(1, z.h)).hoverable().withCursor(z.cursor), .{});
+                if (b.interaction.began) {
+                    s.win.beginResize(z.edge);
+                    u.feed(.{ .button = .{ .pressed = false } });
+                }
+                b.end();
+            }
         }
 
         fn panelContent(ctx: *anyopaque, u: *Ui, p: Panel) void {

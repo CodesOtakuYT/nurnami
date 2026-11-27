@@ -94,7 +94,7 @@ pub const Handler = struct {
 /// Modifiers held when a key was pressed.
 pub const Mods = struct { ctrl: bool = false, shift: bool = false, alt: bool = false };
 
-pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize, ns_resize, crosshair, hidden };
+pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize, ns_resize, nwse_resize, nesw_resize, crosshair, hidden };
 
 pub const View = struct {
     /// Where the view is. With `node`, written by `layout` from the flex tree.

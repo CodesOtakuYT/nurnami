@@ -193,6 +193,7 @@ pub const Runtime = struct {
         for (rt.windows.items) |w| if (w.surface.takeConfigure()) |cfg| {
             w.root.resize(@floatFromInt(cfg.width), @floatFromInt(cfg.height));
             w.fullscreen = cfg.fullscreen;
+            w.maximized = cfg.maximized;
         };
         if (rt.pw) |p| p.dispatch();
         if (rt.bus) |b| b.dispatch();
@@ -899,6 +900,7 @@ pub const Window = struct {
     root: *Layer,
     /// From the latest applied configure.
     fullscreen: bool = false,
+    maximized: bool = false,
     /// Files dropped on the window, oldest first, until the app takes them.
     drops: std.ArrayList([:0]u8) = .empty,
 
@@ -943,8 +945,33 @@ pub const Window = struct {
         w.surface.setTitle(t);
     }
 
+    /// A close asked for since the last call (declining it is allowed).
+    pub fn takeCloseRequest(w: *Window) bool {
+        return w.surface.takeCloseRequest();
+    }
+
     pub fn setFullscreen(w: *Window, on: bool) void {
         w.surface.setFullscreen(on);
+    }
+
+    /// Window management, for the app's own decorations (asked right after a
+    /// press: the compositor ties a move or resize to it).
+    pub fn beginMove(w: *Window) void {
+        if (w.pointerSeat()) |s| w.surface.move(s);
+    }
+    pub fn beginResize(w: *Window, edge: platform.Edge) void {
+        if (w.pointerSeat()) |s| w.surface.resize(s, edge);
+    }
+    pub fn setMaximized(w: *Window, on: bool) void {
+        w.surface.setMaximized(on);
+    }
+    pub fn minimize(w: *Window) void {
+        w.surface.minimize();
+    }
+
+    fn pointerSeat(w: *const Window) ?platform.Seat {
+        const p = w.rt.platform;
+        return if (p.seatCount() > 0) p.seatAt(0) else null;
     }
 };
 
