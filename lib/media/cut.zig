@@ -541,3 +541,28 @@ test "cut: a drawn stretch between file spans — encoded in the files' format, 
     std.debug.print("cut drawn: {d} frames, last at {d} ms\n", .{ n, @divTrunc(prev.?, ms) });
     try std.testing.expectEqual(@as(usize, 29), n);
 }
+
+test "cut: a span cut inside GOPs at both ends — two re-encoded runs, a copied GOP between" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    var dev = try Device.init(&single.ctx);
+    defer dev.deinit();
+    var heap = try gpu.Heap.init(&single.ctx, gpa);
+    defer heap.deinit(&single.ctx, gpa);
+    const src = @import("test_media").h264_gops; // 30 frames at 30 fps, keyframe every 10
+    const ms = std.time.ns_per_ms;
+    // Frames 5–23: GOP 1's tail (re-encoded), GOP 2 whole (copied), GOP 3's head
+    // (re-encoded) — the second run's encoder must not wait on the first's
+    // timeline (it hung there).
+    var buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrintSentinel(&buf, "/tmp/nurnami-cut-runs-{d}.mkv", .{std.os.linux.getpid()}, 0);
+    defer if (std.c.getenv("NURNAMI_KEEP") == null) {
+        _ = std.os.linux.unlink(out.ptr);
+    };
+    const st = try render(gpa, &dev, &heap, &.{.{ .path = src, .in = 167 * ms, .out = 800 * ms }}, out, .{});
+    try std.testing.expectEqual(@as(u32, 3), st.gops);
+    try std.testing.expectEqual(@as(u32, 2), st.reencoded_gops);
+    try std.testing.expectEqual(@as(u64, 9), st.frames_encoded); // 5 + 4
+}

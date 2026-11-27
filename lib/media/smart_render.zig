@@ -342,6 +342,12 @@ pub const Segment = struct {
         const enc = s.enc.?;
         try enc.flush();
         try s.writePackets();
+        // The ring's images are read up to points on this encoder's timeline:
+        // done with them all before it goes (the next run's encoder counts anew).
+        for (&s.images) |*im| if (im.*) |*sl| {
+            try enc.timeline().wait(s.ctx, sl.done);
+            sl.done = 0;
+        };
         enc.close();
         s.enc = null;
         if (s.dec) |d| d.reset();

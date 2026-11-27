@@ -425,13 +425,22 @@ fn renderSmart(e: *Export) !void {
             _ = std.os.linux.unlink(p.ptr);
         } else |_| {}
     }
+    // Progress by pieces: each one's end on the timeline once it's written.
+    const ends = try gpa.alloc(i64, plan.len);
+    defer gpa.free(ends);
+    var acc: i64 = 0;
+    for (ends, plan) |*x, pc| {
+        acc += pc.len();
+        x.* = acc;
+    }
     const Prog = struct {
-        fn f(ctx_: *anyopaque, done: u64, total: u64) void {
-            _ = ctx_;
-            _ = done;
-            _ = total;
+        var piece_ends: []const i64 = &.{};
+        fn f(ctx_: *anyopaque, done: u64, _: u64) void {
+            const ex: *Export = @ptrCast(@alignCast(ctx_));
+            if (done > 0 and done <= piece_ends.len) ex.done_ns.store(piece_ends[done - 1], .release);
         }
     };
+    Prog.piece_ends = ends;
     // One recorder for the runs and the drawing (the lanes' frames are given
     // back against its timeline).
     const stats = try media.cut.renderPieces(gpa, try dev.mediaDevice(), &dev.heap, pieces, tmp, .{ .audio = false, .progress = .{ .ctx = e, .f = Prog.f }, .rec = &rec });
