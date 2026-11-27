@@ -326,6 +326,12 @@ fn seekLanes(p: *Player, m: i64, how: media.VideoSource.SeekMode) !void {
     for (p.upper.items) |l| try l.video.seek(m, how);
 }
 
+/// Every lane reported its end since the last seek.
+fn lanesEnded(p: *const Player) bool {
+    for (p.upper.items) |l| if (!l.video.eof) return false;
+    return p.video.eof;
+}
+
 fn lanesFinished(p: *const Player) bool {
     for (p.upper.items) |l| if (!l.video.finished()) return false;
     return p.video.finished();
@@ -386,7 +392,9 @@ fn clock(p: *Player) VideoStream.Clock {
 pub fn update(p: *Player) !void {
     if (p.comp) |c| c.update();
     switch (p.state) {
-        .landing => |l| if (p.landed()) |at| if (p.pending) |next| {
+        // Landed — or every lane ran out with nothing to show there (an empty
+        // stretch): done landing all the same, else the next seek waits forever.
+        .landing => |l| if (p.landed() orelse (if (p.lanesEnded()) l.target else null)) |at| if (p.pending) |next| {
             p.pending = null;
             p.refining = false;
             try p.seekLanes(next.t, next.how);

@@ -194,7 +194,20 @@ test "seek: rapid seeks (key repeat) — only the last one lands" {
     _ = r.next();
     for (0..10) |i| _ = r.src.requestSeek(@as(i64, @intCast(i)) * 700 * ms, .exact);
     const last = try r.seek(7777 * ms, .exact);
-    try std.testing.expect(last.pts >= 7777 * ms - ms and last.pts < 7777 * ms + frame_ns);
+    // The frame on screen at 7.777 s: the last one starting at or before it.
+    try std.testing.expect(last.pts <= 7777 * ms + ms and last.pts > 7777 * ms - frame_ns);
+}
+
+test "seek: exact to the very end lands on the last frame (not end of stream)" {
+    var r: SeekRig = undefined;
+    try r.init(@import("test_media").seek);
+    defer r.deinit();
+    _ = r.next();
+    const end = r.src.duration_ns;
+    // A timeline that ends exactly here (an editor's playhead after the last
+    // clip was removed): the frame on screen there is the last one.
+    const last = try r.seek(end - 1, .exact); // seek() fails on end of stream
+    try std.testing.expect(last.pts > end - 2 * frame_ns and last.pts < end);
 }
 
 test "mixer: transfer functions to linear (PQ, HLG, BT.1886) match the reference" {

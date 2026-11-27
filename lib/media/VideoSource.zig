@@ -285,8 +285,12 @@ const Play = struct {
     pass: i64 = 0,
     cur: *Lane,
     pre: *Lane,
-    /// Frames before this source time aren't delivered (an exact landing).
+    /// Frames before this source time aren't delivered (an exact landing)…
     drop_before: ?i64 = null,
+    /// …except the last of them, held: it's the one showing at the target if the
+    /// next frame starts after it, or none follows in the span (a landing at its
+    /// very end).
+    behind: ?Decoder.Frame = null,
     /// A frame to deliver before decoding more (a preroll's held frame after a swap).
     first: ?Decoder.Frame = null,
     /// A gap starts at this timeline time: deliver a transparent frame there next.
@@ -312,6 +316,8 @@ const Play = struct {
     fn dropFirst(p: *Play) void {
         if (p.first) |f| p.cur.dec.?.release(f);
         p.first = null;
+        if (p.behind) |f| p.cur.dec.?.release(f);
+        p.behind = null;
     }
 };
 
@@ -369,33 +375,56 @@ fn loop(s: *VideoSource) !void {
             if (!try s.join(&p)) try s.ended(&ring, seen_gen);
             continue;
         }
-        const f = if (p.first) |x| blk: {
+        const next_frame = if (p.first) |x| blk: {
             p.first = null;
             break :blk x;
-        } else try p.cur.dec.?.next() orelse {
-            std.debug.assert(s.free.push(fr));
-            if (!try s.join(&p)) try s.ended(&ring, seen_gen);
-            continue;
-        };
+        } else try p.cur.dec.?.next();
         const sp = p.list.spans[p.span];
-        if (f.pts_ns >= sp.out) {
-            p.cur.dec.?.release(f);
+        const at_end = if (next_frame) |x| x.pts_ns >= sp.out else true;
+        if (at_end) {
+            if (next_frame) |x| p.cur.dec.?.release(x);
+            // Landing past the last frame (the span's very end): the frame showing
+            // there is the last one decoded.
+            if (p.behind) |b| {
+                p.behind = null;
+                p.drop_before = null;
+                defer p.cur.dec.?.release(b);
+                try s.deliver(b, fr, p.list.timelineOf(p.pass, p.span, b.pts_ns));
+                continue;
+            }
             std.debug.assert(s.free.push(fr));
             if (!try s.join(&p)) try s.ended(&ring, seen_gen);
             continue;
         }
-        defer p.cur.dec.?.release(f);
+        const f = next_frame.?;
         if (p.drop_before) |t| {
             // Decode everything again for the last stretch so the target frame itself
             // (which may be a non-reference frame) is decoded.
             if (f.pts_ns + 300 * std.time.ns_per_ms >= t) p.cur.dec.?.skipNonRef(false);
             if (f.pts_ns + 1_000_000 < t) {
-                std.debug.assert(s.free.push(fr)); // before the target: not delivered
+                // Before the target: held (it shows at the target unless a later
+                // frame starts at or before it), the one held before goes.
+                if (p.behind) |b| p.cur.dec.?.release(b);
+                p.behind = f;
+                std.debug.assert(s.free.push(fr));
                 continue;
             }
             p.drop_before = null;
             p.cur.dec.?.skipNonRef(false);
+            if (p.behind) |b| {
+                p.behind = null;
+                if (f.pts_ns > t + 1_000_000) {
+                    // The target falls between frames: the earlier one is on
+                    // screen there; this one comes next.
+                    p.first = f;
+                    defer p.cur.dec.?.release(b);
+                    try s.deliver(b, fr, p.list.timelineOf(p.pass, p.span, b.pts_ns));
+                    continue;
+                }
+                p.cur.dec.?.release(b);
+            }
         }
+        defer p.cur.dec.?.release(f);
         try s.deliver(f, fr, p.list.timelineOf(p.pass, p.span, f.pts_ns));
         // The preroll goes on alongside (a step per frame delivered; more while the
         // slots are full), so it's ready however the consumer paces us.
