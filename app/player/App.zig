@@ -18,6 +18,7 @@ const vk = gpu.vk;
 const fonts = @import("test_fonts");
 const icons = @import("icons");
 const Ui = @import("Ui.zig");
+const lui = @import("ui");
 const Debug = @import("Debug.zig");
 const Resume = @import("Resume.zig");
 const log = std.log.scoped(.play);
@@ -82,10 +83,9 @@ index: usize = 0,
 resume_store: Resume,
 
 // text
+/// The debug panel's font (the interface's fonts live in `ui`).
 lib: text.Font.Library,
 font: text.Font,
-font_big: text.Font,
-icon_font: text.Font,
 font_scale: u32 = 0,
 atlas: text.Atlas,
 quads: gpu.Quads,
@@ -109,7 +109,8 @@ sub_file: ?[:0]const u8 = null,
 dropped_sub: ?[:0]u8 = null,
 menu: ?Menu = null,
 toast: struct { buf: [96]u8 = undefined, len: usize = 0, until: i64 = 0 } = .{},
-ui: Ui = .{},
+ui: lui.Ui,
+ui_state: Ui.State = .{},
 quit: bool = false,
 
 // layout (owned; freed after the layers)
@@ -140,8 +141,7 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
         .resume_store = try Resume.load(gpa, o.io, o.env),
         .lib = text.Font.Library.init(),
         .font = undefined,
-        .font_big = undefined,
-        .icon_font = undefined,
+        .ui = lui.Ui.init(gpa, lui.Theme.dark(fonts.inter_regular, icons.font)),
         .atlas = try text.Atlas.init(gpa),
         .quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
         .dbg_quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
@@ -178,8 +178,7 @@ pub fn deinit(a: *App) void {
     a.dbg_quads.deinit();
     a.atlas.deinit();
     a.font.deinit();
-    a.font_big.deinit();
-    a.icon_font.deinit();
+    a.ui.deinit();
     a.lib.deinit();
     for (a.playlist.items) |p| gpa.free(p);
     a.playlist.deinit(gpa);
@@ -187,14 +186,8 @@ pub fn deinit(a: *App) void {
 
 pub fn setFontScale(a: *App, scale120: u32) void {
     if (a.font_scale == scale120) return;
-    if (a.font_scale != 0) {
-        a.font.deinit();
-        a.font_big.deinit();
-        a.icon_font.deinit();
-    }
+    if (a.font_scale != 0) a.font.deinit();
     a.font = text.Font.init(&a.lib, fonts.inter_regular, 15 * scale120 / 120);
-    a.font_big = text.Font.init(&a.lib, fonts.inter_regular, 26 * scale120 / 120);
-    a.icon_font = text.Font.init(&a.lib, icons.font, 20 * scale120 / 120);
     a.font_scale = scale120;
 }
 
@@ -323,7 +316,7 @@ fn applyVolume(a: *App) void {
 /// The one place commands change state.
 pub fn act(a: *App, action: Action) void {
     a.actOrFail(action) catch |e| a.say("Failed: {t}", .{e});
-    a.ui.poke();
+    a.ui_state.poke();
 }
 
 fn actOrFail(a: *App, action: Action) !void {
@@ -469,7 +462,7 @@ pub fn update(a: *App) !void {
     if (a.player.finished()) {
         if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1);
     }
-    a.ui.update(a);
+    Ui.update(a);
     const views = a.osd.views.items;
     views[v_debug].visible = a.page != .hidden;
     a.n_dbg.setStyle(dbgStyle(a.dbg_content_h));

@@ -59,6 +59,8 @@ pub const Interaction = struct {
     released: bool = false,
     /// Wheel steps while hovered this frame (positive = down).
     scroll: f32 = 0,
+    /// Where the element was laid out last frame (zero before its first layout).
+    rect: Rect = .{},
 };
 
 pub const Key = struct { keysym: u32, codepoint: u21, repeat: bool };
@@ -492,7 +494,9 @@ fn interactionOf(u: *Ui, id: u64) Interaction {
         .released = u.released == id,
         .scroll = if (u.hover == id) u.scroll else 0,
     };
-    if (u.pointer) |p| for (u.targets.items) |t| if (t.id == id) {
+    for (u.targets.items) |t| if (t.id == id) {
+        r.rect = t.rect;
+        const p = u.pointer orelse break;
         r.pointer = .{ p[0] - t.rect.x, p[1] - t.rect.y };
         r.fraction = .{ std.math.clamp(r.pointer[0] / @max(1, t.rect.w), 0, 1), std.math.clamp(r.pointer[1] / @max(1, t.rect.h), 0, 1) };
     };
