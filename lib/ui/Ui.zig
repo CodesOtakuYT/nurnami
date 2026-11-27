@@ -132,7 +132,9 @@ const Node = struct {
 const none = std.math.maxInt(u32);
 const FontKey = struct { face: Theme.Face, px: u32 };
 
-const Slot = struct { bytes: []align(16) u8, frame: u64 };
+/// `kind`: the remembered type's identity (its @typeName) — a different element
+/// composed at the same position gets fresh state, not the old bytes.
+const Slot = struct { bytes: []align(16) u8, frame: u64, kind: [*:0]const u8 };
 const Target = struct { id: u64, rect: Rect, cursor: Modifier.Cursor, focusable: bool, text_input: bool };
 
 /// A scroll container's state (remembered at its identity).
@@ -740,12 +742,17 @@ pub fn remember(u: *Ui, comptime T: type, init_value: T) *T {
     const id = mix(mix(n.id, 0x5eed), n.remembers);
     n.remembers += 1;
     const g = u.slots.getOrPut(u.gpa, id) catch @panic("oom");
-    if (!g.found_existing) {
+    const kind: [*:0]const u8 = @typeName(T);
+    if (g.found_existing and g.value_ptr.kind != kind) {
+        // Something else was composed here before (the tree's shape changed):
+        // its state goes; this element starts fresh.
+        u.gpa.free(g.value_ptr.bytes);
+    }
+    if (!g.found_existing or g.value_ptr.kind != kind) {
         const bytes = u.gpa.alignedAlloc(u8, .@"16", @max(1, @sizeOf(T))) catch @panic("oom");
-        g.value_ptr.* = .{ .bytes = bytes, .frame = u.frame };
+        g.value_ptr.* = .{ .bytes = bytes, .frame = u.frame, .kind = kind };
         @as(*T, @ptrCast(@alignCast(bytes.ptr))).* = init_value;
     }
-    std.debug.assert(g.value_ptr.bytes.len == @max(1, @sizeOf(T))); // same type at this position
     g.value_ptr.frame = u.frame;
     return @ptrCast(@alignCast(g.value_ptr.bytes.ptr));
 }
@@ -1403,4 +1410,24 @@ test "focus: Tab walks focusable elements, Enter clicks the focused one" {
     try testing.expect(!focused[0] and focused[1]); // second Tab moved to the second
     try testing.expectEqual([2]u32{ 0, 1 }, clicks); // Enter clicked the focused one
     try testing.expectEqual(@as(usize, 0), u.keys().len); // consumed
+}
+
+test "remember: a different type at the same position starts fresh (no stale bytes)" {
+    var u = testUi();
+    defer u.deinit();
+    // Frame 1: an i64 remembered at the root's first slot.
+    u.begin(.{ 100, 100 }, 1, 0);
+    u.remember(i64, 7).* = 42;
+    u.end();
+    // Frame 2: the tree changed — a struct of a different type at the same position.
+    u.begin(.{ 100, 100 }, 1, 1);
+    const S = struct { a: f32, b: f32 };
+    const st = u.remember(S, .{ .a = 1, .b = 2 });
+    try testing.expectEqual(@as(f32, 1), st.a);
+    try testing.expectEqual(@as(f32, 2), st.b);
+    u.end();
+    // Frame 3: same type again keeps its state.
+    u.begin(.{ 100, 100 }, 1, 2);
+    try testing.expectEqual(@as(f32, 1), u.remember(S, .{ .a = 9, .b = 9 }).a);
+    u.end();
 }
