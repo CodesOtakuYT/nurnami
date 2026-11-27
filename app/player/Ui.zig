@@ -190,11 +190,16 @@ fn seekBar(u: *Ui, a: *App) void {
     const dur = p.duration();
     const holder = u.box(M.init().fillMaxWidth(), .{});
     defer holder.end();
-    const frac: f32 = if (dur > 0) std.math.clamp(@as(f32, @floatFromInt(p.position())) / @as(f32, @floatFromInt(dur)), 0, 1) else 0;
+    // While dragging, the thumb stays where it's dragged: scrub landings are
+    // keyframes (seconds apart), and showing those made the thumb jump back and forth.
+    const drag_frac = u.remember(?f32, null);
+    if (!a.ui_state.seeking) drag_frac.* = null;
+    const frac: f32 = drag_frac.* orelse if (dur > 0) std.math.clamp(@as(f32, @floatFromInt(p.position())) / @as(f32, @floatFromInt(dur)), 0, 1) else 0;
     const s = w.slider(u, M.init().fillMaxWidth(), frac, .{ .always_thumb = false, .thumb = 14 });
     const fd: f32 = @floatFromInt(dur);
     if (s.dragged) |f| {
         a.ui_state.seeking = true;
+        drag_frac.* = f;
         a.act(.{ .seek_to = .{ .frac = f, .scrub = true } });
     }
     if (s.interaction.released) {
