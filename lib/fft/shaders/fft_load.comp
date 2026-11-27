@@ -4,8 +4,11 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-// An image's luma (its encoded RGB · weights), resampled to n×n, into a complex
-// array (row-major, imaginary 0): the 2D FFT's input.
+// An image's luma (its encoded RGB · weights), resampled to n×n and faded to
+// zero at its edges (a 2D Hann window: otherwise the transform sees the image's
+// opposite edges as a seam — a bright cross through the spectrum), into a
+// complex array (row-major, imaginary 0): the 2D FFT's input. Also clears the
+// peak the spectrum pass finds (the element after the array).
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(descriptor_heap) uniform texture2D frames[];
 layout(descriptor_heap) uniform sampler samplers[];
@@ -15,5 +18,7 @@ void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(id, uvec2(p.n)))) return;
     vec3 c = texture(sampler2D(frames[p.src], samplers[p.smp]), (vec2(id) + 0.5) / float(p.n)).rgb;
-    Complex(p.dst).v[id.y * p.n + id.x] = vec2(dot(c, p.luma), 0.0);
+    vec2 w = 0.5 - 0.5 * cos(6.28318530718 * (vec2(id) + 0.5) / float(p.n));
+    Complex(p.dst).v[id.y * p.n + id.x] = vec2(dot(c, p.luma) * w.x * w.y, 0.0);
+    if (id.x == 0u && id.y == 0u) Complex(p.dst).v[p.n * p.n] = vec2(0.0);
 }

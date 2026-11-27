@@ -84,13 +84,22 @@ pub const Fft = struct {
         f.record1d(cmd, .{ .src = work, .dst = work, .n = n, .count = n, .in_stride = n, .in_batch = 1, .out_stride = n, .out_batch = 1 });
         gpu.barrier(cmd, rw, rw);
         gpu.Shader.bindCompute(cmd, f.spectrum);
-        gpu.Heap.push(cmd, &extern struct { src: u64, n: u32, dst: u32, out_size: [2]u32 }{ .src = work, .n = n, .dst = dst.slot(), .out_size = out_size });
+        const Push = extern struct { src: u64, n: u32, dst: u32, out_size: [2]u32, mode: u32, range_db: f32 };
+        // The frame's peak, then the picture relative to it.
+        gpu.Heap.push(cmd, &Push{ .src = work, .n = n, .dst = dst.slot(), .out_size = out_size, .mode = 0, .range_db = spectrum_range_db });
+        cmd.dispatch((n + 15) / 16, (n + 15) / 16, 1);
+        gpu.barrier(cmd, rw, rw);
+        gpu.Heap.push(cmd, &Push{ .src = work, .n = n, .dst = dst.slot(), .out_size = out_size, .mode = 1, .range_db = spectrum_range_db });
         cmd.dispatch((out_size[0] + 15) / 16, (out_size[1] + 15) / 16, 1);
     }
 
+    /// The complex n×n array and the spectrum's peak after it.
     pub fn workBytes(n: u32) u64 {
-        return @as(u64, n) * n * 8;
+        return @as(u64, n) * n * 8 + 8;
     }
+
+    /// The spectrum shows this many dB below the frame's peak.
+    pub const spectrum_range_db: f32 = 80;
 };
 
 // ── tests ──
@@ -246,10 +255,11 @@ test "2D: an image's spectrum has its frequencies where they belong" {
         }
     }.v;
     const c = n / 2;
+    // The stripes' frequency is the frame's peak (zero frequency excluded): white.
     const peak = at(out, c + 16, c);
-    try std.testing.expect(peak > 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), peak, 0.02);
     try std.testing.expectApproxEqAbs(peak, at(out, c - 16, c), 1e-3); // symmetric
-    try std.testing.expect(at(out, c, c) > 0.5); // DC (mean brightness)
-    try std.testing.expect(at(out, c + 16, c + 9) < 0.2 * peak); // off the axis: nothing
-    try std.testing.expect(at(out, c + 40, c) < 0.2 * peak);
+    try std.testing.expect(at(out, c + 16, c + 9) < 0.3); // off the axis: far below
+    try std.testing.expect(at(out, c + 40, c) < 0.3);
+    try std.testing.expect(at(out, c, c + 40) < 0.3); // no seam cross (the window)
 }

@@ -4,19 +4,32 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-// A 2D spectrum for display at `out` size (bins stretched over it): log
-// magnitude, zero frequency in the centre (fftshift), scaled so the DC of a
-// full-white image is 1.
+// A 2D spectrum for display at `out` size (bins stretched over it), zero
+// frequency in the centre (fftshift), in dB below the frame's own peak:
+//   mode 0: the peak magnitude (zero frequency excluded — the mean brightness
+//           would dominate) into the element after the n×n array (atomic max on
+//           the float's bits: magnitudes are non-negative);
+//   mode 1: draw, the top `range_db` mapped black → white.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(descriptor_heap) uniform writeonly image2D images[];
-layout(buffer_reference, scalar) readonly buffer Complex { vec2 v[]; };
-layout(push_constant, scalar) uniform Push { uint64_t src; uint n; uint dst; uvec2 out_size; } p;
+layout(buffer_reference, scalar) buffer Complex { vec2 v[]; };
+layout(buffer_reference, scalar) buffer Peak { uint bits; };
+layout(push_constant, scalar) uniform Push { uint64_t src; uint n; uint dst; uvec2 out_size; uint mode; float range_db; } p;
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
+    Peak peak = Peak(p.src + uint64_t(p.n) * p.n * 8u);
+    if (p.mode == 0u) {
+        if (any(greaterThanEqual(id, uvec2(p.n)))) return;
+        if (id.x == 0u && id.y == 0u) return;
+        atomicMax(peak.bits, floatBitsToUint(length(Complex(p.src).v[id.y * p.n + id.x])));
+        return;
+    }
     if (any(greaterThanEqual(id, p.out_size))) return;
     uvec2 bin = min(uvec2((vec2(id) + 0.5) / vec2(p.out_size) * float(p.n)), uvec2(p.n - 1u));
     uvec2 k = (bin + p.n / 2u) % p.n;
     float m = length(Complex(p.src).v[k.y * p.n + k.x]);
-    float v = log(1.0 + m) / log(1.0 + float(p.n) * float(p.n));
-    imageStore(images[p.dst], ivec2(id), vec4(vec3(v), 1.0));
+    float top = max(uintBitsToFloat(peak.bits), 1e-12);
+    float db = 20.0 * log(max(m, 1e-12) / top) / log(10.0);
+    float v = clamp(1.0 + db / p.range_db, 0.0, 1.0);
+    imageStore(images[p.dst], ivec2(id), vec4(vec3(v * v), 1.0)); // squared: dark floor, bright peaks
 }
