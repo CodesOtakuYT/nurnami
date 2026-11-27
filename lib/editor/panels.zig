@@ -352,7 +352,19 @@ fn pictureArea(u: *Ui, a: *App) void {
             const l = to_win.invert().apply(ptr);
             if (l[0] >= box0[0] and l[0] <= box0[0] + box0[2] and l[1] >= box0[1] and l[1] <= box0[1] + box0[3]) mode = .move;
         }
-        if (mode) |m| a.handle = .{ .mode = m, .start_xf = xf, .start_ptr = ptr, .area = grab, .edge = edge, .start_shape = shape0 };
+        if (mode) |m| a.handle = .{ .mode = m, .start_xf = xf, .start_ptr = ptr, .area = grab, .edge = edge, .start_shape = shape0 } else {
+            // Not on this clip (only in its bounding box): whatever is under
+            // the pointer is picked, as a press on the picture would.
+            const hit = clipUnder(s, pl, ptr);
+            if (u.mods.shift) {
+                if (hit) |h| a.act(.{ .edit = .{ .toggle_select = h } });
+            } else {
+                a.act(.{ .edit = .{ .select = hit } });
+                if (hit) |h| if (s.project.clip(h)) |hc| {
+                    a.handle = .{ .mode = .move, .start_xf = s.shownTransform(hc), .start_ptr = ptr, .area = grab };
+                };
+            }
+        }
     }
     if (a.handle) |h| if (pressed) {
         var n = h.start_xf;
@@ -580,7 +592,7 @@ fn cameraHandles(u: *Ui, a: *App, area: Ui.Scope) void {
 fn clipUnder(s: *const editor.ProjectSession, place: [4]f32, at: [2]f32) ?u64 {
     const pr = &s.project;
     const head = s.playhead();
-    const k = place[2] / @as(f32, @floatFromInt(s.canvas[0]));
+    const win = s.windowFromScene(place);
     var i = pr.tracks.items.len;
     while (i > 0) {
         i -= 1;
@@ -588,34 +600,13 @@ fn clipUnder(s: *const editor.ProjectSession, place: [4]f32, at: [2]f32) ?u64 {
         if (tr.kind != .video or tr.muted) continue;
         const ci = tr.clipAt(head) orelse continue;
         const c = tr.clips.items[ci];
-        var q = s.clipCorners(c.source, s.shownTransform(c));
-        for (&q) |*p| {
-            const f = s.throughCamera(p.*);
-            p.* = .{ place[0] + f[0] * k, place[1] + f[1] * k };
-        }
-        if (inQuad(q, at)) return c.id;
+        // The pointer in the clip's own frame (back through every map), tested
+        // against its unrotated box.
+        const l = win.mul(s.clipMatrix(s.shownTransform(c))).invert().apply(at);
+        const b = s.clipBox(c.source, .{});
+        if (l[0] >= b[0] and l[0] <= b[0] + b[2] and l[1] >= b[1] and l[1] <= b[1] + b[3]) return c.id;
     }
     return null;
-}
-
-/// Inside a convex quad (corners in order): on the same side of every edge.
-fn inQuad(q: [4][2]f32, p: [2]f32) bool {
-    var sign: f32 = 0;
-    for (0..4) |i| {
-        const a = q[i];
-        const b = q[(i + 1) % 4];
-        const cr = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-        if (cr == 0) continue;
-        if (sign == 0) sign = cr else if ((sign > 0) != (cr > 0)) return false;
-    }
-    return true;
-}
-
-test "inQuad: inside a rotated square, not outside it" {
-    const q: [4][2]f32 = .{ .{ 0, -1 }, .{ 1, 0 }, .{ 0, 1 }, .{ -1, 0 } };
-    try std.testing.expect(inQuad(q, .{ 0, 0 }));
-    try std.testing.expect(inQuad(q, .{ 0.4, 0.4 }));
-    try std.testing.expect(!inQuad(q, .{ 0.8, 0.8 }));
 }
 
 fn dist(p: [2]f32, q: [2]f32) f32 {
