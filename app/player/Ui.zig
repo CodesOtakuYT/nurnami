@@ -406,13 +406,15 @@ fn drawToolbar(u: *Ui, a: *App) void {
 fn loading(u: *Ui, a: *App) void {
     const since = u.remember(i64, 0);
     const now = sys.time.monotonicNs();
-    if (a.player.state != .landing) {
+    // Scrubbing: the moving picture is the feedback — no spinner, no dimming.
+    if (a.player.state != .landing or a.ui_state.seeking) {
         since.* = 0;
         _ = u.animate(0, 150);
         return;
     }
     if (since.* == 0) since.* = now;
-    const t = u.animate(if (now - since.* > 150 * std.time.ns_per_ms) 1 else 0, 150);
+    // Only a seek that's genuinely slow shows it (quick ones never flash it).
+    const t = u.animate(if (now - since.* > 400 * std.time.ns_per_ms) 1 else 0, 150);
     if (t < 0.01) return;
     const dock = u.box(M.init().fillMaxSize(), .{ .content_align = .{ .center, .center } });
     defer dock.end();
