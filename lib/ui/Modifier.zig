@@ -67,7 +67,7 @@ clip: bool = false,
 /// Drop shadow depth (logical units; 0 = none): softness grows with it.
 elevation: f32 = 0,
 
-pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize, crosshair };
+pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize, ns_resize, crosshair };
 
 const std = @import("std");
 

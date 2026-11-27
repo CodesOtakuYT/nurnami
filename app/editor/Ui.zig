@@ -63,6 +63,7 @@ pub fn update(a: *App) void {
         .grab => .grab,
         .grabbing => .grabbing,
         .ew_resize => .ew_resize,
+        .ns_resize => .ns_resize,
         .crosshair => .crosshair,
     };
     const now = sys.time.monotonicNs();
@@ -72,18 +73,30 @@ pub fn update(a: *App) void {
 // ── composition ───────────────────────────────────────────────────────────
 
 fn content(u: *Ui, a: *App) void {
-    const root = u.column(M.init().fillMaxSize(), .{});
+    const root = u.box(M.init().fillMaxSize(), .{});
     defer root.end();
     for (u.keys()) |k| if (keymap(k.keysym, k.repeat)) |act| a.act(act);
-    {
-        const top = u.row(M.init().fillMaxWidth().weighted(1), .{});
-        defer top.end();
-        bin(u, a);
-        preview(u, a);
-        inspector(u, a);
-    }
-    panel(u, a);
+    a.dock.ui(u, M.init(), .{ .ctx = a, .label = panelLabel, .content = panelContent });
     toast(u, a);
+}
+
+fn panelLabel(p: App.Panel) []const u8 {
+    return switch (p) {
+        .media => "Media",
+        .preview => "Preview",
+        .inspector => "Inspector",
+        .timeline => "Timeline",
+    };
+}
+
+fn panelContent(ctx: *anyopaque, u: *Ui, p: App.Panel) void {
+    const a: *App = @ptrCast(@alignCast(ctx));
+    switch (p) {
+        .media => bin(u, a),
+        .preview => preview(u, a),
+        .inspector => inspector(u, a),
+        .timeline => panel(u, a),
+    }
 }
 
 // ── media bin ─────────────────────────────────────────────────────────────
@@ -91,7 +104,7 @@ fn content(u: *Ui, a: *App) void {
 fn bin(u: *Ui, a: *App) void {
     const s = &a.session;
     const pr = &s.project;
-    const col = u.column(M.init().width(App.bin_w).fillMaxHeight().background(u.theme.colors.surface).padding(.xy(10, 10)), .{ .spacing = 6 });
+    const col = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(10, 10)), .{ .spacing = 6 });
     defer col.end();
     {
         const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
@@ -140,7 +153,7 @@ fn preview(u: *Ui, a: *App) void {
     const s = &a.session;
     // Hoverable: the UI keeps an interactive element's rect (the handles are
     // placed relative to it).
-    const area = u.box(M.init().weighted(1).fillMaxHeight().hoverable(), .{});
+    const area = u.box(M.init().fillMaxSize().hoverable(), .{});
     defer area.end();
     // A press on the picture (not on the selected clip's handles): select the
     // topmost visible video clip there, as composited at the playhead.
@@ -286,7 +299,7 @@ fn norm(v: [2]f32) [2]f32 {
 fn inspector(u: *Ui, a: *App) void {
     const s = &a.session;
     const pr = &s.project;
-    const col = u.column(M.init().width(App.inspector_w).fillMaxHeight().background(u.theme.colors.surface).padding(.xy(14, 10)), .{ .spacing = 8 });
+    const col = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(14, 10)), .{ .spacing = 8 });
     defer col.end();
     {
         const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
@@ -357,7 +370,7 @@ fn panel(u: *Ui, a: *App) void {
     const s = &a.session;
     const pr = &s.project;
     const p = a.player();
-    const bar = u.column(M.init().fillMaxWidth().height(App.panel_h).background(u.theme.colors.surface).padding(.xy(14, 10)), .{ .spacing = 8 });
+    const bar = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(14, 10)), .{ .spacing = 8 });
     defer bar.end();
     const o: w.IconButtonOptions = .{ .size = 34, .icon_size = 18 };
     {

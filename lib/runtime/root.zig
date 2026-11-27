@@ -345,6 +345,7 @@ pub const Runtime = struct {
             .grab => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB,
             .grabbing => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING,
             .ew_resize => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
+            .ns_resize => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
             .crosshair => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR,
         };
     }

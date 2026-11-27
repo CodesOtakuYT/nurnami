@@ -109,6 +109,7 @@ pub fn update(a: *App) void {
         .grab => .grab,
         .grabbing => .grabbing,
         .ew_resize => .ew_resize,
+        .ns_resize => .ns_resize,
         .crosshair => .crosshair,
     };
     if (controlsShown(a)) a.rt.loop.wakeAt(a.ui_state.osd_until);

@@ -3,11 +3,10 @@
 //! state. Editing itself is an editor.ProjectSession (a multi-track project, the
 //! player playing it, thumbnails).
 //!
-//! Layout: the window root is a column — a row of the media bin's space, the
-//! preview cell (grows; the video tracks are letterboxed in it) and the
-//! inspector's space, over a fixed-height space for the timeline panel; one
-//! transparent full-window views layer on top draws the bin, the inspector, the
-//! panel, the preview handles and toasts (Ui).
+//! Layout: docked panels (lib/ui Dock: media, preview, inspector, timeline —
+//! resizable, movable, tabbable) drawn by one transparent full-window views layer
+//! (Ui); the composited video sits in a cell the preview panel's rect places each
+//! frame, under that layer.
 const App = @This();
 const std = @import("std");
 const rtm = @import("runtime");
@@ -22,10 +21,7 @@ const lui = @import("ui");
 const editor = @import("editor");
 const Ui = @import("Ui.zig");
 
-/// The panel's height and the side columns' widths (logical px).
-pub const panel_h = 300;
-pub const bin_w = 260;
-pub const inspector_w = 290;
+pub const Panel = enum { media, preview, inspector, timeline };
 
 pub const Action = union(enum) {
     toggle_pause,
@@ -46,6 +42,9 @@ dev: *rtm.Device,
 win: *rtm.Window,
 overlay: *rtm.Layer,
 session: editor.ProjectSession = undefined,
+dock: lui.Dock(Panel) = .{},
+/// The preview cell's place as last set (window logical: x, y, w, h).
+preview_at: [4]f32 = .{ 0, 0, 0, 0 },
 view: editor.tracks.View = .{},
 
 atlas: text.Atlas,
@@ -89,14 +88,14 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
         .vectors = try vector.Renderer.init(&dev.ctx),
     };
     // Window: preview cell over the panel's space; the overlay over both.
-    a.win_layout = flex.Node.init(.{ .direction = .column });
-    const top = flex.Node.init(.{ .direction = .row, .grow = 1 });
-    a.win_layout.add(top);
-    top.add(flex.Node.init(.{ .width = .{ .points = bin_w } }));
-    a.preview_cell = flex.Node.init(.{ .grow = 1, .justify = .center, .align_items = .center });
-    top.add(a.preview_cell);
-    top.add(flex.Node.init(.{ .width = .{ .points = inspector_w } }));
-    a.win_layout.add(flex.Node.init(.{ .height = .{ .points = panel_h } }));
+    a.win_layout = flex.Node.init(.{});
+    // Placed each frame where the preview panel is (see update).
+    a.preview_cell = flex.Node.init(.{ .absolute = true, .width = .{ .points = 1 }, .height = .{ .points = 1 } });
+    a.win_layout.add(a.preview_cell);
+    // (media | preview | inspector) over the timeline.
+    const d = &a.dock;
+    const row = d.split(false, 0.17, d.leaf(&.{.media}), d.split(false, 0.78, d.leaf(&.{.preview}), d.leaf(&.{.inspector})));
+    d.setRoot(d.split(true, 0.64, row, d.leaf(&.{.timeline})));
     a.overlay_layout = flex.Node.init(.{});
     a.win = try rtm.Window.create(rt, "nurnami-edit", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.06, 0.06, 0.07, 1 } } });
     a.win.root.layout = a.win_layout;
@@ -110,7 +109,7 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
 
     const files = try gpa.alloc([]const u8, o.files.len);
     defer gpa.free(files);
-    for (files, o.files) |*d, f| d.* = f;
+    for (files, o.files) |*dst, f| dst.* = f;
     a.session = try editor.ProjectSession.init(gpa, &dev.ctx, &dev.heap, .{ .files = files, .parent = a.win.root, .letterbox = a.preview_cell, .width = 1280, .height = 720 }, .{ .ctx = a, .say = say });
     a.session.attach(); // at its final address now
     a.overlay.raise(); // the panel stays above the video lanes
@@ -192,9 +191,15 @@ fn actOrFail(a: *App, action: Action) !void {
     }
 }
 
-/// Per frame, before the runtime ticks: files dropped on the window go into the
-/// bin.
+/// Per frame, before the runtime ticks: the video follows the preview panel;
+/// files dropped on the window go into the bin.
 pub fn update(a: *App) !void {
+    const r = a.dock.rectOf(.preview) orelse lui.Ui.Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
+    const at: [4]f32 = .{ r.x, r.y, @max(1, r.w), @max(1, r.h) };
+    if (!std.meta.eql(at, a.preview_at)) {
+        a.preview_at = at;
+        a.preview_cell.setStyle(.{ .absolute = true, .inset = .{ .left = at[0], .top = at[1] }, .width = .{ .points = at[2] }, .height = .{ .points = at[3] } });
+    }
     const drops = try a.win.takeDrops();
     defer {
         for (drops) |d| a.rt.gpa.free(d);

@@ -4,8 +4,10 @@ pub const Modifier = Ui.Modifier;
 pub const Theme = Ui.Theme;
 pub const Interaction = Ui.Interaction;
 pub const widgets = @import("widgets.zig");
+pub const Dock = @import("dock.zig").Dock;
 
 test {
     _ = Ui;
     _ = widgets;
+    _ = @import("dock.zig");
 }

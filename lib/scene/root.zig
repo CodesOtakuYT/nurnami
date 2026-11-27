@@ -91,7 +91,7 @@ pub const Handler = struct {
 
 /// Pointer cursor over a view (the runtime maps it to the compositor's shapes).
 /// `hidden`: no cursor while over the view (e.g. a video player while playing).
-pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize, crosshair, hidden };
+pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize, ns_resize, crosshair, hidden };
 
 pub const View = struct {
     /// Where the view is. With `node`, written by `layout` from the flex tree.
