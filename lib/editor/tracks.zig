@@ -46,10 +46,12 @@ pub const Result = struct {
 };
 
 pub const Options = struct {
-    video_h: f32 = 58,
-    audio_h: f32 = 38,
+    video_h: f32 = 66,
+    audio_h: f32 = 48,
     ruler_h: f32 = 30,
-    header_w: f32 = 104,
+    header_w: f32 = 92,
+    /// The header's icons (the app's icon set).
+    icons: struct { video: Ui.Icon, audio: Ui.Icon, shown: Ui.Icon, hidden: Ui.Icon, sound: Ui.Icon, muted: Ui.Icon },
     /// Snap distance (px).
     snap_px: f32 = 8,
     /// Edge grab width (px).
@@ -96,15 +98,17 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         for (order, hs) |ti, h| {
             u.key(ti + 1);
             const t = p.tracks.items[ti];
-            const cell = u.row(M.init().height(h).fillMaxWidth().padding(.xy(6, 0)), .{ .spacing = 4, .cross = .center });
+            const cell = u.row(M.init().height(h).fillMaxWidth().padding(.{ .left = 8, .right = 4 }).background(.{ 1, 1, 1, 0.03 }).margin(.{ .bottom = 1 }), .{ .spacing = 6, .cross = .center });
             defer cell.end();
             // V1 is the bottom video track; A1 the first audio track.
             var k: usize = 0;
             for (p.tracks.items[0..ti]) |x| k += @intFromBool(x.kind == t.kind);
-            const name = std.fmt.allocPrint(fa, "{s}{d}", .{ if (t.kind == .video) "V" else "A", k + 1 }) catch "";
-            _ = u.text(.{}, name, .{ .face = .label });
+            _ = u.icon(.{}, if (t.kind == .video) o.icons.video else o.icons.audio, 14, u.theme.colors.on_surface_dim);
+            u.textf(.{}, .{ .face = .label }, "{s}{d}", .{ if (t.kind == .video) "V" else "A", k + 1 });
+            u.spacer(M.init().weighted(1));
             const on = t.muted;
-            if (w.chip(u, if (t.kind == .video) "hide" else "mute", if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.08 }, if (on) u.theme.colors.on_primary else u.theme.colors.on_surface_dim, M.init().clickable()).clicked) r.op = .{ .toggle_mute = ti };
+            const ic = if (t.kind == .video) (if (on) o.icons.hidden else o.icons.shown) else (if (on) o.icons.muted else o.icons.sound);
+            if (w.iconButton(u, ic, .{ .size = 26, .icon_size = 15, .tint = if (on) u.theme.colors.primary else u.theme.colors.on_surface_dim, .tooltip = if (t.kind == .video) (if (on) "Hidden — show" else "Hide this track") else (if (on) "Muted — unmute" else "Mute this track") }).clicked) r.op = .{ .toggle_mute = ti };
         }
     }
 
@@ -338,12 +342,30 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         .tick_ns = tickFor(nspp),
         .start = view.start,
         .nspp = nspp,
-        .video = c,
-        .audio = .{ 0.35, 0.75, 0.5, 1 },
-        .outline = u.theme.colors.on_surface,
+        .video = .{ 0.16, 0.18, 0.24, 1 },
+        .audio = .{ 0.11, 0.30, 0.22, 1 },
+        .outline = c,
         .head = .{ 1, 0.36, 0.32, 1 },
     };
     _ = u.canvas(M.init().fillMaxSize(), .{ .ctx = d, .draw = Draw.draw });
+    // Clip names, at each clip's start (wide enough ones), on a dark chip.
+    {
+        var top2: f32 = o.ruler_h;
+        var k: usize = 0;
+        for (order, hs) |ti, h| {
+            for (p.tracks.items[ti].clips.items) |cl| {
+                const x0 = @max(0, xOf(view, cl.at)) + 6;
+                const x1 = @min(width, xOf(view, cl.end())) - 6;
+                if (x1 - x0 < 48) continue;
+                u.key(20000 + k);
+                k += 1;
+                const lb = u.box(M.init().floatingOver().offsetBy(x0, top2 + 7).widthIn(0, x1 - x0).padding(.xy(5, 1)).rounded(4).background(.{ 0, 0, 0, 0.55 }).clipped(), .{});
+                _ = u.text(.{}, std.fs.path.basename(p.sources.items[cl.source].path), .{ .face = .label });
+                lb.end();
+            }
+            top2 += h;
+        }
+    }
     // Time labels along the ruler, at each tick.
     {
         var t = view.start - @mod(view.start, d.tick_ns);
@@ -421,7 +443,9 @@ const Draw = struct {
         for (d.lanes, 0..) |l, i| p.rect(.{ .x = r.x, .y = r.y + l.y, .w = r.w, .h = l.h - 1 }, if (l.muted) .{ 1, 1, 1, 0.01 } else if (i % 2 == 0) .{ 1, 1, 1, 0.035 } else .{ 1, 1, 1, 0.05 }, 0);
         for (d.clips) |c| {
             const cr: Ui.Rect = .{ .x = r.x + c.x0 + 1, .y = r.y + c.y + 3, .w = @max(2, c.x1 - c.x0 - 2), .h = c.h - 7 };
-            if (c.selected) p.rect(.{ .x = cr.x - 2, .y = cr.y - 2, .w = cr.w + 4, .h = cr.h + 4 }, d.outline, 6);
+            // A border (the selection's colour when selected), then the body.
+            p.rect(.{ .x = cr.x - 1, .y = cr.y - 1, .w = cr.w + 2, .h = cr.h + 2 }, if (c.selected) d.outline else .{ 1, 1, 1, 0.14 }, 6);
+            if (c.selected) p.rect(.{ .x = cr.x - 2, .y = cr.y - 2, .w = cr.w + 4, .h = cr.h + 4 }, d.outline, 7);
             const col = if (c.video) d.video else d.audio;
             p.rect(cr, if (c.dim) .{ col[0], col[1], col[2], 0.35 } else col, 5);
         }

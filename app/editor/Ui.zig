@@ -112,38 +112,56 @@ fn panelContent(ctx: *anyopaque, u: *Ui, p: App.Panel) void {
 fn bin(u: *Ui, a: *App) void {
     const s = &a.session;
     const pr = &s.project;
-    const col = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(10, 10)), .{ .spacing = 6 });
+    const col = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(8, 8)), .{ .spacing = 4 });
     defer col.end();
-    {
-        const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
-        defer head.end();
-        _ = u.icon(.{}, icons.@"folder-open", 18, u.theme.colors.primary);
-        _ = u.text(.{}, "Media", .{ .face = .title });
+    if (pr.sources.items.len == 0) {
+        const msg = u.box(M.init().fillMaxSize(), .{ .content_align = .{ .center, .center } });
+        defer msg.end();
+        _ = u.text(.{}, "Drop media files here", .{ .color = u.theme.colors.on_surface_dim });
+        return;
     }
-    _ = u.text(.{}, "Drop files on the window to import", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
-    const list = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 4 });
+    const list = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 2 });
     defer list.end();
     for (pr.sources.items, 0..) |src, i| {
         u.key(i + 1);
         const on = if (a.bin_selected) |b| b == i else false;
-        const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 5)).rounded(8).background(if (on) .{ 1, 1, 1, 0.10 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 8, .cross = .center });
-        // The thumbnail at the file's middle.
+        const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 6)).rounded(8).background(if (on) .{ 1, 1, 1, 0.09 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 10, .cross = .center });
+        // The thumbnail at the file's middle, its length as a badge.
         const Thumb = struct {
             tex: ?u32,
             fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
                 const t: *const @This() = @ptrCast(@alignCast(ctx));
-                p.rect(r, .{ 1, 1, 1, 0.08 }, 4);
-                if (t.tex) |x| p.image(r, x, .{ 0, 0, 1, 1 }, 4);
+                p.rect(r, .{ 1, 1, 1, 0.06 }, 5);
+                if (t.tex) |x| p.image(r, x, .{ 0, 0, 1, 1 }, 5);
             }
         };
         const th = u.frameAllocator().create(Thumb) catch break;
         th.* = .{ .tex = if (s.thumbs.items[i]) |t| if (t.nearest(@divTrunc(src.duration, 2))) |pic| pic.sampled.slot() else null else null };
-        _ = u.canvas(M.init().size(64, 36), .{ .ctx = th, .draw = Thumb.draw });
         {
-            const info = u.column(M.init().weighted(1), .{ .spacing = 1 });
+            const tb = u.box(M.init().size(88, 50), .{ .content_align = .{ .end, .end } });
+            defer tb.end();
+            _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = th, .draw = Thumb.draw });
+            if (!src.has_video) {
+                const ic = u.box(M.init().fillMaxSize().floatingOver(), .{ .content_align = .{ .center, .center } });
+                _ = u.icon(.{}, icons.music, 20, u.theme.colors.on_surface_dim);
+                ic.end();
+            }
+            const badge = u.box(M.init().margin(.all(3)).padding(.xy(4, 1)).rounded(4).background(.{ 0, 0, 0, 0.7 }), .{});
+            u.textf(.{}, .{ .face = .label }, "{f}", .{Clock{ .ns = src.duration }});
+            badge.end();
+        }
+        {
+            const info = u.column(M.init().weighted(1), .{ .spacing = 3 });
             defer info.end();
             _ = u.text(.{}, std.fs.path.basename(src.path), .{});
-            u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{f}{s}{s}", .{ Time{ .ns = src.duration }, if (src.has_video) " · video" else "", if (src.has_audio) " · audio" else "" });
+            const kinds = u.row(.{}, .{ .spacing = 6, .cross = .center });
+            defer kinds.end();
+            if (src.has_video) {
+                _ = u.icon(.{}, icons.video, 14, u.theme.colors.on_surface_dim);
+                const sz = s.sizes.items[i];
+                u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{d}×{d}", .{ sz[0], sz[1] });
+            }
+            if (src.has_audio) _ = u.icon(.{}, icons.@"audio-lines", 14, u.theme.colors.on_surface_dim);
         }
         if (w.iconButton(u, icons.plus, .{ .size = 28, .icon_size = 16, .tooltip = "Place at the playhead (double-click)" }).clicked) a.act(.{ .edit = .{ .place = .{ .source = @intCast(i), .at = s.playhead() } } });
         if (item.interaction.clicked) {
@@ -155,16 +173,65 @@ fn bin(u: *Ui, a: *App) void {
     }
 }
 
-// ── preview handles ───────────────────────────────────────────────────────
+/// A timecode: m:ss.mmm.
+pub const Time = struct {
+    ns: i64,
+    pub fn format(t: Time, wr: *std.Io.Writer) std.Io.Writer.Error!void {
+        const ms: u64 = @intCast(@max(0, @divTrunc(t.ns, std.time.ns_per_ms)));
+        try wr.print("{d}:{d:0>2}.{d:0>3}", .{ ms / 60000, (ms / 1000) % 60, ms % 1000 });
+    }
+};
+
+/// A short clock: m:ss.
+const Clock = struct {
+    ns: i64,
+    pub fn format(c: Clock, wr: *std.Io.Writer) std.Io.Writer.Error!void {
+        const sec: u64 = @intCast(@max(0, @divTrunc(c.ns + std.time.ns_per_s / 2, std.time.ns_per_s)));
+        try wr.print("{d}:{d:0>2}", .{ sec / 60, sec % 60 });
+    }
+};
+
+/// A thin vertical divider between toolbar groups.
+fn sep(u: *Ui) void {
+    u.spacer(M.init().size(1, 22).margin(.xy(6, 0)).background(.{ 1, 1, 1, 0.12 }));
+}
+
+// ── program monitor: handles over the picture, transport below ───────────────────────────────────────────────────────
 
 /// The selected video clip's outline over the preview, as composited: drag
 /// inside to move it, a corner to scale it, the knob above it to rotate it. Shown
 /// live (the compositor redraws each vsync); one edit when the drag ends.
 fn preview(u: *Ui, a: *App) void {
+    const col = u.column(M.init().fillMaxSize(), .{});
+    defer col.end();
+    pictureArea(u, a);
+    programBar(u, a);
+}
+
+/// The program monitor's transport: steps, play, the playhead's timecode, loop.
+fn programBar(u: *Ui, a: *App) void {
+    const s = &a.session;
+    const p = a.player();
+    const bar = u.row(M.init().fillMaxWidth().height(44).background(u.theme.colors.surface).padding(.xy(8, 4)), .{ .spacing = 2, .cross = .center });
+    defer bar.end();
+    const o: w.IconButtonOptions = .{ .size = 30, .icon_size = 16 };
+    if (w.iconButton(u, icons.@"chevron-left", tip(o, "Frame back (← or ,)")).clicked) a.act(.{ .frame_step = -1 });
+    if (w.iconButton(u, if (p.paused() or p.finished()) icons.play else icons.pause, tip(o, "Play / pause (Space)")).clicked) a.act(.toggle_pause);
+    if (w.iconButton(u, icons.@"chevron-right", tip(o, "Frame forward (→ or .)")).clicked) a.act(.{ .frame_step = 1 });
+    u.spacer(M.init().weighted(1));
+    const head = if (a.ui_state.drag) |f| @as(i64, @intFromFloat(f * @as(f32, @floatFromInt(p.duration())))) else s.playhead();
+    u.textf(.{}, .{ .face = .title }, "{f}", .{Time{ .ns = head }});
+    u.textf(M.init().margin(.{ .left = 8 }), .{ .color = u.theme.colors.on_surface_dim }, "/ {f}", .{Time{ .ns = s.project.duration() }});
+    u.spacer(M.init().weighted(1));
+    if (w.iconButton(u, if (a.loop) icons.repeat else icons.@"repeat-off", .{ .size = 30, .icon_size = 16, .tint = if (a.loop) u.theme.colors.primary else null, .tooltip = "Loop (Shift+L)" }).clicked) a.act(.toggle_loop);
+}
+
+/// The picture: the selected clip's handles, presses that select and drag.
+fn pictureArea(u: *Ui, a: *App) void {
     const s = &a.session;
     // Hoverable: the UI keeps an interactive element's rect (the handles are
     // placed relative to it).
-    const area = u.box(M.init().fillMaxSize().hoverable(), .{});
+    const area = u.box(M.init().fillMaxWidth().weighted(1).hoverable(), .{});
     defer area.end();
     // A press on the picture (not on the selected clip's handles): select the
     // topmost visible video clip there, as composited at the playhead — and
@@ -324,46 +391,48 @@ fn norm(v: [2]f32) [2]f32 {
 fn inspector(u: *Ui, a: *App) void {
     const s = &a.session;
     const pr = &s.project;
-    const col = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(14, 10)), .{ .spacing = 8 });
+    const col = u.scrollColumn(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(10, 10)), .{ .spacing = 10 });
     defer col.end();
-    {
-        const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
-        defer head.end();
-        _ = u.icon(.{}, icons.@"sliders-horizontal", 18, u.theme.colors.primary);
-        _ = u.text(.{}, "Inspector", .{ .face = .title });
-    }
     const id = s.selected orelse {
-        _ = u.text(.{}, "Select a clip on the timeline", .{ .color = u.theme.colors.on_surface_dim });
+        const msg = u.box(M.init().fillMaxWidth().height(120), .{ .content_align = .{ .center, .center } });
+        defer msg.end();
+        _ = u.text(.{}, "Select a clip", .{ .color = u.theme.colors.on_surface_dim });
         return;
     };
     const c = pr.clip(id) orelse return;
     const ti = pr.find(id).?.track;
     const tr = &pr.tracks.items[ti];
-    _ = u.text(.{}, std.fs.path.basename(pr.sources.items[c.source].path), .{});
-    u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "on the timeline {f} – {f}", .{ Time{ .ns = c.at }, Time{ .ns = c.end() } });
-    u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "from the file {f} – {f}", .{ Time{ .ns = c.in }, Time{ .ns = c.out } });
-    u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "length {f}", .{Time{ .ns = c.len() }});
-    u.spacer(M.init().height(6));
+    {
+        const card = section(u, "Clip");
+        defer card.end();
+        _ = u.text(.{}, std.fs.path.basename(pr.sources.items[c.source].path), .{});
+        field(u, "Start", "{f}", .{Time{ .ns = c.at }});
+        field(u, "End", "{f}", .{Time{ .ns = c.end() }});
+        field(u, "Length", "{f}", .{Time{ .ns = c.len() }});
+        field(u, "From file", "{f} – {f}", .{ Time{ .ns = c.in }, Time{ .ns = c.out } });
+        if (s.sel.items.len > 1) field(u, "Selected", "{d} clips", .{s.sel.items.len});
+    }
     switch (tr.kind) {
         .video => {
-            _ = u.text(.{}, "Transform", .{ .face = .title });
+            const card = section(u, "Transform");
+            defer card.end();
             const xf = s.shownTransform(c);
             var n = xf;
             var changed = false;
             var done = false;
             inline for (.{
-                .{ "Position X", "x", -1.0, 1.0 },
-                .{ "Position Y", "y", -1.0, 1.0 },
-                .{ "Scale", "scale", 0.05, 2.0 },
-                .{ "Rotation", "rotation", -180.0, 180.0 },
-                .{ "Opacity", "opacity", 0.0, 1.0 },
+                .{ "Position X", "x", -1.0, 1.0, "{d:.3}" },
+                .{ "Position Y", "y", -1.0, 1.0, "{d:.3}" },
+                .{ "Scale", "scale", 0.05, 2.0, "{d:.2}×" },
+                .{ "Rotation", "rotation", -180.0, 180.0, "{d:.1}°" },
+                .{ "Opacity", "opacity", 0.0, 1.0, "{d:.2}" },
             }, 0..) |f, i| {
                 u.key(100 + i);
                 const lo: f32 = f[2];
                 const hi: f32 = f[3];
                 const v = @field(xf, f[1]);
-                u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{s}  {d:.2}", .{ f[0], v });
-                const sl = w.slider(u, M.init().fillMaxWidth(), (v - lo) / (hi - lo), .{});
+                field(u, f[0], f[4], .{v});
+                const sl = w.slider(u, M.init().fillMaxWidth(), (v - lo) / (hi - lo), .{ .thumb = 12 });
                 if (sl.dragged) |fr| {
                     @field(n, f[1]) = lo + fr * (hi - lo);
                     changed = true;
@@ -372,57 +441,66 @@ fn inspector(u: *Ui, a: *App) void {
             }
             if (changed) s.preview(id, n); // live: composited each vsync
             if (done) if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
-            if (w.textButton(u, "Reset transform", .{ .icon = icons.@"rotate-ccw" }).clicked) a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = .{} } } });
+            if (w.textButton(u, "Reset", .{ .icon = icons.@"rotate-ccw", .tooltip = "Fitted, centred, upright, opaque" }).clicked) a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = .{} } } });
         },
         .audio => {
-            _ = u.text(.{}, "Track", .{ .face = .title });
-            u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "Gain  {d:.2}", .{tr.gain});
-            const sl = w.slider(u, M.init().fillMaxWidth(), tr.gain / 2, .{});
+            const card = section(u, "Track");
+            defer card.end();
+            field(u, "Gain", "{d:.2}×", .{tr.gain});
+            const sl = w.slider(u, M.init().fillMaxWidth(), tr.gain / 2, .{ .thumb = 12 });
             if (sl.interaction.released) a.act(.{ .edit = .{ .gain = .{ .track = ti, .gain = sl.interaction.fraction[0] * 2 } } });
         },
     }
 }
 
-pub const Time = struct {
-    ns: i64,
-    pub fn format(t: Time, wr: *std.Io.Writer) std.Io.Writer.Error!void {
-        const ms: u64 = @intCast(@max(0, @divTrunc(t.ns, std.time.ns_per_ms)));
-        try wr.print("{d}:{d:0>2}.{d:0>3}", .{ ms / 60000, (ms / 1000) % 60, ms % 1000 });
-    }
-};
+/// An inspector card with a title; end() it.
+fn section(u: *Ui, title: []const u8) Ui.Scope {
+    const card = u.column(M.init().fillMaxWidth().background(.{ 1, 1, 1, 0.035 }).rounded(10).padding(.xy(12, 10)), .{ .spacing = 6 });
+    _ = u.text(M.init().margin(.{ .bottom = 2 }), title, .{ .face = .label, .color = u.theme.colors.primary });
+    return card;
+}
+
+/// A label on the left, its value on the right.
+fn field(u: *Ui, label: []const u8, comptime f: []const u8, args: anytype) void {
+    const r = u.row(M.init().fillMaxWidth(), .{ .cross = .center });
+    defer r.end();
+    _ = u.text(.{}, label, .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    u.spacer(M.init().weighted(1));
+    u.textf(.{}, .{ .face = .label }, f, args);
+}
 
 fn panel(u: *Ui, a: *App) void {
     const s = &a.session;
     const pr = &s.project;
     const p = a.player();
-    const bar = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(14, 10)), .{ .spacing = 8 });
+    const bar = u.column(M.init().fillMaxSize().background(u.theme.colors.surface).padding(.xy(10, 6)), .{ .spacing = 6 });
     defer bar.end();
-    const o: w.IconButtonOptions = .{ .size = 34, .icon_size = 18 };
+    const o: w.IconButtonOptions = .{ .size = 32, .icon_size = 17 };
     {
-        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
+        const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 2, .cross = .center });
         defer row.end();
-        if (w.iconButton(u, icons.@"chevron-left", tip(o, "Frame back (,)")).clicked) a.act(.{ .frame_step = -1 });
-        if (w.iconButton(u, if (p.paused() or p.finished()) icons.play else icons.pause, tip(o, "Play / pause (Space)")).clicked) a.act(.toggle_pause);
-        if (w.iconButton(u, icons.@"chevron-right", tip(o, "Frame forward (.)")).clicked) a.act(.{ .frame_step = 1 });
-        if (w.iconButton(u, if (a.loop) icons.repeat else icons.@"repeat-off", .{ .size = 34, .icon_size = 18, .tint = if (a.loop) u.theme.colors.primary else null, .tooltip = "Loop (Shift+L)" }).clicked) a.act(.toggle_loop);
-        const head = if (a.ui_state.drag) |f| @as(i64, @intFromFloat(f * @as(f32, @floatFromInt(p.duration())))) else s.playhead();
-        u.textf(M.init().margin(.xy(12, 0)), .{}, "{f}  /  {f}", .{ Time{ .ns = head }, Time{ .ns = pr.duration() } });
-        u.spacer(M.init().weighted(1));
-        if (w.iconButton(u, icons.scissors, tip(o, "Split at the playhead: the selected clip, else all under it (B)")).clicked) a.act(.{ .edit = .split });
-        if (w.iconButton(u, icons.@"arrow-right-to-line", tip(o, "Selected clip starts here (I)")).clicked) a.act(.{ .edit = .trim_in });
-        if (w.iconButton(u, icons.@"arrow-left-to-line", tip(o, "Selected clip ends here (O)")).clicked) a.act(.{ .edit = .trim_out });
-        if (w.iconButton(u, icons.trash, tip(o, "Remove the selection (Delete; Shift+Delete: close the gap)")).clicked) a.act(.{ .edit = .{ .remove = .{} } });
+        if (w.iconButton(u, icons.magnet, .{ .size = 32, .icon_size = 17, .tint = if (s.snap) u.theme.colors.primary else null, .tooltip = if (s.snap) "Snapping: on (S)" else "Snapping: off (S)" }).clicked) a.act(.{ .edit = .toggle_snap });
+        sep(u);
+        if (w.iconButton(u, icons.scissors, tip(o, "Split at the playhead: the selection, else all under it (B)")).clicked) a.act(.{ .edit = .split });
+        if (w.iconButton(u, icons.@"arrow-right-to-line", tip(o, "Selected clip starts at the playhead (I)")).clicked) a.act(.{ .edit = .trim_in });
+        if (w.iconButton(u, icons.@"arrow-left-to-line", tip(o, "Selected clip ends at the playhead (O)")).clicked) a.act(.{ .edit = .trim_out });
+        sep(u);
         if (w.iconButton(u, icons.copy, tip(o, "Copy (Ctrl+C)")).clicked) a.act(.{ .edit = .copy });
         if (w.iconButton(u, icons.@"clipboard-copy", tip(o, "Cut (Ctrl+X)")).clicked) a.act(.{ .edit = .cut });
         if (w.iconButton(u, icons.@"clipboard-paste", tip(o, "Paste at the playhead (Ctrl+V)")).clicked) a.act(.{ .edit = .paste });
         if (w.iconButton(u, icons.@"copy-plus", tip(o, "Duplicate after itself (Ctrl+D)")).clicked) a.act(.{ .edit = .duplicate });
-        if (w.iconButton(u, icons.magnet, .{ .size = 34, .icon_size = 18, .tint = if (s.snap) u.theme.colors.primary else null, .tooltip = "Snapping (S)" }).clicked) a.act(.{ .edit = .toggle_snap });
+        if (w.iconButton(u, icons.trash, tip(o, "Delete the selection (Delete; Shift+Delete closes the gap)")).clicked) a.act(.{ .edit = .{ .remove = .{} } });
+        sep(u);
         if (w.iconButton(u, icons.undo, tip(o, "Undo (Ctrl+Z)")).clicked) a.act(.{ .edit = .undo });
         if (w.iconButton(u, icons.redo, tip(o, "Redo (Ctrl+Shift+Z)")).clicked) a.act(.{ .edit = .redo });
-        if (w.textButton(u, "Video track", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
-        if (w.textButton(u, "Audio track", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
+        u.spacer(M.init().weighted(1));
+        var n: usize = 0;
+        for (pr.tracks.items) |t| n += t.clips.items.len;
+        u.textf(M.init().margin(.xy(10, 0)), .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{d} clips · {d} selected", .{ n, s.sel.items.len });
+        if (w.textButton(u, "Video", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
+        if (w.textButton(u, "Audio", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
     }
-    const r = editor.tracks.tracks(u, s, &a.view, M.init(), .{});
+    const r = editor.tracks.tracks(u, s, &a.view, M.init(), .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } });
     if (r.select) |sel| a.act(.{ .edit = .{ .select = sel } });
     if (r.scrub) |t| {
         a.ui_state.drag = @as(f32, @floatFromInt(t)) / @as(f32, @floatFromInt(@max(1, p.duration())));
@@ -433,24 +511,6 @@ fn panel(u: *Ui, a: *App) void {
         a.act(.{ .edit = .{ .seek = .{ .t = t } } });
     }
     if (r.op) |op| a.act(.{ .edit = op });
-    clipInfo(u, a);
-}
-
-/// The selected clip: its file, where it sits, what of the file it is.
-fn clipInfo(u: *Ui, a: *App) void {
-    const s = &a.session;
-    const pr = &s.project;
-    const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 18, .cross = .center });
-    defer row.end();
-    var n: usize = 0;
-    for (pr.tracks.items) |t| n += t.clips.items.len;
-    u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} tracks · {d} clips", .{ pr.tracks.items.len, n });
-    const id = s.selected orelse return;
-    const c = pr.clip(id) orelse return;
-    u.textf(.{}, .{}, "{s}", .{std.fs.path.basename(pr.sources.items[c.source].path)});
-    u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "at {f}", .{Time{ .ns = c.at }});
-    u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "source {f} – {f}", .{ Time{ .ns = c.in }, Time{ .ns = c.out } });
-    u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "length {f}", .{Time{ .ns = c.len() }});
 }
 
 fn tip(o: w.IconButtonOptions, t: []const u8) w.IconButtonOptions {

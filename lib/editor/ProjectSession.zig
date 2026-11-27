@@ -197,7 +197,7 @@ pub fn renderWaves(s: *ProjectSession, cmd: gpu.vk.CommandBufferProxy) !void {
         const complete = audio.done();
         // The frame before may still sample it: its draws come first.
         gpu.barrier(cmd, gpu.Scope.fragment_sample, gpu.Scope.compute_write);
-        audio.recordDraw(cmd, s.wave_shader.?, w.t0, w.t1, wi.storage, w.size, .{ 0.06, 0.32, 0.16, 0.9 });
+        audio.recordDraw(cmd, s.wave_shader.?, w.t0, w.t1, wi.storage, w.size, .{ 0.42, 0.86, 0.6, 0.9 });
         wi.key = w;
         wi.complete = complete;
         drew = true;

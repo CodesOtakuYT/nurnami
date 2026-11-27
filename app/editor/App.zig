@@ -272,7 +272,7 @@ fn placeCell(a: *App, cell: flex.Node, p: Panel, last: *[4]f32) void {
     const r = a.dock.rectOf(p) orelse lui.Ui.Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
     // The monitors' controls take the panel's bottom 44 px (source) — the picture
     // above them.
-    const ctl: f32 = if (p == .source) 44 else 0;
+    const ctl: f32 = if (p == .source or p == .preview) 44 else 0;
     const at: [4]f32 = .{ r.x, r.y, @max(1, r.w), @max(1, r.h - ctl) };
     if (std.meta.eql(at, last.*)) return;
     last.* = at;
