@@ -810,6 +810,13 @@ fn expectMatchesReference(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32)
 }
 
 fn expectMatchesReferenceWithin(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32, max_mean: f64) !void {
+    return expectMatchesReferenceAt(d, bytes, kind, frame, max_mean, 1);
+}
+
+/// `ss`: the reference renders at ss× and is box-filtered down (premultiplied
+/// average) — exact area coverage, near enough, for shapes where ThorVG's own
+/// 1× anti-aliasing approximations would otherwise count against us.
+fn expectMatchesReferenceAt(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32, max_mean: f64, ss: u32) !void {
     const gpa = std.testing.allocator;
     var s = try d.scene(gpa);
     defer s.deinit();
@@ -843,7 +850,23 @@ fn expectMatchesReferenceWithin(d: Doc, bytes: []const u8, kind: Doc.Kind, frame
     const fresh = try Doc.load(bytes, kind);
     defer fresh.deinit();
     if (kind == .lottie) try fresh.setFrame(frame);
-    try std.testing.expectEqual(@as(c_int, 0), c.nvv_render_reference(fresh.handle, &ref, n, n));
+    if (ss == 1) {
+        try std.testing.expectEqual(@as(c_int, 0), c.nvv_render_reference(fresh.handle, &ref, n, n));
+    } else {
+        const big_ref = try gpa.alloc(u32, n * n * ss * ss);
+        defer gpa.free(big_ref);
+        try std.testing.expectEqual(@as(c_int, 0), c.nvv_render_reference(fresh.handle, big_ref.ptr, n * ss, n * ss));
+        for (0..n) |y| for (0..n) |x| {
+            var acc: [4]u32 = @splat(0);
+            for (0..ss) |sy| for (0..ss) |sx| {
+                const v = big_ref[(y * ss + sy) * n * ss + x * ss + sx];
+                for (0..4) |ch| acc[ch] += (v >> @intCast(8 * ch)) & 0xff;
+            };
+            var v: u32 = 0;
+            for (0..4) |ch| v |= ((acc[ch] + ss * ss / 2) / (ss * ss)) << @intCast(8 * ch);
+            ref[y * n + x] = v;
+        };
+    }
 
     // Compare as 8-bit sRGB, straight alpha. ThorVG blends in sRGB space and we
     // blend in linear light, so anti-aliased edges differ by design; interiors match.
@@ -1169,4 +1192,97 @@ test "recordOver: a built stroke burned into an encoded (unorm) frame, backgroun
     // The edge row 13 (13…14 vs the line's top at 13.5): half covered, blended.
     const e = at(&px, 16, 13);
     try std.testing.expect(e[0] > 120 and e[0] < 170 and e[2] > 60 and e[2] < 100);
+}
+
+/// One random document for the differential fuzz test: a few shapes of random
+/// lines and cubics (repeated points, hairpins), open or closed, any cap / join /
+/// miter limit / dash pattern, hairline to thick, either fill rule.
+fn fuzzSvg(gpa: std.mem.Allocator, r: std.Random) ![]u8 {
+    var s: std.ArrayList(u8) = .empty;
+    errdefer s.deinit(gpa);
+    try s.appendSlice(gpa, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"128\" height=\"128\"><rect width=\"128\" height=\"128\" fill=\"#101418\"/>");
+    const caps = [_][]const u8{ "butt", "round", "square" };
+    const joins = [_][]const u8{ "miter", "round", "bevel" };
+    for (0..1 + r.uintLessThan(u32, 3)) |_| {
+        var x: f32 = 16 + r.float(f32) * 96;
+        var y: f32 = 16 + r.float(f32) * 96;
+        try s.print(gpa, "<path d=\"M{d:.1} {d:.1}", .{ x, y });
+        for (0..1 + r.uintLessThan(u32, 6)) |_| {
+            const kind = r.uintLessThan(u32, 10);
+            if (kind < 2) {
+                try s.print(gpa, " L{d:.1} {d:.1}", .{ x, y }); // zero length
+            } else if (kind < 4) {
+                // A hairpin: out and almost straight back.
+                const nx = 16 + r.float(f32) * 96;
+                const ny = 16 + r.float(f32) * 96;
+                try s.print(gpa, " L{d:.1} {d:.1} L{d:.1} {d:.1}", .{ nx, ny, x + 1, y + 1 });
+            } else if (kind < 7) {
+                x = 16 + r.float(f32) * 96;
+                y = 16 + r.float(f32) * 96;
+                try s.print(gpa, " L{d:.1} {d:.1}", .{ x, y });
+            } else {
+                const c1 = [2]f32{ r.float(f32) * 128, r.float(f32) * 128 };
+                const c2 = [2]f32{ r.float(f32) * 128, r.float(f32) * 128 };
+                x = 16 + r.float(f32) * 96;
+                y = 16 + r.float(f32) * 96;
+                try s.print(gpa, " C{d:.1} {d:.1} {d:.1} {d:.1} {d:.1} {d:.1}", .{ c1[0], c1[1], c2[0], c2[1], x, y });
+            }
+        }
+        if (r.boolean()) try s.appendSlice(gpa, " Z");
+        const width: f32 = switch (r.uintLessThan(u32, 4)) {
+            0 => 0.5 + r.float(f32),
+            1, 2 => 2 + r.float(f32) * 8,
+            else => 10 + r.float(f32) * 16,
+        };
+        try s.print(gpa, "\" fill=\"{s}\" fill-rule=\"{s}\" stroke=\"#{x:0>6}\" stroke-width=\"{d:.2}\" stroke-linecap=\"{s}\" stroke-linejoin=\"{s}\" stroke-miterlimit=\"{d:.1}\"", .{
+            if (r.uintLessThan(u32, 3) == 0) "#3060c0" else "none",
+            if (r.boolean()) "nonzero" else "evenodd",
+            0x808080 | r.int(u24),
+            width,
+            caps[r.uintLessThan(usize, 3)],
+            joins[r.uintLessThan(usize, 3)],
+            1 + r.float(f32) * 6,
+        });
+        if (r.uintLessThan(u32, 4) == 0) try s.print(gpa, " stroke-dasharray=\"{d:.1} {d:.1}\"", .{ 2 + r.float(f32) * 12, 1 + r.float(f32) * 8 });
+        try s.appendSlice(gpa, "/>");
+    }
+    try s.appendSlice(gpa, "</svg>");
+    return s.toOwnedSlice(gpa);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+// Against ThorVG at 8× box-filtered (exact coverage, near enough): random shapes
+// hit places where 1× renderers legitimately differ in anti-aliasing.
+// Opt-in (NURNAMI_FUZZ=1; NURNAMI_FUZZ_DIR to keep each case's SVG and render):
+// a tool for hunting edge cases, not a gate — random shapes land where renderers
+// legitimately differ.
+test "differential fuzz: random paths, caps, joins, dashes match the reference" {
+    if (std.c.getenv("NURNAMI_FUZZ") == null) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var failed: u32 = 0;
+    for (0..48) |seed| {
+        var rng = std.Random.DefaultPrng.init(seed);
+        const svg = try fuzzSvg(gpa, rng.random());
+        defer gpa.free(svg);
+        const d = try Doc.load(svg, .svg);
+        defer d.deinit();
+        // NURNAMI_FUZZ_DIR: each case's SVG and side-by-side render (ThorVG | ours).
+        var path_buf: [256]u8 = undefined;
+        if (std.c.getenv("NURNAMI_FUZZ_DIR")) |dir| {
+            const pam = try std.fmt.bufPrintSentinel(&path_buf, "{s}/{d}.pam", .{ std.mem.span(dir), seed }, 0);
+            _ = setenv("NURNAMI_DUMP", pam.ptr, 1);
+            var svg_buf: [256]u8 = undefined;
+            const svg_path = try std.fmt.bufPrintSentinel(&svg_buf, "{s}/{d}.svg", .{ std.mem.span(dir), seed }, 0);
+            if (std.c.fopen(svg_path.ptr, "wb")) |f| {
+                _ = std.c.fwrite(svg.ptr, 1, svg.len, f);
+                _ = std.c.fclose(f);
+            }
+        }
+        expectMatchesReferenceAt(d, svg, .svg, 0, 0.75, 8) catch |e| {
+            std.debug.print("fuzz seed {d} differs ({t})\n", .{ seed, e });
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(u32, 0), failed);
 }

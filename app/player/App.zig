@@ -77,7 +77,7 @@ pub const Action = union(enum) {
     clear_frame_drawing,
     set_brush_color: u8,
     set_brush_width: f32,
-    /// Frames a new stroke stays on (from the current one).
+    /// Frames a new stroke stays on (from the current one); 0 = until deleted.
     set_hold: u32,
     export_drawings,
     quit,
@@ -92,14 +92,15 @@ pub const brush_colors = [_][4]f32{
     .{ 0.3, 0.6, 1, 1 },
     .{ 1, 1, 1, 1 },
 };
-pub const holds = [_]u32{ 1, 5, 15, 60 };
+/// Frames a new stroke stays on; 0 = until deleted.
+pub const holds = [_]u32{ 0, 1, 5, 15 };
 
 pub const Draw = struct {
     on: bool = false,
     color: u8 = 0,
     /// Fraction of the frame height at full pressure.
     width: f32 = 0.008,
-    hold: u32 = 1,
+    hold: u32 = 0,
 };
 
 rt: *rtm.Runtime,
@@ -480,12 +481,13 @@ fn actOrFail(a: *App, action: Action) !void {
         .undo_drawing => if (try a.annotations.undo()) a.say(icons.undo, "Undone", .{}) else a.say(icons.undo, "Nothing to undo", .{}),
         .redo_drawing => if (try a.annotations.redo()) a.say(icons.redo, "Redone", .{}) else a.say(icons.redo, "Nothing to redo", .{}),
         .clear_frame_drawing => {
-            const n = a.annotations.clearAt(a.frameTime());
-            a.say(icons.eraser, "Cleared {d} stroke{s}", .{ n, if (n == 1) "" else "s" });
+            // From this frame on (earlier frames keep them).
+            const n = a.annotations.clearAt(a.frameTime() - @divTrunc(a.frameNs(), 2));
+            a.say(icons.eraser, "Deleted {d} stroke{s} from here on", .{ n, if (n == 1) "" else "s" });
         },
         .set_brush_color => |i| a.draw.color = @min(i, brush_colors.len - 1),
         .set_brush_width => |wd| a.draw.width = std.math.clamp(wd, 0.002, 0.05),
-        .set_hold => |h| a.draw.hold = @max(1, h),
+        .set_hold => |h| a.draw.hold = h,
         .export_drawings => try a.startExport(),
         .quit => a.quit = true,
     }
@@ -502,12 +504,13 @@ pub fn frameNs(a: *App) i64 {
     return if (f > 0) f else std.time.ns_per_s / 30;
 }
 
-/// The span a stroke drawn now covers: this frame and the next `hold − 1`
-/// (half-frame margins absorb timestamp rounding).
+/// The span a stroke drawn now covers: from this frame until deleted, or this
+/// frame and the next `hold − 1` (half-frame margins absorb timestamp rounding).
 pub fn strokeSpan(a: *App) [2]i64 {
     const t = a.frameTime();
     const f = a.frameNs();
-    return .{ t - @divTrunc(f, 2), t + @as(i64, a.draw.hold) * f - @divTrunc(f, 2) };
+    const end = if (a.draw.hold == 0) annotate.Annotations.forever else t + @as(i64, a.draw.hold) * f - @divTrunc(f, 2);
+    return .{ t - @divTrunc(f, 2), end };
 }
 
 /// Export the file with the drawings burned in → ~/Videos/nurnami/<name>-drawn.mkv

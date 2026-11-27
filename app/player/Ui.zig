@@ -340,13 +340,13 @@ fn drawToolbar(u: *Ui, a: *App) void {
         for (App.holds, 0..) |h, i| {
             u.key(i + 100);
             const on = a.draw.hold == h;
-            const lab = std.fmt.allocPrint(u.frameAllocator(), "{d}f", .{h}) catch "";
+            const lab = if (h == 0) "∞" else std.fmt.allocPrint(u.frameAllocator(), "{d}f", .{h}) catch "";
             if (w.chip(u, lab, if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.08 }, if (on) u.theme.colors.on_primary else u.theme.colors.on_surface_dim, M.init().clickable()).clicked) a.act(.{ .set_hold = h });
         }
     }
     if (w.iconButton(u, icons.undo, .{ .size = 34, .icon_size = 18, .tooltip = "Undo (Z)" }).clicked) a.act(.undo_drawing);
     if (w.iconButton(u, icons.redo, .{ .size = 34, .icon_size = 18, .tooltip = "Redo (Y)" }).clicked) a.act(.redo_drawing);
-    if (w.iconButton(u, icons.eraser, .{ .size = 34, .icon_size = 18, .tooltip = "Clear this frame (Delete)" }).clicked) a.act(.clear_frame_drawing);
+    if (w.iconButton(u, icons.eraser, .{ .size = 34, .icon_size = 18, .tooltip = "Delete what's shown, from here on (Delete)" }).clicked) a.act(.clear_frame_drawing);
     if (a.export_job) |j| {
         _ = u.icon(.{}, icons.hourglass, 18, u.theme.colors.primary);
         w.meter(u, M.init().size(70, 6), j.progress(), u.theme.colors.primary, .{ 1, 1, 1, 0.15 });

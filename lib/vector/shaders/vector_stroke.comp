@@ -42,10 +42,15 @@ vec2 arc(vec2 c, vec2 a, float sweep, uint steps_pi, vec2 from) {
 float cross2(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
 
 // The outer edge of a join from offset po (previous side) to co (current side).
-void joinOuter(vec2 v, vec2 po, vec2 co, float hw, uint join, float miter_limit, bool smooth_, uint steps_pi) {
+// `ahead`: the incoming direction — at an exact reversal (po = −co) the round
+// join's bulge goes that way (the offsets alone don't say which side).
+void joinOuter(vec2 v, vec2 po, vec2 co, float hw, uint join, float miter_limit, bool smooth_, uint steps_pi, vec2 ahead) {
     if (!smooth_ && join == 1u) {
         float ang = acos(clamp(dot(po, co) / (hw * hw), -1.0, 1.0));
-        arc(v, po, cross2(po, co) >= 0.0 ? ang : -ang, steps_pi, v + po);
+        // Sweep from po through the bisector (or `ahead` when they cancel) to co.
+        vec2 mid = po + co;
+        if (dot(mid, mid) < 1e-6 * hw * hw) mid = ahead;
+        arc(v, po, cross2(po, mid) >= 0.0 ? ang : -ang, steps_pi, v + po);
         return;
     }
     if (!smooth_ && join == 0u) {
@@ -132,8 +137,8 @@ void joinRun(vec2 v, vec2 pd, vec2 cd, bool smooth_, uint pl, uint pr, float ple
     } else if (left_outer) emit(v - nc, v - np);
     else emit(v + np, v + nc);
     // Outer side.
-    if (left_outer) joinOuter(v, np, nc, hw_, smooth_ ? 2u : join_, miter_, false, steps_);
-    else joinOuter(v, -nc, -np, hw_, smooth_ ? 2u : join_, miter_, false, steps_);
+    if (left_outer) joinOuter(v, np, nc, hw_, smooth_ ? 2u : join_, miter_, false, steps_, pd);
+    else joinOuter(v, -nc, -np, hw_, smooth_ ? 2u : join_, miter_, false, steps_, pd);
 }
 
 void closeRun() {

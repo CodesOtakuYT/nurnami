@@ -103,17 +103,28 @@ pub const Annotations = struct {
         return true;
     }
 
-    /// Remove every stroke shown at `t` (returns how many).
+    /// Shown until deleted: a stroke's span with no end.
+    pub const forever: i64 = std.math.maxInt(i64);
+
+    /// Delete what is shown at `t` from `t` on: strokes that started earlier end
+    /// here (earlier frames keep them); strokes that start at `t` go. Returns how
+    /// many were affected.
     pub fn clearAt(a: *Annotations, t: i64) usize {
         var n: usize = 0;
         var i: usize = 0;
         while (i < a.strokes.items.len) {
-            const s = a.strokes.items[i];
+            const s = &a.strokes.items[i];
             if (s.t0 <= t and t < s.t1) {
-                a.gpa.free(s.points);
-                _ = a.strokes.orderedRemove(i);
                 n += 1;
-            } else i += 1;
+                if (s.t0 < t) {
+                    s.t1 = t;
+                } else {
+                    a.gpa.free(s.points);
+                    _ = a.strokes.orderedRemove(i);
+                    continue;
+                }
+            }
+            i += 1;
         }
         if (n > 0) a.version += 1;
         return n;
@@ -396,8 +407,20 @@ test "strokes: per-frame spans, undo/redo, clear, erase" {
     try std.testing.expect(try a.redo());
     try std.testing.expect(a.drawnIn(300, 399));
     try std.testing.expectEqual(@as(usize, 1), a.eraseNear(350, .{ 0.51, 0.5 }, 0.02, 1));
+    // Clearing mid-span ends the stroke there; earlier frames keep it.
     try std.testing.expectEqual(@as(usize, 1), a.clearAt(150));
+    try std.testing.expect(a.drawnIn(100, 149));
+    try std.testing.expect(!a.drawnIn(150, 1000));
+    try std.testing.expectEqual(@as(usize, 1), a.clearAt(100)); // at its first frame: gone
     try std.testing.expect(!a.drawnIn(0, 1000));
+    // Until deleted.
+    a.begin(500, Annotations.forever, red);
+    try a.add(&.{.{ .at = .{ 0.5, 0.5 } }});
+    try a.end();
+    try std.testing.expect(a.drawnIn(1_000_000_000_000, 1_000_000_000_001));
+    _ = a.clearAt(700);
+    try std.testing.expect(a.drawnIn(600, 600) and !a.drawnIn(700, 700));
+    _ = a.clearAt(500);
     // Pressure: one filled outline for a smooth stroke, whatever the sample count;
     // a pen resting in place (repeated samples) adds nothing.
     a.begin(0, 10, red);
