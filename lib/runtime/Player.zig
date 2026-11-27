@@ -54,6 +54,12 @@ unclocked: bool = false,
 /// for its frame past `land_deadline_ns` — the clock starts at the target and
 /// frames show as they come (the playhead never waits on decoding).
 landing_since: i64 = 0,
+/// The frame on screen when the last seek began: until a newer one is drawn it
+/// says nothing about where playback is.
+stale_drawn: ?i64 = null,
+/// Where playback last started (media time): the position until the clock
+/// answers (the audio starting up).
+play_from: i64 = 0,
 /// The video's measured rate (media s per wall s) in unclocked mode, smoothed.
 rate: f32 = 1,
 rate_probe: ?struct { at: i64, pos: i64 } = null,
@@ -437,13 +443,17 @@ fn landingLate(p: *const Player, to_play: bool) bool {
 }
 
 fn to(p: *Player, s: State) void {
-    if (s == .landing) p.landing_since = sys.time.monotonicNs();
+    if (s == .landing) {
+        p.landing_since = sys.time.monotonicNs();
+        p.stale_drawn = p.view.last_drawn;
+    }
     log.debug("{t} → {t} (position {d} ms)", .{ p.state, s, @divTrunc(p.position(), std.time.ns_per_ms) });
     p.state = s;
 }
 
 /// Enter `playing` with media time `at` on screen now.
 fn play(p: *Player, at: i64) void {
+    p.play_from = at;
     if (p.sound) |s| s.start() else p.system = .{ .at = sys.time.monotonicNs(), .media = at };
     p.to(.playing);
     p.video.follow(p.clock());
@@ -480,9 +490,13 @@ pub fn fileTime(p: *const Player, media_ns: i64) i64 {
     return if (dur > 0) @mod(media_ns, dur) else media_ns;
 }
 
-/// The frame on screen (timeline time), if one was drawn.
+/// The frame on screen (timeline time), if one was drawn — while a seek is
+/// landing, where it lands (the frame still shown is from before it).
 pub fn shown(p: *const Player) ?i64 {
-    return if (p.view.last_drawn) |t| p.fileTime(t) else null;
+    if (p.state == .landing) return p.fileTime(p.state.landing.target);
+    const t = p.view.last_drawn orelse return null;
+    if (p.stale_drawn) |old| if (old == t) return null; // still the frame from before the seek
+    return p.fileTime(t);
 }
 
 /// Timeline time → the file's time (where in the source it plays).
@@ -539,7 +553,7 @@ fn mediaPosition(p: *Player) i64 {
         .ended => p.duration(),
         // Unclocked, the clock is the newest decoded frame; what's on screen is the
         // last drawn one.
-        .playing => if (p.unclocked) p.view.last_drawn orelse p.video.landed orelse 0 else mediaAt(p, sys.time.monotonicNs()) orelse p.video.landed orelse 0,
+        .playing => if (p.unclocked) p.view.last_drawn orelse p.video.landed orelse p.play_from else mediaAt(p, sys.time.monotonicNs()) orelse p.play_from,
     };
 }
 
