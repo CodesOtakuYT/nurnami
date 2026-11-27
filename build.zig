@@ -240,6 +240,7 @@ pub fn build(b: *std.Build) void {
         m.addAnonymousImport("test_masks_svg", .{ .root_source_file = b.path("tests/vector/masks.svg") });
         m.addAnonymousImport("test_blends_svg", .{ .root_source_file = b.path("tests/vector/blends.svg") });
         m.addAnonymousImport("test_blends_nonsep_svg", .{ .root_source_file = b.path("tests/vector/blends_nonsep.svg") });
+        m.addAnonymousImport("test_icons20_svg", .{ .root_source_file = b.path("tests/vector/icons20.svg") });
         m.addAnonymousImport("test_slide_lottie", .{ .root_source_file = b.path("tests/vector/slide.json") });
         m.addAnonymousImport("test_spinner_lottie", .{ .root_source_file = b.path("app/player/assets/spinner.json") });
         const t = b.addTest(.{ .name = l.name, .root_module = m });

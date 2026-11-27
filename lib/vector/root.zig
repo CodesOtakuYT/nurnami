@@ -916,3 +916,10 @@ test "two scenes recorded into one command buffer share the scratch (synchronize
     }
     try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
 }
+
+test "Lucide icons at 20 px (player size) match the reference" {
+    const bytes = @embedFile("test_icons20_svg");
+    const d = try Doc.load(bytes, .svg);
+    defer d.deinit();
+    try expectMatchesReference(d, bytes, .svg, 0);
+}
