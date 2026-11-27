@@ -24,8 +24,22 @@ pub const Source = struct {
     has_audio: bool,
 };
 
+/// Where a video clip's picture sits in the canvas: centre offset (fractions of
+/// the canvas), scale (1: fitted to the canvas), opacity.
+pub const Transform = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    scale: f32 = 1,
+    opacity: f32 = 1,
+
+    pub fn valid(t: Transform) bool {
+        return t.scale > 0.01 and t.scale <= 8 and t.opacity >= 0 and t.opacity <= 1 and @abs(t.x) <= 4 and @abs(t.y) <= 4;
+    }
+};
+
 pub const Clip = struct {
     id: ClipId,
+    xf: Transform = .{},
     source: SourceId,
     /// Source span [in, out).
     in: i64,
@@ -115,6 +129,7 @@ pub const Edit = union(enum) {
     remove: struct { clip: ClipId, ripple: bool = false },
     set_muted: struct { track: usize, muted: bool },
     set_gain: struct { track: usize, gain: f32 },
+    set_transform: struct { clip: ClipId, xf: Transform },
 };
 
 pub const Error = error{ OutOfRange, TooShort, UnknownSource, UnknownClip, Overlap, WrongKind, TrackNotEmpty, NothingToUndo, NothingToRedo } || std.mem.Allocator.Error;
@@ -306,6 +321,10 @@ fn check(p: *const Project, e: Edit) Error!void {
             if (x.track >= nt) return error.OutOfRange;
             if (!(x.gain >= 0 and x.gain <= 4)) return error.OutOfRange;
         },
+        .set_transform => |x| {
+            if (p.clip(x.clip) == null) return error.UnknownClip;
+            if (!x.xf.valid()) return error.OutOfRange;
+        },
     }
 }
 
@@ -343,7 +362,7 @@ fn change(p: *Project, e: Edit) !void {
             const cl = &p.tracks.items[w.track].clips;
             const c = cl.items[w.index];
             const cut = c.sourceAt(x.at);
-            try cl.insert(gpa, w.index + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = x.at });
+            try cl.insert(gpa, w.index + 1, .{ .id = p.next_id, .source = c.source, .in = cut, .out = c.out, .at = x.at, .xf = c.xf });
             p.next_id += 1;
             cl.items[w.index].out = cut;
         },
@@ -357,6 +376,10 @@ fn change(p: *Project, e: Edit) !void {
         },
         .set_muted => |x| p.tracks.items[x.track].muted = x.muted,
         .set_gain => |x| p.tracks.items[x.track].gain = x.gain,
+        .set_transform => |x| {
+            const w = p.find(x.clip).?;
+            p.tracks.items[w.track].clips.items[w.index].xf = x.xf;
+        },
     }
 }
 

@@ -144,7 +144,7 @@ fn build(s: *const ProjectSession) !Built {
         // mixed silent (it keeps its place).
         if (!(t.kind == .video and t.muted)) for (t.clips.items) |c| {
             if (c.at > cursor) try spans.append(gpa, .{ .source = media.EditList.gap, .in = 0, .out = c.at - cursor });
-            try spans.append(gpa, .{ .source = c.source, .in = c.in, .out = c.out });
+            try spans.append(gpa, .{ .source = c.source, .in = c.in, .out = c.out, .x = c.xf.x, .y = c.xf.y, .scale = c.xf.scale, .opacity = c.xf.opacity });
             cursor = c.end();
         };
         if (total > cursor) try spans.append(gpa, .{ .source = media.EditList.gap, .in = 0, .out = total - cursor });
