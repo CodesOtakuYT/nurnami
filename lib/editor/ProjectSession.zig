@@ -99,6 +99,8 @@ player: *rtm.Player,
 thumbs: std.ArrayList(?*media.Thumbnails) = .empty,
 /// Each source's picture size (0×0 without video), for placing it in the canvas.
 sizes: std.ArrayList([2]u32) = .empty,
+/// Per source: deeper than 8 bits.
+deeps: std.ArrayList(bool) = .empty,
 /// Each source's audio on the GPU (null without audio): the timeline's waveforms now, more processing later.
 waves: std.ArrayList(?*media.GpuAudio) = .empty,
 /// The primary selected clip (the inspector's, the handles'), and the whole
@@ -190,7 +192,13 @@ fn startPlayer(s: *ProjectSession, ctx: *anyopaque) !void {
     const files = try s.paths();
     defer s.gpa.free(files);
     const o = s.opts;
-    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = ctx, .at = transformAt, .image = imageAt, .prepare = prepareTexts, .camera = cameraAt } });
+    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .deep = s.deep(), .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = ctx, .at = transformAt, .image = imageAt, .prepare = prepareTexts, .camera = cameraAt } });
+}
+
+/// A file in the project is deeper than 8 bits (the canvas slots must keep it).
+pub fn deep(s: *const ProjectSession) bool {
+    for (s.deeps.items) |d| if (d) return true;
+    return false;
 }
 
 /// Per source: its picture size, thumbnails and waveform (titles: none).
@@ -199,6 +207,7 @@ fn startSources(s: *ProjectSession) !void {
         const file = src.text == null;
         const info: ?media.tracks.Info = if (file) media.tracks.probe(s.gpa, src.path) catch null else null;
         try s.sizes.append(s.gpa, if (info) |i| i.size else s.canvas);
+        try s.deeps.append(s.gpa, if (info) |i| i.deep else false);
         const th: ?*media.Thumbnails = if (info != null and src.has_video) media.Thumbnails.start(s.gpa, s.ctx, s.heap, src.path, .{}) catch null else null;
         try s.thumbs.append(s.gpa, th);
         const wv: ?*media.GpuAudio = if (info != null and src.has_audio) media.GpuAudio.start(s.gpa, s.ctx, src.path, src.duration) catch null else null;
@@ -210,6 +219,7 @@ fn stopSources(s: *ProjectSession) void {
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
     s.thumbs.clearRetainingCapacity();
     s.sizes.clearRetainingCapacity();
+    s.deeps.clearRetainingCapacity();
     for (s.waves.items) |x| if (x) |wv| wv.destroy();
     s.waves.clearRetainingCapacity();
     var it = s.wave_imgs.valueIterator();
@@ -575,6 +585,7 @@ fn startExport(s: *ProjectSession, settings: Export.Settings) !void {
         .video = b.video,
         .audio = b.audio,
         .canvas = s.canvas,
+        .deep = s.deep(),
         .duration = total,
         .settings = st: {
             var x = settings;
@@ -597,6 +608,7 @@ fn textSource(s: *ProjectSession, words: []const u8, style: Project.TextStyle) !
     if (id >= before) {
         try s.thumbs.append(s.gpa, null);
         try s.sizes.append(s.gpa, s.canvas);
+        try s.deeps.append(s.gpa, false);
         try s.waves.append(s.gpa, null);
     }
     return id;
@@ -610,6 +622,7 @@ pub fn deinit(s: *ProjectSession) void {
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
     s.thumbs.deinit(s.gpa);
     s.sizes.deinit(s.gpa);
+    s.deeps.deinit(s.gpa);
     s.sel.deinit(s.gpa);
     s.clipboard.deinit(s.gpa);
     s.lanes.deinit(s.gpa);
@@ -1375,6 +1388,7 @@ pub fn importFiles(s: *ProjectSession, files: []const []const u8) !usize {
         const th: ?*media.Thumbnails = if (info.has_video) media.Thumbnails.start(s.gpa, s.ctx, s.heap, f, .{}) catch null else null;
         try s.thumbs.append(s.gpa, th);
         try s.sizes.append(s.gpa, info.size);
+        try s.deeps.append(s.gpa, info.deep);
         const wv: ?*media.GpuAudio = if (info.has_audio) media.GpuAudio.start(s.gpa, s.ctx, f, info.duration) catch null else null;
         try s.waves.append(s.gpa, wv);
         n += 1;

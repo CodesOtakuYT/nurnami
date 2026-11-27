@@ -52,6 +52,8 @@ pub const Job = struct {
     video: []media.EditList,
     audio: []rtm.Player.AudioTrack,
     canvas: [2]u32,
+    /// A file is deeper than 8 bits.
+    deep: bool = true,
     duration: i64,
     settings: Settings = .{},
     out: []u8,
@@ -195,7 +197,7 @@ const Renderer = struct {
         var made: usize = 0;
         errdefer for (r.lanes[0..made]) |*l| l.src.destroy();
         for (j.video, 0..) |list, i| {
-            r.lanes[i] = .{ .src = try media.VideoSource.create(gpa, try dev.mediaDevice(), &dev.heap, try dev.converter(), &rec.timeline, paths[0], .{ .looping = false, .list = list, .paths = paths, .canvas = j.canvas }) };
+            r.lanes[i] = .{ .src = try media.VideoSource.create(gpa, try dev.mediaDevice(), &dev.heap, try dev.converter(), &rec.timeline, paths[0], .{ .looping = false, .list = list, .paths = paths, .canvas = j.canvas, .deep = j.deep, .ring = 3 }) };
             made += 1;
         }
         r.comp = try media.Composite.init(&dev.ctx);

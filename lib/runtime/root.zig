@@ -447,7 +447,7 @@ pub const Draw = struct {
 
 pub const Waits = struct {
     /// A compositor waits on each of its lanes' producers.
-    items: [8]vk.SemaphoreSubmitInfo = undefined,
+    items: [media.Composite.max_layers + 2]vk.SemaphoreSubmitInfo = undefined,
     len: usize = 0,
 };
 
@@ -832,7 +832,8 @@ pub const Layer = struct {
         const cmd = try d.rec.begin(&d.ctx);
         const f = try sc.next(&d.ctx, cmd);
         d.heap.bind(cmd);
-        var waits: [4]vk.SemaphoreSubmitInfo = undefined;
+        // The custom content's waits (a compositor's: one per lane) and ours.
+        var waits: [@typeInfo(@FieldType(Waits, "items")).array.len + 4]vk.SemaphoreSubmitInfo = undefined;
         var nw: usize = 0;
         switch (l.content) {
             .views => |v| scene.compose(.{ .ctx = &d.ctx, .heap = &d.heap, .rec = &d.rec, .cmd = cmd, .target = f.image, .scale120 = l.scale120, .background = v.background }, l.views.items),

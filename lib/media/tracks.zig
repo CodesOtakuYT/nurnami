@@ -1,6 +1,7 @@
 //! The streams of a media file a player offers a choice of (audio, subtitles), with
 //! the container's labels. Copied out: valid after the file is closed.
 const std = @import("std");
+const c = @import("c");
 const Demux = @import("container").Demux;
 
 pub const Track = struct {
@@ -67,6 +68,8 @@ pub const Info = struct {
     has_audio: bool,
     /// The video's coded size (0 without video).
     size: [2]u32,
+    /// More than 8 bits a sample (10-bit HDR …).
+    deep: bool = false,
 };
 
 pub fn probe(gpa: std.mem.Allocator, path: []const u8) !Info {
@@ -78,6 +81,10 @@ pub fn probe(gpa: std.mem.Allocator, path: []const u8) !Info {
         .has_video = v != null,
         .has_audio = d.best(.audio) != null,
         .size = if (v) |i| .{ @intCast(d.stream(i).params.width), @intCast(d.stream(i).params.height) } else .{ 0, 0 },
+        .deep = if (v) |i| deep: {
+            const desc = c.av_pix_fmt_desc_get(d.stream(i).params.format) orelse break :deep false;
+            break :deep desc.*.comp[0].depth > 8;
+        } else false,
     };
 }
 

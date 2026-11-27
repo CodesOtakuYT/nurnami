@@ -10,7 +10,7 @@ const spirv = @import("spirv");
 const vk = gpu.vk;
 
 /// Layers per composite (a buffer slot holds them).
-pub const max_layers = 16;
+pub const max_layers = 64;
 /// Composites recorded before a buffer slot is reused (frames in flight).
 const ring = 8;
 

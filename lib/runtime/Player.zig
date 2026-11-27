@@ -13,6 +13,10 @@
 //! (media.AudioMix). Every lane follows the one clock; a seek lands when every
 //! lane has its frame.
 const Player = @This();
+/// A project's lanes keep 4 decoded frames each (not 8): a canvas-sized slot is
+/// tens of MB at 4K, and a project may stack many tracks.
+const project_ring = 4;
+
 pub const Status = struct {
     pub const Phase = enum { landing, playing, paused, ended };
     phase: Phase = .landing,
@@ -43,7 +47,7 @@ upper: std.ArrayList(Lane) = .empty,
 /// A project's picture: its lanes composited (`view` is the bottom lane, off-screen).
 comp: ?*@import("Compositor.zig") = null,
 /// Where lanes are created (a project).
-lane_parent: ?struct { layer: *rt_mod.Layer, letterbox: ?@import("flex").Node, canvas: [2]u32, paths: [][]u8, mode: rt_mod.Mode, width: u32, height: u32 } = null,
+lane_parent: ?struct { layer: *rt_mod.Layer, letterbox: ?@import("flex").Node, canvas: [2]u32, deep: bool, paths: [][]u8, mode: rt_mod.Mode, width: u32, height: u32 } = null,
 /// The file's audio; null for video-only files.
 sound: ?*Sound,
 /// System clock source (no sound), set on every entry into `playing`: media time
@@ -129,6 +133,9 @@ pub const ProjectOptions = struct {
     video: []const media.EditList,
     audio: []const AudioTrack,
     canvas: [2]u32,
+    /// A file is deeper than 8 bits (canvas slots keep it; else 8-bit: half
+    /// the memory).
+    deep: bool = true,
     width: u32,
     height: u32,
     mode: rt_mod.Mode = .desync,
@@ -160,8 +167,8 @@ pub fn createProject(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: ProjectOptio
     for (paths, o.paths) |*d, x| d.* = try gpa.dupe(u8, x);
     p.* = .{ .rt = rt, .video = undefined, .view = undefined, .sound = null, .looping = false, .path = path, .tracks = tracks, .list = try o.video[0].clone(gpa) };
     errdefer p.list.deinit(gpa);
-    p.lane_parent = .{ .layer = parent, .letterbox = o.letterbox, .canvas = o.canvas, .paths = paths, .mode = o.mode, .width = o.width, .height = o.height };
-    p.video = try VideoStream.create(rt, parent.device, .{ .path = o.paths[0], .looping = false, .free_running = false, .list = o.video[0], .paths = o.paths, .canvas = o.canvas });
+    p.lane_parent = .{ .layer = parent, .letterbox = o.letterbox, .canvas = o.canvas, .deep = o.deep, .paths = paths, .mode = o.mode, .width = o.width, .height = o.height };
+    p.video = try VideoStream.create(rt, parent.device, .{ .path = o.paths[0], .looping = false, .free_running = false, .list = o.video[0], .paths = o.paths, .canvas = o.canvas, .deep = o.deep, .ring = project_ring });
     p.video.on_destroy = .{ .ctx = p, .f = videoGone };
     errdefer {
         p.video.on_destroy = null;
@@ -181,7 +188,7 @@ pub fn createProject(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: ProjectOptio
 /// A video lane on top (a project).
 fn addLane(p: *Player, list: media.EditList) !void {
     const lp = p.lane_parent.?;
-    const v = try VideoStream.create(p.rt, lp.layer.device, .{ .path = lp.paths[0], .looping = p.looping, .free_running = false, .list = list, .paths = @ptrCast(lp.paths), .canvas = lp.canvas });
+    const v = try VideoStream.create(p.rt, lp.layer.device, .{ .path = lp.paths[0], .looping = p.looping, .free_running = false, .list = list, .paths = @ptrCast(lp.paths), .canvas = lp.canvas, .deep = lp.deep, .ring = project_ring });
     errdefer v.destroy();
     const view = try Video.createOffscreen(v, .{ .width = lp.canvas[0], .height = lp.canvas[1] });
     try p.upper.append(p.rt.gpa, .{ .video = v, .view = view });

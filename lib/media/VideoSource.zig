@@ -86,6 +86,9 @@ duration_ns: i64,
 lanes: [2]Lane,
 /// Slot size frames are fitted into (null: the frames' own size).
 canvas: ?[2]u32,
+deep: bool,
+/// Slots in use (see Options.ring).
+ring: u32,
 fit: gpu.Shader.Ref,
 /// The frame converted at its own size before fitting (canvas mode; thread-owned).
 scratch: ?struct { id: gpu.ImageId, sampled: gpu.Heap.Index, storage: gpu.Heap.Index, size: [2]u32, format: vk.Format } = null,
@@ -138,6 +141,11 @@ pub const Options = struct {
     paths: ?[]const []const u8 = null,
     /// Fit every frame into slots of this size (null: the frames' own size).
     canvas: ?[2]u32 = null,
+    /// Canvas slots hold more than 8 bits a channel (a file is deeper than 8 bits).
+    deep: bool = true,
+    /// Slots in use (of `slots`): fewer for a consumer that takes frames in order
+    /// (an export) — memory, at 4K, is ~70 MB a slot.
+    ring: u32 = slots,
 };
 
 /// A decoder and the file it has open (none until a span needs one: a track
@@ -183,6 +191,8 @@ pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converte
         .duration_ns = if (dec) |d| d.durationNs() else list.total,
         .lanes = .{ .{ .dec = dec, .source = first orelse EditList.gap }, .{ .dec = second, .source = first orelse EditList.gap } },
         .canvas = o.canvas,
+        .deep = o.deep,
+        .ring = @min(o.ring, slots),
         .fit = try gpu.Shader.create(device.ctx, spirv.@"fit.comp"),
         .consumer_timeline = consumer_timeline,
         .looping = .init(o.looping),
@@ -191,8 +201,8 @@ pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converte
         .wake_ev = try sys.EventFd.init(),
     };
     s.rec = try gpu.Recorder.init(s.ctx, s.gpa, s.ctx.main);
-    // All slots start free.
-    for (0..slots) |i| _ = s.free.push(.{ .slot = @intCast(i), .after = 0 });
+    // The slots in use start free.
+    for (0..s.ring) |i| _ = s.free.push(.{ .slot = @intCast(i), .after = 0 });
     s.thread = try sys.thread.spawn("decode", run, .{s});
     return s;
 }
@@ -203,7 +213,7 @@ pub fn destroy(s: *VideoSource) void {
     s.thread.join();
     s.ctx.device.deviceWaitIdle() catch {};
     if (s.interp) |*it| it.deinit();
-    if (s.extent.width != 0) for (&s.pool) |*p| {
+    if (s.extent.width != 0) for (s.pool[0..s.ring]) |*p| {
         s.heap.release(p.sampled);
         s.heap.release(p.storage);
         s.ctx.resources.destroy(s.ctx, .image, p.image_id);
@@ -586,7 +596,7 @@ fn deliverBlank(s: *VideoSource, fr: Free, pts: i64) !void {
             std.debug.assert(s.free.push(fr));
             return;
         };
-        try s.setupSize(.{ .width = c[0], .height = c[1] }, .r16g16b16a16_unorm);
+        try s.setupSize(.{ .width = c[0], .height = c[1] }, s.canvasFormat());
     }
     const p = &s.pool[fr.slot];
     p.space = .{};
@@ -687,12 +697,18 @@ fn slotFormat(f: Decoder.Frame) vk.Format {
 
 fn setup(s: *VideoSource, f: Decoder.Frame) !void {
     // A canvas holds frames of any depth (several files): RGBA16.
-    if (s.canvas) |c| return s.setupSize(.{ .width = c[0], .height = c[1] }, .r16g16b16a16_unorm);
+    if (s.canvas) |c| return s.setupSize(.{ .width = c[0], .height = c[1] }, s.canvasFormat());
     return s.setupSize(.{ .width = f.width, .height = f.height }, slotFormat(f));
 }
 
+/// Canvas slots: RGBA16 when a file is deeper than 8 bits, else RGBA8 (half the
+/// memory).
+fn canvasFormat(s: *const VideoSource) vk.Format {
+    return if (s.deep) .r16g16b16a16_unorm else .r8g8b8a8_unorm;
+}
+
 fn setupSize(s: *VideoSource, ext: vk.Extent2D, format: vk.Format) !void {
-    for (&s.pool) |*p| {
+    for (s.pool[0..s.ring]) |*p| {
         p.image_id = try s.ctx.resources.createImage(s.ctx, "media: decoded RGBA slot", .{ .format = format, .extent = ext, .usage = .{ .storage = true, .sampled = true, .transfer_src = true }, .tiling = .device }); // transfer_src: screenshots (Video.capture)
         p.image = s.ctx.resources.get(.image, p.image_id);
         p.sampled = try s.heap.image(s.ctx, .sampled, p.image.handle, p.image.format);

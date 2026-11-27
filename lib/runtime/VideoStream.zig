@@ -77,6 +77,10 @@ pub const Options = struct {
     paths: ?[]const []const u8 = null,
     /// Fit frames into this size (a project's canvas).
     canvas: ?[2]u32 = null,
+    /// A file is deeper than 8 bits (the canvas slots keep it).
+    deep: bool = true,
+    /// Decoded-frame slots (see media.VideoSource.Options.ring).
+    ring: u32 = media.VideoSource.slots,
     /// Follow the monotonic clock right away (no Player driving it).
     free_running: bool = true,
 };
@@ -85,7 +89,7 @@ pub fn create(rt: *rt_mod.Runtime, device: *rt_mod.Device, o: Options) !*VideoSt
     try rt.streams.ensureUnusedCapacity(rt.gpa, 1);
     const s = try rt.gpa.create(VideoStream);
     errdefer rt.gpa.destroy(s);
-    const source = try media.VideoSource.create(rt.gpa, try device.mediaDevice(), &device.heap, try device.converter(), &device.rec.timeline, o.path, .{ .looping = o.looping, .list = o.list, .paths = o.paths, .canvas = o.canvas });
+    const source = try media.VideoSource.create(rt.gpa, try device.mediaDevice(), &device.heap, try device.converter(), &device.rec.timeline, o.path, .{ .looping = o.looping, .list = o.list, .paths = o.paths, .canvas = o.canvas, .deep = o.deep, .ring = o.ring });
     s.* = .{ .rt = rt, .device = device, .source = source, .mode = if (o.free_running) .follow else .hold };
     rt.streams.appendAssumeCapacity(s);
     s.source.ready_ev.watch(&rt.loop);
@@ -214,7 +218,8 @@ pub fn update(s: *VideoStream) !void {
         }
         if (s.extent == null) {
             s.extent = s.source.extent; // published before the first Ready (Spsc release/acquire)
-            for (&s.sampled, s.source.pool) |*i, p| i.* = p.sampled;
+            const n = s.source.ring;
+            for (s.sampled[0..n], s.source.pool[0..n]) |*i, p| i.* = p.sampled;
             log.debug("stream {d}x{d}", .{ s.extent.?.width, s.extent.?.height });
         }
         s.slot_ready[r.slot] = r.value;
