@@ -395,7 +395,7 @@ fn loop(s: *VideoSource) !void {
             p.drop_before = null;
             p.cur.dec.skipNonRef(false);
         }
-        try s.deliver(f, fr, p.list.timelineOf(p.pass, p.span, f.pts_ns), sp);
+        try s.deliver(f, fr, p.list.timelineOf(p.pass, p.span, f.pts_ns));
         // The preroll goes on alongside (a step per frame delivered; more while the
         // slots are full), so it's ready however the consumer paces us.
         _ = try s.prerollStep(&p);
@@ -577,20 +577,16 @@ fn deliverBlank(s: *VideoSource, fr: Free, pts: i64) !void {
 }
 
 /// Fit the scratch frame (null: clear) into the storage image `dst` (canvas size).
-fn recordFit(s: *VideoSource, cmd: vk.CommandBufferProxy, src: ?struct { sampled: gpu.Heap.Index, size: [2]u32, span: EditList.Span = .{ .in = 0, .out = 0 } }, dst: gpu.Heap.Index) void {
+fn recordFit(s: *VideoSource, cmd: vk.CommandBufferProxy, src: ?struct { sampled: gpu.Heap.Index, size: [2]u32 }, dst: gpu.Heap.Index) void {
     gpu.Shader.bindCompute(cmd, s.fit);
     const ext = s.extent;
-    const sp = if (src) |x| x.span else EditList.Span{ .in = 0, .out = 0 };
-    gpu.Heap.push(cmd, &extern struct { size: [2]u32, src_size: [2]u32, src: u32, dst: u32, smp: u32, mode: u32, offset: [2]f32, scale: f32, opacity: f32 }{
+    gpu.Heap.push(cmd, &extern struct { size: [2]u32, src_size: [2]u32, src: u32, dst: u32, smp: u32, mode: u32 }{
         .size = .{ ext.width, ext.height },
         .src_size = if (src) |x| x.size else .{ 1, 1 },
         .src = if (src) |x| x.sampled.slot() else 0,
         .dst = dst.slot(),
         .smp = s.heap.linear,
         .mode = if (src == null) 1 else 0,
-        .offset = .{ sp.x, sp.y },
-        .scale = sp.scale,
-        .opacity = sp.opacity,
     });
     cmd.dispatch((ext.width + 15) / 16, (ext.height + 7) / 8, 1);
 }
@@ -614,9 +610,9 @@ fn scratchFor(s: *VideoSource, cmd: vk.CommandBufferProxy, f: Decoder.Frame) !@T
     return s.scratch.?;
 }
 
-/// Convert `f` into slot `fr` (placed in the canvas by `span`'s transform if there
-/// is one) and publish it at timeline time `pts`.
-fn deliver(s: *VideoSource, f: Decoder.Frame, fr: Free, pts: i64, span: EditList.Span) !void {
+/// Convert `f` into slot `fr` (fitted into the canvas if there is one) and publish
+/// it at timeline time `pts`.
+fn deliver(s: *VideoSource, f: Decoder.Frame, fr: Free, pts: i64) !void {
     if (s.extent.width == 0) try s.setup(f);
     const p = &s.pool[fr.slot];
     p.space = f.color.space;
@@ -628,7 +624,7 @@ fn deliver(s: *VideoSource, f: Decoder.Frame, fr: Free, pts: i64, span: EditList
         const sy = try s.converter.record(cmd, s.heap, f, sc.storage);
         gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
         s.heap.bind(cmd);
-        s.recordFit(cmd, .{ .sampled = sc.sampled, .size = sc.size, .span = span }, p.storage);
+        s.recordFit(cmd, .{ .sampled = sc.sampled, .size = sc.size }, p.storage);
         break :blk sy;
     } else try s.converter.record(cmd, s.heap, f, p.storage);
     var waits: [2]vk.SemaphoreSubmitInfo = .{ sync.wait, undefined };
@@ -822,44 +818,4 @@ fn pixelAt(ctx: *const gpu.Context, rec: *gpu.Recorder, img: *gpu.Image, x: u32,
     try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
     const px: *const [4]u16 = @ptrCast(@alignCast(buf.mapped.ptr));
     return .{ px[3], @max(px[0], @max(px[1], px[2])) };
-}
-
-test "a clip's transform in the canvas: scaled, moved, faded" {
-    const gpa = std.testing.allocator;
-    var single: gpu.Single = undefined;
-    try single.init(gpa, .{});
-    defer single.deinit(gpa);
-    var dev = try Device.init(&single.ctx);
-    defer dev.deinit();
-    var heap = try gpu.Heap.init(&single.ctx, gpa);
-    defer heap.deinit(&single.ctx, gpa);
-    var conv = Converter.init(gpa, &single.ctx);
-    defer conv.deinit();
-    var consumer = try gpu.Recorder.init(&single.ctx, gpa, single.ctx.main);
-    defer consumer.deinit(&single.ctx);
-    const tm = @import("test_media");
-    // Half size, a quarter of the canvas to the left, half opaque: the picture
-    // covers the left half (x 0–240 of 480, y 68–203 of 270).
-    const list = try EditList.init(gpa, &.{.{ .in = 0, .out = 100 * std.time.ns_per_ms, .x = -0.25, .scale = 0.5, .opacity = 0.5 }});
-    defer list.deinit(gpa);
-    const s = try create(gpa, &dev, &heap, &conv, &consumer.timeline, tm.h264_gops, .{ .looping = false, .list = list, .canvas = .{ 480, 270 } });
-    defer s.destroy();
-    const r = while (true) {
-        const x = s.poll() orelse {
-            try std.testing.expect(!s.failed.load(.acquire));
-            std.atomic.spinLoopHint();
-            continue;
-        };
-        if (!x.flush) break x;
-    };
-    try s.rec.wait(&single.ctx, r.value);
-    const img = s.pool[r.slot].image;
-    const inside = try pixelAt(&single.ctx, &consumer, img, 120, 135);
-    const right = try pixelAt(&single.ctx, &consumer, img, 360, 135);
-    const above = try pixelAt(&single.ctx, &consumer, img, 120, 30);
-    std.debug.print("transform: inside {any}, right half {any}, above {any}\n", .{ inside, right, above });
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), @as(f32, @floatFromInt(inside[0])) / 65535, 0.01);
-    try std.testing.expectEqual(@as(u16, 0), right[0]);
-    try std.testing.expectEqual(@as(u16, 0), above[0]);
-    s.recycle(r.slot, 0);
 }

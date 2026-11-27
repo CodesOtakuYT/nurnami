@@ -57,12 +57,15 @@ thumbs: std.ArrayList(?*media.Thumbnails) = .empty,
 sizes: std.ArrayList([2]u32) = .empty,
 selected: ?Project.ClipId = null,
 canvas: [2]u32,
+/// A transform being dragged: shown live (composited each vsync), not an edit
+/// until `apply(.transform)`.
+live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
 
 pub const Options = struct {
     /// Files placed one after another on V1 / A1.
     files: []const []const u8,
     parent: *rtm.Layer,
-    letterbox: ?rtm.flex.Node,
+    letterbox: rtm.flex.Node,
     width: u32,
     height: u32,
 };
@@ -93,12 +96,49 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     defer b.deinit(gpa);
     const files = try s.paths();
     defer gpa.free(files);
-    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox });
+    s.player = try rtm.Player.createProject(o.parent.rt, o.parent, .{ .paths = files, .video = b.video, .audio = b.audio, .canvas = s.canvas, .width = o.width, .height = o.height, .letterbox = o.letterbox, .transforms = .{ .ctx = undefined, .at = transformAt } });
     for (p.sources.items) |src| {
         const th: ?*media.Thumbnails = if (src.has_video) media.Thumbnails.start(gpa, ctx, heap, src.path, .{}) catch null else null;
         try s.thumbs.append(gpa, th);
     }
     return s;
+}
+
+/// Call once the session is at its final address (the compositor asks it for
+/// transforms).
+pub fn attach(s: *ProjectSession) void {
+    s.player.comp.?.transforms = .{ .ctx = s, .at = transformAt };
+}
+
+/// Show `xf` for `clip` now (a drag in progress), or stop (null).
+pub fn preview(s: *ProjectSession, clip: ?Project.ClipId, xf: Project.Transform) void {
+    s.live = if (clip) |c| .{ .clip = c, .xf = xf } else null;
+    s.player.invalidate();
+}
+
+/// A clip's transform as shown now (the live one while it's being dragged).
+pub fn shownTransform(s: *const ProjectSession, c: Project.Clip) Project.Transform {
+    if (s.live) |l| if (l.clip == c.id) return l.xf;
+    return c.xf;
+}
+
+/// The compositor asks: lane `lane` (the lane-th video track, bottom up) at media
+/// time `t` — its clip's transform there (none: identity).
+fn transformAt(ctx: *anyopaque, lane: usize, t: i64) media.Composite.Transform {
+    const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    const total = s.player.duration();
+    const tl = if (total > 0) @mod(t, total) else t;
+    var n: usize = 0;
+    for (s.project.tracks.items) |*tr| {
+        if (tr.kind != .video) continue;
+        if (n == lane) {
+            const i = tr.clipAt(tl) orelse return .{};
+            const xf = s.shownTransform(tr.clips.items[i]);
+            return .{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation, .opacity = xf.opacity };
+        }
+        n += 1;
+    }
+    return .{};
 }
 
 /// The player goes with its layers (the caller's window); thumbnails here.
@@ -156,7 +196,7 @@ fn build(s: *const ProjectSession) !Built {
         // mixed silent (it keeps its place).
         if (!(t.kind == .video and t.muted)) for (t.clips.items) |c| {
             if (c.at > cursor) try spans.append(gpa, .{ .source = media.EditList.gap, .in = 0, .out = c.at - cursor });
-            try spans.append(gpa, .{ .source = c.source, .in = c.in, .out = c.out, .x = c.xf.x, .y = c.xf.y, .scale = c.xf.scale, .opacity = c.xf.opacity });
+            try spans.append(gpa, .{ .source = c.source, .in = c.in, .out = c.out });
             cursor = c.end();
         };
         if (total > cursor) try spans.append(gpa, .{ .source = media.EditList.gap, .in = 0, .out = total - cursor });
@@ -274,8 +314,10 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
         .transform => |x| {
+            s.live = null;
             p.apply(.{ .set_transform = .{ .clip = x.clip, .xf = x.xf } }) catch |e| return s.refused(e);
-            try s.sync(head);
+            // Transforms are composited as shown: no re-decode, no seek.
+            s.player.invalidate();
         },
         .gain => |x| {
             p.apply(.{ .set_gain = .{ .track = x.track, .gain = x.gain } }) catch |e| return s.refused(e);
@@ -341,8 +383,27 @@ pub fn importFiles(s: *ProjectSession, files: []const []const u8) !usize {
     return n;
 }
 
+/// A video clip's picture corners in the canvas (pixels: top-left, top-right,
+/// bottom-right, bottom-left) under `xf`, as composited: fitted, scaled and
+/// rotated about the canvas centre, offset.
+pub fn clipCorners(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4][2]f32 {
+    const b = s.clipBox(source, .{});
+    const cx = @as(f32, @floatFromInt(s.canvas[0])) / 2;
+    const cy = @as(f32, @floatFromInt(s.canvas[1])) / 2;
+    const r = xf.rotation * std.math.pi / 180;
+    const cr = @cos(r);
+    const sr = @sin(r);
+    var out: [4][2]f32 = undefined;
+    for ([_][2]f32{ .{ b[0], b[1] }, .{ b[0] + b[2], b[1] }, .{ b[0] + b[2], b[1] + b[3] }, .{ b[0], b[1] + b[3] } }, &out) |q, *o| {
+        const dx = (q[0] - cx) * xf.scale;
+        const dy = (q[1] - cy) * xf.scale;
+        o.* = .{ cx + xf.x * @as(f32, @floatFromInt(s.canvas[0])) + cr * dx - sr * dy, cy + xf.y * @as(f32, @floatFromInt(s.canvas[1])) + sr * dx + cr * dy };
+    }
+    return out;
+}
+
 /// Where a video clip's picture sits in the canvas (pixels: x, y, w, h) under
-/// transform `xf`: fitted, scaled about the centre, offset.
+/// transform `xf` without rotation: fitted, scaled about the centre, offset.
 pub fn clipBox(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4]f32 {
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
     const sz = s.sizes.items[source];

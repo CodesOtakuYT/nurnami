@@ -7,10 +7,11 @@
 //! same for video-only files.
 //!
 //! A project (createProject) plays several video tracks — lanes, each a stream
-//! and a view stacked bottom → top over the same letterbox cell, fitted into one
-//! canvas, transparent where their track has nothing — and its audio tracks
-//! mixed (media.AudioMix). Every lane follows the one clock; a seek lands when
-//! every lane has its frame.
+//! with an off-screen view, fitted into one canvas, transparent where its track
+//! has nothing — composited on the GPU into one layer (Compositor: each clip's
+//! transform applied as it's shown), and its audio tracks mixed
+//! (media.AudioMix). Every lane follows the one clock; a seek lands when every
+//! lane has its frame.
 const Player = @This();
 const std = @import("std");
 const sys = @import("sys");
@@ -28,6 +29,8 @@ video: *VideoStream,
 view: *Video,
 /// A project's other video tracks, bottom → top above `video`.
 upper: std.ArrayList(Lane) = .empty,
+/// A project's picture: its lanes composited (`view` is the bottom lane, off-screen).
+comp: ?*@import("Compositor.zig") = null,
 /// Where lanes are created (a project).
 lane_parent: ?struct { layer: *rt_mod.Layer, letterbox: ?@import("flex").Node, canvas: [2]u32, paths: [][]u8, mode: rt_mod.Mode, width: u32, height: u32 } = null,
 /// The file's audio; null for video-only files.
@@ -104,8 +107,11 @@ pub const ProjectOptions = struct {
     width: u32,
     height: u32,
     mode: rt_mod.Mode = .desync,
-    letterbox: ?@import("flex").Node = null,
+    /// The cell the composited picture is letterboxed in.
+    letterbox: @import("flex").Node,
     output: OutputOptions = .{},
+    /// Each lane's clip transform at a time (asked every composite).
+    transforms: @import("Compositor.zig").Transforms,
 };
 
 /// A project: its video tracks as stacked lanes, its audio tracks mixed (the
@@ -136,7 +142,11 @@ pub fn createProject(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: ProjectOptio
         p.video.on_destroy = null;
         p.video.destroy();
     }
-    p.view = try p.video.addView(parent, .{ .width = o.width, .height = o.height, .layer_mode = o.mode, .letterbox = o.letterbox });
+    p.view = try Video.createOffscreen(p.video, .{ .width = o.canvas[0], .height = o.canvas[1] });
+    const comp = try @import("Compositor.zig").create(rt, parent, o.letterbox, o.canvas, o.transforms);
+    p.comp = comp;
+    comp.on_destroy = .{ .ctx = p, .f = compositorGone };
+    try comp.addLane(p.view);
     for (o.video[1..]) |l| try p.addLane(l);
     try p.setAudioTracks(o.audio, o.output);
     rt.players.appendAssumeCapacity(p);
@@ -148,8 +158,9 @@ fn addLane(p: *Player, list: media.EditList) !void {
     const lp = p.lane_parent.?;
     const v = try VideoStream.create(p.rt, lp.layer.device, .{ .path = lp.paths[0], .looping = p.looping, .free_running = false, .list = list, .paths = @ptrCast(lp.paths), .canvas = lp.canvas });
     errdefer v.destroy();
-    const view = try v.addView(lp.layer, .{ .width = lp.width, .height = lp.height, .layer_mode = lp.mode, .letterbox = lp.letterbox });
+    const view = try Video.createOffscreen(v, .{ .width = lp.canvas[0], .height = lp.canvas[1] });
     try p.upper.append(p.rt.gpa, .{ .video = v, .view = view });
+    try p.comp.?.addLane(view);
 }
 
 /// The audio tracks (a project), replacing any: mixed into one Sound (the clock);
@@ -209,8 +220,10 @@ pub fn setProject(p: *Player, paths: []const []const u8, video: []const media.Ed
     // Lanes: as many as tracks (new ones on top, gone ones from the top).
     while (p.upper.items.len > video.len - 1) {
         const l = p.upper.pop().?;
-        l.video.destroy();
+        _ = p.comp.?.popLane();
+        l.view.destroy(); // off-screen: the stream goes with its last view
     }
+    p.comp.?.invalidate();
     try p.video.source.setEditList(video[0]);
     for (p.upper.items, video[1 .. 1 + p.upper.items.len]) |l, v| try l.video.source.setEditList(v);
     while (p.upper.items.len < video.len - 1) try p.addLane(video[p.upper.items.len + 1]);
@@ -264,9 +277,30 @@ pub fn create(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: Options) !*Player {
 }
 
 pub fn destroy(p: *Player) void {
-    for (p.upper.items) |l| l.video.destroy();
-    p.upper.clearRetainingCapacity();
+    // A project: the compositor's layer goes, and with it the lanes (compositorGone).
+    if (p.comp) |c| return c.destroy();
     p.video.destroy(); // views, then the stream → videoGone
+}
+
+/// The compositor's layer went (destroyed, or its window): the lanes' off-screen
+/// views go, the top ones first; the bottom one's stream takes the Player with it.
+fn compositorGone(ctx: *anyopaque) void {
+    const p: *Player = @ptrCast(@alignCast(ctx));
+    p.comp = null;
+    while (p.upper.pop()) |l| l.view.destroy();
+    p.view.destroy(); // → its stream → videoGone (frees p)
+}
+
+/// A project: transforms changed (composite again on the next vsync).
+pub fn invalidate(p: *Player) void {
+    if (p.comp) |c| c.invalidate();
+}
+
+/// Where the picture is in the window (logical x, y, w, h).
+pub fn placement(p: *const Player) ?[4]f32 {
+    if (p.comp) |c| return c.placement();
+    const pl = p.view.placement() orelse return null;
+    return pl.rect;
 }
 
 /// Every lane has its first frame at the landing target: when (the bottom lane's).
@@ -338,6 +372,7 @@ fn clock(p: *Player) VideoStream.Clock {
 
 /// Per tick, before videos: advance the state machine, keep the audio fed.
 pub fn update(p: *Player) !void {
+    if (p.comp) |c| c.update();
     switch (p.state) {
         .landing => |l| if (p.landed()) |at| if (p.pending) |next| {
             p.pending = null;

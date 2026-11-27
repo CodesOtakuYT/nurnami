@@ -31,6 +31,7 @@ pub const fft = @import("fft");
 pub const Video = @import("Video.zig");
 pub const VideoStream = @import("VideoStream.zig");
 pub const Player = @import("Player.zig");
+pub const Compositor = @import("Compositor.zig");
 pub const audio = @import("audio");
 const vk = gpu.vk;
 const c = wl.c;
@@ -394,7 +395,8 @@ pub const Draw = struct {
 };
 
 pub const Waits = struct {
-    items: [2]vk.SemaphoreSubmitInfo = undefined,
+    /// A compositor waits on each of its lanes' producers.
+    items: [8]vk.SemaphoreSubmitInfo = undefined,
     len: usize = 0,
 };
 

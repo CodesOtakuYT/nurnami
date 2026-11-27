@@ -2,15 +2,14 @@
 #extension GL_EXT_descriptor_heap : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_scalar_block_layout : require
-// A converted frame (source-encoded R'G'B') placed in a canvas: fitted (aspect
-// kept, centred), then scaled about the centre, offset (canvas fractions) and
-// faded (opacity → coverage); transparent outside it (lower tracks show through).
-// mode 1: clear the canvas (a gap: nothing plays here).
+// A converted frame (source-encoded R'G'B') fitted into a canvas: scaled to fit
+// (aspect kept, centred), transparent outside it. Clips' transforms are applied
+// later, when tracks are composited (composite.comp). mode 1: clear (a gap).
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(descriptor_heap) uniform texture2D frames[];
 layout(descriptor_heap) uniform sampler samplers[];
 layout(descriptor_heap) uniform writeonly image2D images[];
-layout(push_constant, scalar) uniform Push { uvec2 size; uvec2 src_size; uint src; uint dst; uint smp; uint mode; vec2 offset; float scale; float opacity; } p;
+layout(push_constant, scalar) uniform Push { uvec2 size; uvec2 src_size; uint src; uint dst; uint smp; uint mode; } p;
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(id, p.size))) return;
@@ -19,14 +18,14 @@ void main() {
         return;
     }
     vec2 cs = vec2(p.size), ss = vec2(p.src_size);
-    float k = min(cs.x / ss.x, cs.y / ss.y) * p.scale;
+    float k = min(cs.x / ss.x, cs.y / ss.y);
     vec2 shown = ss * k;
-    vec2 origin = (cs - shown) * 0.5 + p.offset * cs;
+    vec2 origin = (cs - shown) * 0.5;
     vec2 uv = (vec2(id) + 0.5 - origin) / shown;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
         imageStore(images[p.dst], ivec2(id), vec4(0.0));
         return;
     }
     vec3 c = texture(sampler2D(frames[p.src], samplers[p.smp]), uv).rgb;
-    imageStore(images[p.dst], ivec2(id), vec4(c, p.opacity));
+    imageStore(images[p.dst], ivec2(id), vec4(c, 1.0));
 }

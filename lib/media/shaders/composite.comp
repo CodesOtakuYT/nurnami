@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+// Tracks stacked into one picture: each layer (a canvas-sized image of
+// premultiplied linear light, transparent where nothing plays) drawn bottom → top
+// with its transform — scaled and rotated about the canvas centre, offset (canvas
+// fractions), faded — "over" the ones below, on black.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(descriptor_heap) uniform texture2D frames[];
+layout(descriptor_heap) uniform sampler samplers[];
+layout(descriptor_heap) uniform writeonly image2D images[];
+struct Layer { uint tex; float x; float y; float scale; float cos_r; float sin_r; float opacity; };
+layout(push_constant, scalar) uniform Push { uvec2 size; uint dst; uint smp; uint count; Layer layers[5]; } p;
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, p.size))) return;
+    vec2 cs = vec2(p.size);
+    vec2 c = cs * 0.5;
+    vec4 acc = vec4(0.0);
+    for (uint i = 0u; i < p.count; i++) {
+        Layer l = p.layers[i];
+        // Where this output pixel comes from in the layer: undo offset, rotation,
+        // scale (about the centre).
+        vec2 q = vec2(id) + 0.5 - c - vec2(l.x, l.y) * cs;
+        q = vec2(l.cos_r * q.x + l.sin_r * q.y, -l.sin_r * q.x + l.cos_r * q.y) / l.scale + c;
+        vec2 uv = q / cs;
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) continue;
+        vec4 s = texture(sampler2D(frames[l.tex], samplers[p.smp]), uv) * l.opacity;
+        acc = s + acc * (1.0 - s.a);
+    }
+    imageStore(images[p.dst], ivec2(id), vec4(acc.rgb, 1.0));
+}

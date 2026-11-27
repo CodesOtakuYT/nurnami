@@ -25,15 +25,17 @@ pub const Source = struct {
 };
 
 /// Where a video clip's picture sits in the canvas: centre offset (fractions of
-/// the canvas), scale (1: fitted to the canvas), opacity.
+/// the canvas), scale (1: fitted to the canvas), rotation (degrees, clockwise,
+/// about the canvas centre), opacity.
 pub const Transform = struct {
     x: f32 = 0,
     y: f32 = 0,
     scale: f32 = 1,
+    rotation: f32 = 0,
     opacity: f32 = 1,
 
     pub fn valid(t: Transform) bool {
-        return t.scale > 0.01 and t.scale <= 8 and t.opacity >= 0 and t.opacity <= 1 and @abs(t.x) <= 4 and @abs(t.y) <= 4;
+        return t.scale > 0.01 and t.scale <= 8 and t.opacity >= 0 and t.opacity <= 1 and @abs(t.x) <= 4 and @abs(t.y) <= 4 and @abs(t.rotation) <= 3600;
     }
 };
 

@@ -175,7 +175,7 @@ pub fn sample(d: *Debug, p: *rtm.Player) void {
         if (now - d.bucket_start > 10 * bucket_ns) d.bucket_start = now; // paused UI: no catch-up
     }
 
-    const counters = [3]u64{ vs.source.decoded.load(.monotonic), v.shown, v.layer.tracker.presented };
+    const counters = [3]u64{ vs.source.decoded.load(.monotonic), v.shown, v.layer.?.tracker.presented };
     if (now - d.rate_at >= 500 * std.time.ns_per_ms) {
         const dt = @as(f32, @floatFromInt(now - d.rate_at)) / 1e9;
         const cmds = G.Trace.snapshot();

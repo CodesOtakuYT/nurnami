@@ -23,6 +23,7 @@ pub const Thumbnails = @import("Thumbnails.zig");
 pub const EditList = @import("EditList.zig");
 pub const AudioPlayback = @import("AudioPlayback.zig");
 pub const AudioMix = @import("AudioMix.zig");
+pub const Composite = @import("Composite.zig");
 pub const nal = @import("nal.zig");
 pub const Interpolator = @import("Interpolator.zig");
 pub const Eval = @import("Eval.zig");

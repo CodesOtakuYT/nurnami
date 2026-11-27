@@ -18,12 +18,6 @@ pub const Span = struct {
     /// Source ns, [in, out) (for a gap: only its length counts).
     in: i64,
     out: i64,
-    /// Where the picture sits in a canvas (VideoSource with a canvas): centre
-    /// offset in canvas fractions, scale (1: fitted), opacity.
-    x: f32 = 0,
-    y: f32 = 0,
-    scale: f32 = 1,
-    opacity: f32 = 1,
 
     pub fn isGap(s: Span) bool {
         return s.source == gap;

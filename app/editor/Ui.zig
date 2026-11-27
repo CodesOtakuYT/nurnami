@@ -133,85 +133,106 @@ fn bin(u: *Ui, a: *App) void {
 
 // ── preview handles ───────────────────────────────────────────────────────
 
-/// The selected video clip's box over the preview: drag inside to move it, a
-/// corner to scale it; applied as one edit on release.
+/// The selected video clip's outline over the preview, as composited: drag
+/// inside to move it, a corner to scale it, the knob above it to rotate it. Shown
+/// live (the compositor redraws each vsync); one edit when the drag ends.
 fn preview(u: *Ui, a: *App) void {
     const s = &a.session;
-    const area = u.box(M.init().weighted(1).fillMaxHeight(), .{});
+    // Hoverable: the UI keeps an interactive element's rect (the handles are
+    // placed relative to it).
+    const area = u.box(M.init().weighted(1).fillMaxHeight().hoverable(), .{});
     defer area.end();
     const id = s.selected orelse return;
     const c = s.project.clip(id) orelse return;
     if (s.project.tracks.items[s.project.find(id).?.track].kind != .video) return;
-    const pl = a.player().view.placement() orelse return;
+    const pl = a.player().placement() orelse return;
     const origin = area.interaction.rect; // this area's place last frame
     if (origin.w < 1) return;
-    const xf = if (a.pending) |pd| if (pd.clip == id) pd.xf else c.xf else c.xf;
-    const k = pl.rect[2] / @as(f32, @floatFromInt(s.canvas[0])); // screen px per canvas px
-    const toScreen = struct {
-        fn f(box: [4]f32, place: [4]f32, kk: f32) [4]f32 {
-            return .{ place[0] + box[0] * kk, place[1] + box[1] * kk, box[2] * kk, box[3] * kk };
-        }
-    }.f;
-    const cur = toScreen(s.clipBox(c.source, xf), pl.rect, k);
-    // The grab area stays where the drag began (its pointer is relative to it).
-    const grab = if (a.handle) |h| h.start_box else cur;
+    const xf = s.shownTransform(c);
+    const k = pl[2] / @as(f32, @floatFromInt(s.canvas[0])); // screen px per canvas px
+    var pts: [4][2]f32 = s.clipCorners(c.source, xf);
+    for (&pts) |*q| q.* = .{ pl[0] + q[0] * k, pl[1] + q[1] * k };
+    const centre: [2]f32 = .{ (pts[0][0] + pts[2][0]) / 2, (pts[0][1] + pts[2][1]) / 2 };
+    // The rotate knob: 28 px out from the top edge's middle, along the clip's up.
+    const top_mid: [2]f32 = .{ (pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2 };
+    const up = norm(.{ top_mid[0] - centre[0], top_mid[1] - centre[1] });
+    const knob: [2]f32 = .{ top_mid[0] + up[0] * 28, top_mid[1] + up[1] * 28 };
+    // The grab area: the clip's bounding box and the knob, fixed while dragging.
+    var bb: [4]f32 = .{ knob[0] - 12, knob[1] - 12, knob[0] + 12, knob[1] + 12 };
+    for (pts) |q| bb = .{ @min(bb[0], q[0] - 10), @min(bb[1], q[1] - 10), @max(bb[2], q[0] + 10), @max(bb[3], q[1] + 10) };
+    const grab: [4]f32 = if (a.handle) |h| h.area else .{ bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1] };
     const hb = u.box(M.init().floatingOver().offsetBy(grab[0] - origin.x, grab[1] - origin.y).size(@max(8, grab[2]), @max(8, grab[3])).hoverable().withCursor(.grab), .{});
     const it = hb.interaction;
     const ptr: [2]f32 = .{ grab[0] + it.pointer[0], grab[1] + it.pointer[1] };
     if (it.began) {
-        const corner = 16;
-        const near = for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |q| {
-            if (@abs(ptr[0] - (cur[0] + q[0] * cur[2])) < corner and @abs(ptr[1] - (cur[1] + q[1] * cur[3])) < corner) break true;
-        } else false;
-        a.handle = .{ .mode = if (near) .scale else .move, .start_xf = xf, .start_ptr = ptr, .start_box = cur };
+        const near = struct {
+            fn f(p: [2]f32, q: [2]f32, r: f32) bool {
+                return @abs(p[0] - q[0]) < r and @abs(p[1] - q[1]) < r;
+            }
+        }.f;
+        const mode: @TypeOf(a.handle.?.mode) = if (near(ptr, knob, 14)) .rotate else for (pts) |q| {
+            if (near(ptr, q, 14)) break .scale;
+        } else .move;
+        a.handle = .{ .mode = mode, .start_xf = xf, .start_ptr = ptr, .area = grab };
     }
     if (a.handle) |h| if (it.pressed) {
         var n = h.start_xf;
         switch (h.mode) {
             .move => {
-                n.x = h.start_xf.x + (ptr[0] - h.start_ptr[0]) / pl.rect[2];
-                n.y = h.start_xf.y + (ptr[1] - h.start_ptr[1]) / pl.rect[3];
+                n.x = h.start_xf.x + (ptr[0] - h.start_ptr[0]) / pl[2];
+                n.y = h.start_xf.y + (ptr[1] - h.start_ptr[1]) / pl[3];
             },
             .scale => {
-                const cx = h.start_box[0] + h.start_box[2] / 2;
-                const cy = h.start_box[1] + h.start_box[3] / 2;
-                const d0 = @max(1, @sqrt((h.start_ptr[0] - cx) * (h.start_ptr[0] - cx) + (h.start_ptr[1] - cy) * (h.start_ptr[1] - cy)));
-                const d1 = @sqrt((ptr[0] - cx) * (ptr[0] - cx) + (ptr[1] - cy) * (ptr[1] - cy));
-                n.scale = std.math.clamp(h.start_xf.scale * d1 / d0, 0.05, 8);
+                const d0 = @max(1, dist(h.start_ptr, centre));
+                n.scale = std.math.clamp(h.start_xf.scale * dist(ptr, centre) / d0, 0.05, 8);
+            },
+            .rotate => {
+                const a0 = std.math.atan2(h.start_ptr[1] - centre[1], h.start_ptr[0] - centre[0]);
+                const a1 = std.math.atan2(ptr[1] - centre[1], ptr[0] - centre[0]);
+                var deg = h.start_xf.rotation + (a1 - a0) * 180 / std.math.pi;
+                // Snap to 15° steps within 2°.
+                const snapped = @round(deg / 15) * 15;
+                if (@abs(deg - snapped) < 2) deg = snapped;
+                n.rotation = deg;
             },
         }
-        a.pending = .{ .clip = id, .xf = n };
+        s.preview(id, n);
     };
     if (it.released) {
-        if (a.pending) |pd| a.act(.{ .edit = .{ .transform = .{ .clip = pd.clip, .xf = pd.xf } } });
-        a.pending = null;
+        if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
         a.handle = null;
     }
     hb.end();
-    // The outline and corner handles where the clip is (or will be).
     const Outline = struct {
-        box: [4]f32,
-        at: [2]f32,
+        pts: [4][2]f32,
+        knob: [2]f32,
+        top_mid: [2]f32,
         fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
             _ = r;
             const o: *const @This() = @ptrCast(@alignCast(ctx));
-            const b = o.box;
-            const x = b[0] - o.at[0];
-            const y = b[1] - o.at[1];
-            const col: [4]f32 = .{ 1, 1, 1, 0.9 };
-            p.rect(.{ .x = x, .y = y, .w = b[2], .h = 2 }, col, 0);
-            p.rect(.{ .x = x, .y = y + b[3] - 2, .w = b[2], .h = 2 }, col, 0);
-            p.rect(.{ .x = x, .y = y, .w = 2, .h = b[3] }, col, 0);
-            p.rect(.{ .x = x + b[2] - 2, .y = y, .w = 2, .h = b[3] }, col, 0);
-            for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |q| p.rect(.{ .x = x + q[0] * b[2] - 6, .y = y + q[1] * b[3] - 6, .w = 12, .h = 12 }, col, 3);
+            const col: [4]f32 = .{ 1, 1, 1, 0.95 };
+            for (0..4) |i| {
+                const q0 = o.pts[i];
+                const q1 = o.pts[(i + 1) % 4];
+                p.line(q0[0], q0[1], q1[0], q1[1], 2, col);
+            }
+            p.line(o.top_mid[0], o.top_mid[1], o.knob[0], o.knob[1], 2, col);
+            for (o.pts) |q| p.rect(.{ .x = q[0] - 6, .y = q[1] - 6, .w = 12, .h = 12 }, col, 3);
+            p.rect(.{ .x = o.knob[0] - 7, .y = o.knob[1] - 7, .w = 14, .h = 14 }, col, 7);
         }
     };
     const ol = u.frameAllocator().create(Outline) catch return;
-    ol.* = .{ .box = cur, .at = .{ 0, 0 } };
-    // Drawn in window coordinates: a canvas over the whole area, offset back.
-    ol.box = .{ cur[0] - origin.x + origin.x, cur[1] - origin.y + origin.y, cur[2], cur[3] };
-    ol.at = .{ 0, 0 };
+    ol.* = .{ .pts = pts, .knob = knob, .top_mid = top_mid };
     _ = u.canvas(M.init().fillMaxSize().floatingOver(), .{ .ctx = ol, .draw = Outline.draw });
+}
+
+fn dist(p: [2]f32, q: [2]f32) f32 {
+    return @sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]));
+}
+
+fn norm(v: [2]f32) [2]f32 {
+    const l = @max(1e-3, @sqrt(v[0] * v[0] + v[1] * v[1]));
+    return .{ v[0] / l, v[1] / l };
 }
 
 // ── inspector ─────────────────────────────────────────────────────────────
@@ -242,7 +263,7 @@ fn inspector(u: *Ui, a: *App) void {
     switch (tr.kind) {
         .video => {
             _ = u.text(.{}, "Transform", .{ .face = .title });
-            const xf = if (a.pending) |pd| if (pd.clip == id) pd.xf else c.xf else c.xf;
+            const xf = s.shownTransform(c);
             var n = xf;
             var changed = false;
             var done = false;
@@ -250,6 +271,7 @@ fn inspector(u: *Ui, a: *App) void {
                 .{ "Position X", "x", -1.0, 1.0 },
                 .{ "Position Y", "y", -1.0, 1.0 },
                 .{ "Scale", "scale", 0.05, 2.0 },
+                .{ "Rotation", "rotation", -180.0, 180.0 },
                 .{ "Opacity", "opacity", 0.0, 1.0 },
             }, 0..) |f, i| {
                 u.key(100 + i);
@@ -264,11 +286,8 @@ fn inspector(u: *Ui, a: *App) void {
                 }
                 if (sl.interaction.released) done = true;
             }
-            if (changed) a.pending = .{ .clip = id, .xf = n };
-            if (done) {
-                if (a.pending) |pd| a.act(.{ .edit = .{ .transform = .{ .clip = pd.clip, .xf = pd.xf } } });
-                a.pending = null;
-            }
+            if (changed) s.preview(id, n); // live: composited each vsync
+            if (done) if (s.live) |l| a.act(.{ .edit = .{ .transform = .{ .clip = l.clip, .xf = l.xf } } });
             if (w.textButton(u, "Reset transform", .{ .icon = icons.@"rotate-ccw" }).clicked) a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = .{} } } });
         },
         .audio => {

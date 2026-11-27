@@ -26,7 +26,10 @@ const log = std.log.scoped(.video);
 pub const Plan = enum { drew, seeking, holding, waiting_frames, clock_not_running, not_due_yet, same_target, finished };
 
 stream: *VideoStream,
-layer: *rt_mod.Layer,
+/// The view's own layer; null for an off-screen view (a compositor's lane: it
+/// draws into `target`, which the compositor samples).
+layer: ?*rt_mod.Layer,
+target: ?Target = null,
 queue: media.FrameQueue = .{},
 culled: std.ArrayList(u32) = .empty,
 mixer: media.Mixer,
@@ -107,9 +110,69 @@ pub fn create(s: *VideoStream, parent: *rt_mod.Layer, o: Options) !*Video {
     return v;
 }
 
-/// Destroys the view's layer, which destroys the view.
+/// An off-screen view's image: what it last drew (premultiplied linear light in
+/// the stream's space, kept until the next draw).
+pub const Target = struct {
+    id: gpu.ImageId,
+    image: *gpu.Image,
+    storage: gpu.Heap.Index,
+    sampled: gpu.Heap.Index,
+    extent: vk.Extent2D,
+    /// The colour space the mixer wrote.
+    space: gpu.color.Space = .{},
+};
+
+/// An off-screen view of `s` drawing into an image of `extent` (a compositor's
+/// lane): the owner calls `plan` and `record` (like a layer would) and samples
+/// `target`.
+pub fn createOffscreen(s: *VideoStream, extent: vk.Extent2D) !*Video {
+    const rt = s.rt;
+    const ctx = &s.device.ctx;
+    const v = try rt.gpa.create(Video);
+    errdefer rt.gpa.destroy(v);
+    var mixer = try media.Mixer.init(ctx);
+    errdefer mixer.deinit(ctx);
+    const id = try ctx.resources.createImage(ctx, "video: off-screen view", .{ .format = .r16g16b16a16_sfloat, .extent = extent, .usage = .{ .storage = true, .sampled = true, .transfer_dst = true }, .tiling = .device });
+    errdefer ctx.resources.destroy(ctx, .image, id);
+    const img = ctx.resources.get(.image, id);
+    v.* = .{ .stream = s, .layer = null, .mixer = mixer, .channel = .color, .target = .{
+        .id = id,
+        .image = img,
+        .storage = try s.device.heap.image(ctx, .storage, img.handle, img.format),
+        .sampled = try s.device.heap.image(ctx, .sampled, img.handle, img.format),
+        .extent = extent,
+    } };
+    // Transparent until the first frame (nothing drawn yet).
+    const cmd = try s.device.rec.begin(ctx);
+    img.initBarrier(cmd, gpu.Scope.transfer_write);
+    cmd.clearColorImage(img.handle, gpu.Image.layout, &.{ .float_32 = .{ 0, 0, 0, 0 } }, &.{.{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 }});
+    gpu.barrier(cmd, gpu.Scope.transfer_write, gpu.Scope.compute_write);
+    _ = try s.device.rec.submit(ctx, &.{}, &.{});
+    try s.attach(v);
+    return v;
+}
+
+/// Off-screen: plan for the vsync at `scanout_ns` (the frame to show, or null:
+/// keep what `target` holds).
+pub fn plan(v: *Video, scanout_ns: i64) !?i64 {
+    return planFn(v, scanout_ns);
+}
+
+/// Off-screen: record the planned frame into `target` (after `plan` returned a
+/// tag); the waits the submission needs.
+pub fn record(v: *Video, dev: *rt_mod.Device, cmd: vk.CommandBufferProxy) !rt_mod.Waits {
+    const t = &v.target.?;
+    return recordFn(v, .{ .device = dev, .cmd = cmd, .image = t.image, .image_index = t.storage, .extent = t.extent });
+}
+
+/// Destroys the view's layer, which destroys the view (an off-screen view: now).
 pub fn destroy(v: *Video) void {
-    v.layer.destroy();
+    const l = v.layer orelse {
+        v.stream.device.ctx.device.deviceWaitIdle() catch {};
+        destroyFn(v);
+        return;
+    };
+    l.destroy();
 }
 
 /// Seek: drop everything queued (the stream recycles slots no view holds).
@@ -131,7 +194,8 @@ pub fn syncStats(v: *const Video) ?struct { mean_ns: i64, worst_ns: i64, samples
     var sum: i64 = 0;
     var worst: i64 = 0;
     var n: usize = 0;
-    for (v.layer.tracker.recent()) |s| {
+    const l = v.layer orelse return null;
+    for (l.tracker.recent()) |s| {
         const media_t = m.at(m.ctx, s.scanout_ns) orelse continue;
         const o = s.tag - media_t;
         sum += o;
@@ -181,18 +245,22 @@ pub fn update(v: *Video) void {
     const e = v.stream.extent orelse return;
     const cell = n.parentRect() orelse return;
     if (cell.w < 1 or cell.h < 1) return;
-    const aspect = @as(f32, @floatFromInt(e.width)) / @as(f32, @floatFromInt(e.height));
-    var w = cell.w;
-    var h = w / aspect;
-    if (h > cell.h) {
-        h = cell.h;
-        w = h * aspect;
-    }
-    const fit: [4]f32 = .{ @round((cell.w - w) / 2), @round((cell.h - h) / 2), @round(w), @round(h) };
+    const fit = fitBox(cell.w, cell.h, @as(f32, @floatFromInt(e.width)) / @as(f32, @floatFromInt(e.height)));
     if (v.aspect_set and std.meta.eql(fit, v.fit)) return;
     n.setStyle(.{ .absolute = true, .inset = .{ .left = fit[0], .top = fit[1] }, .width = .{ .points = fit[2] }, .height = .{ .points = fit[3] } });
     v.fit = fit;
     v.aspect_set = true;
+}
+
+/// The largest box of `aspect` inside a cell of `cw`×`ch`, centred: left, top, w, h.
+pub fn fitBox(cw: f32, ch: f32, aspect: f32) [4]f32 {
+    var w = cw;
+    var h = w / aspect;
+    if (h > ch) {
+        h = ch;
+        w = h * aspect;
+    }
+    return .{ @round((cw - w) / 2), @round((ch - h) / 2), @round(w), @round(h) };
 }
 
 fn letterboxStyle(aspect: ?f32) flex.Style {
@@ -210,9 +278,9 @@ fn planFn(ctx: *anyopaque, scanout_ns: i64) !?i64 {
     if (v.finished) return v.say(.finished);
     if (s.awaiting != null) return v.say(.seeking);
     if (s.mode == .hold and s.landed != null and v.last_drawn != null) {
-        if (!std.meta.eql(v.layer.logical, v.drawn_logical)) {
-            v.drawn_logical = v.layer.logical;
-            log.debug("holding: redraw for layer {d}×{d}", .{ v.layer.logical[0], v.layer.logical[1] });
+        const logical = if (v.layer) |l| l.logical else v.drawn_logical;
+        if (!std.meta.eql(logical, v.drawn_logical)) {
+            v.drawn_logical = logical;
             return v.last_drawn; // the same frame again (`planned` is still held)
         }
         return v.say(.holding);
@@ -240,7 +308,7 @@ fn planFn(ctx: *anyopaque, scanout_ns: i64) !?i64 {
     }
     v.planned = mix;
     v.last_drawn = want;
-    v.drawn_logical = v.layer.logical;
+    if (v.layer) |l| v.drawn_logical = l.logical;
     if (s.mode == .hold and s.landed == null) s.landed = mix.pts;
     if (v.last_plan != .drew) log.debug("{t} → drew {d} ms", .{ v.last_plan, @divTrunc(mix.pts, std.time.ns_per_ms) });
     v.last_plan = .drew;
@@ -266,7 +334,7 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         }
         const work = gctx.resources.get(.buffer, v.spectrum_work.?).address;
         v.spectrum_fft.?.recordImage(d.cmd, s.sampled[mix.ids[0]], d.device.heap.linear, space.primaries.luma(), spectrum_n, work, d.image_index, .{ d.extent.width, d.extent.height });
-        v.layer.setSpace(.{}); // a plain grey-level image, not the source's space
+        v.setSpace(.{}); // a plain grey-level image, not the source's space
     } else {
     // Two frames with motion measured between them: synthesize the moment
     // (media.Interpolator); otherwise the mixer (one frame, or a blend).
@@ -275,7 +343,7 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         s.source.interp.?.record(d.cmd, s.sampled[mix.ids[0]], s.sampled[mix.ids[1]], mix.ids[1], mix.weights[1], d.image_index, d.extent, space);
         v.interpolated += 1;
     } else v.mixer.record(d.cmd, mix, &s.sampled, d.image_index, d.extent, space, v.channel);
-    v.layer.setSpace(space); // the surface is described as what the mixer wrote
+    v.setSpace(space); // the surface is described as what the mixer wrote
     }
     // The submission carrying this is the recorder's next timeline value.
     const value = d.device.rec.timeline.value + 1;
@@ -293,6 +361,11 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     return w;
 }
 
+fn setSpace(v: *Video, space: gpu.color.Space) void {
+    if (v.layer) |l| l.setSpace(space);
+    if (v.target) |*t| t.space = space;
+}
+
 /// Layer teardown (GPU already idle): give back what we hold, leave the stream.
 fn destroyFn(ctx: *anyopaque) void {
     const v: *Video = @ptrCast(@alignCast(ctx));
@@ -306,8 +379,13 @@ fn destroyFn(ctx: *anyopaque) void {
     if (v.spectrum_work) |w| gctx.resources.destroy(gctx, .buffer, w);
     v.mixer.deinit(&s.device.ctx);
     if (v.letterbox) |n| n.deinit(); // the layer is gone; so is its item
-    gpa.destroy(v);
+    if (v.target) |t| {
+        s.device.heap.release(t.storage);
+        s.device.heap.release(t.sampled);
+        gctx.resources.destroy(gctx, .image, t.id);
+    }
     s.detach(v);
+    gpa.destroy(v);
 }
 
 /// The frame this view last drew, read back from the GPU (blocks until the copy is

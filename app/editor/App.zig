@@ -58,11 +58,9 @@ loop: bool = false,
 quit: bool = false,
 /// The bin's selected file.
 bin_selected: ?u32 = null,
-/// A transform being dragged (handles, inspector sliders): shown live, applied
-/// as one edit when the drag ends.
-pending: ?struct { clip: u64, xf: @import("timeline").Project.Transform } = null,
-/// The preview handles' drag: what it grabbed and where it started.
-handle: ?struct { mode: enum { move, scale }, start_xf: @import("timeline").Project.Transform, start_ptr: [2]f32, start_box: [4]f32 } = null,
+/// The preview handles' drag: what it grabbed, where it started (the grab area
+/// stays there while dragging: its pointer is relative to it).
+handle: ?struct { mode: enum { move, scale, rotate }, start_xf: @import("timeline").Project.Transform, start_ptr: [2]f32, area: [4]f32 } = null,
 
 win_layout: flex.Node = undefined,
 preview_cell: flex.Node = undefined,
@@ -114,6 +112,7 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
     defer gpa.free(files);
     for (files, o.files) |*d, f| d.* = f;
     a.session = try editor.ProjectSession.init(gpa, &dev.ctx, &dev.heap, .{ .files = files, .parent = a.win.root, .letterbox = a.preview_cell, .width = 1280, .height = 720 }, .{ .ctx = a, .say = say });
+    a.session.attach(); // at its final address now
     a.overlay.raise(); // the panel stays above the video lanes
     a.player().setPaused(true); // an editor opens paused
     const title = try std.fmt.allocPrintSentinel(gpa, "{s}{s} — nurnami-edit", .{ std.fs.path.basename(o.files[0]), if (o.files.len > 1) " …" else "" }, 0);
