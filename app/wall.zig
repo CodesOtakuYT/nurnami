@@ -7,46 +7,44 @@
 //! subsurface, all following one clock. Right: four independent streams (HEVC
 //! 10-bit, AV1, HEVC, H.264), each with its own decode thread.
 //!
-//! Everything is placed by one flex tree on the window's root layer: cells are flex
-//! items; each video letterboxes inside its cell; each label is a small text layer
-//! positioned in the same tree. Resize the window and everything reflows.
+//! The window is a lib/shell window (title bar, edges). Everything is placed by
+//! one flex tree in its content cell: cells are flex items; each video letterboxes
+//! inside its cell; each cell's label is lib/ui text drawn where the tree put it.
+//! Resize the window and everything reflows.
 const std = @import("std");
 const rtm = @import("runtime");
-const gpu = rtm.gpu;
-const text = rtm.text;
-const scene = rtm.scene;
 const flex = rtm.flex;
-const vk = gpu.vk;
+const lui = @import("ui");
+const M = lui.Modifier;
 const fonts = @import("test_fonts");
 const test_media = @import("test_media");
 
 pub const std_options = rtm.sys.log.options;
 
-const Labels = struct {
-    lib: text.Font.Library,
-    font: text.Font,
-    atlas: text.Atlas,
-    quads: gpu.Quads,
-    gpa: std.mem.Allocator,
-    /// The label each layer shows (indexed by the view's handler ctx).
-    items: std.ArrayList(Item) = .empty,
+const Panel = enum { wall };
+const Shell = @import("shell").Shell(Panel);
 
-    const Item = struct { labels: *Labels, s: []const u8 };
+/// A cell's caption: drawn at its node's place.
+const Label = struct { node: flex.Node, s: []const u8 };
 
-    fn prepare(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
-        const it: *Item = @ptrCast(@alignCast(ctx));
-        _ = it;
-        _ = vt;
+const Wall = struct {
+    labels: std.ArrayList(Label) = .empty,
+
+    fn frame(_: *anyopaque, _: *lui.Ui) void {}
+    fn panelLabel(_: Panel) []const u8 {
+        return "Wall";
     }
-
-    fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
-        const it: *Item = @ptrCast(@alignCast(ctx));
-        const l = it.labels;
-        const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
-        const run = l.font.shape(l.gpa, it.s) catch return;
-        defer run.deinit(l.gpa);
-        text.draw.run(&l.quads, &l.atlas, &l.font, run, 8 * k, 4 * k + l.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
-        l.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("label: {t}", .{e});
+    fn content(ctx: *anyopaque, u: *lui.Ui, _: Panel) void {
+        const w: *Wall = @ptrCast(@alignCast(ctx));
+        const area = u.box(M.init().fillMaxSize(), .{});
+        defer area.end();
+        for (w.labels.items, 0..) |l, i| {
+            const r = l.node.absolute();
+            u.key(i + 1);
+            const chip = u.box(M.init().floatingOver().offsetBy(r.x + 6, r.y + 6).padding(.xy(8, 4)).background(.{ 0, 0, 0, 0.55 }).rounded(4), .{});
+            defer chip.end();
+            _ = u.text(.{}, l.s, .{ .face = .label });
+        }
     }
 };
 
@@ -61,22 +59,25 @@ pub fn main(init: std.process.Init) !u8 {
     const args = rtm.sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse return rtm.sys.cli.exitCode();
     const rt = try rtm.Runtime.create(gpa, .wayland);
     defer rt.destroy();
-    const dev = rt.preferredDevice();
 
-    var labels: Labels = .{ .lib = text.Font.Library.init(), .font = undefined, .atlas = undefined, .quads = undefined, .gpa = gpa };
-    defer labels.lib.deinit();
-    labels.font = text.Font.init(&labels.lib, fonts.inter_regular, 15);
-    defer labels.font.deinit();
-    labels.atlas = try text.Atlas.init(gpa);
-    defer labels.atlas.deinit();
-    labels.quads = try gpu.Quads.init(&dev.ctx, &dev.heap);
-    defer labels.quads.deinit();
-    try labels.items.ensureTotalCapacity(gpa, 16); // stable addresses (handler ctx)
-    defer labels.items.deinit(gpa);
+    var wall: Wall = .{};
+    defer wall.labels.deinit(gpa);
+    var shell: Shell = undefined;
+    try shell.init(rt, .wall, .{
+        .title = "nurnami-wall",
+        .mode = .single,
+        .size = .{ 1600, 900 },
+        .background = .{ 0.06, 0.06, 0.07, 1 },
+        .font = fonts.inter_regular,
+        .host = .{ .ctx = &wall, .frame = Wall.frame, .label = Wall.panelLabel, .content = Wall.content },
+    });
+    defer shell.deinit(); // destroys every view, stream and the player
+    shell.setTitle("nurnami-wall — one stream, many outputs; many streams");
 
-    // ── layout (outlives the layers bound to it) ───────────────────────────────
-    const root = flex.Node.init(.{ .direction = .row, .padding = flex.Edges.all(8), .gap = 8 });
-    defer root.deinit();
+    // ── layout: in the shell's content cell, below its title bar ────────────────
+    const area = try shell.cell(.wall, 0);
+    const root = flex.Node.init(.{ .direction = .row, .grow = 1, .padding = .{ .left = 8, .right = 8, .bottom = 8, .top = 8 + Shell.bar_h }, .gap = 8 });
+    area.add(root);
     const left = flex.Node.init(.{ .grow = 3, .gap = 8 });
     root.add(left);
     const right = flex.Node.init(.{ .grow = 1, .gap = 8 });
@@ -94,25 +95,9 @@ pub fn main(init: std.process.Init) !u8 {
     const channel_cells = [_]flex.Node{ cell(channels, 1), cell(channels, 1), cell(channels, 1), cell(channels, 1) };
     const other_cells = [_]flex.Node{ cell(right, 1), cell(right, 1), cell(right, 1), cell(right, 1) };
 
-    const win = try rtm.Window.create(rt, "nurnami-wall", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.06, 0.06, 0.07, 1 } } });
-    defer win.destroy(); // destroys every view, label, stream and the player
-    win.root.layout = root;
-    win.setTitle("nurnami-wall — one stream, many outputs; many streams");
-
-    const Label = struct {
-        fn add(l: *Labels, parent: *rtm.Layer, in: flex.Node, s: []const u8) !void {
-            const node = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 6, .top = 6 }, .width = .{ .points = 230 }, .height = .{ .points = 26 } });
-            in.add(node);
-            const layer = try parent.addChild(.{ .width = 230, .height = 26, .node = node, .content = .{ .views = .{ .background = .{ 0, 0, 0, 0.55 } } } });
-            l.items.appendAssumeCapacity(.{ .labels = l, .s = s });
-            const it = &l.items.items[l.items.items.len - 1];
-            _ = try layer.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 230, .h = 26 }, .handler = .{ .ctx = it, .prepare = Labels.prepare, .render = Labels.render } });
-        }
-    };
-
     // ── one stream, five outputs ───────────────────────────────────────────────
-    const player = try rtm.Player.create(rt, win.root, .{ .path = args.file, .width = 640, .height = 360, .looping = true, .letterbox = main_cell });
-    try Label.add(&labels, win.root, main_cell, "whole · audio master clock");
+    const player = try rtm.Player.create(rt, shell.win.root, .{ .path = args.file, .width = 640, .height = 360, .looping = true, .letterbox = main_cell });
+    try wall.labels.append(gpa, .{ .node = main_cell, .s = "whole · audio master clock" });
     const comps = [_]struct { ch: rtm.media.Mixer.Channel, name: []const u8 }{
         .{ .ch = .red, .name = "same decode · R" },
         .{ .ch = .green, .name = "same decode · G" },
@@ -120,8 +105,8 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .ch = .luma, .name = "same decode · luma" },
     };
     for (comps, channel_cells) |cp, cc| {
-        _ = try player.addView(win.root, .{ .width = 320, .height = 180, .letterbox = cc, .channel = cp.ch });
-        try Label.add(&labels, win.root, cc, cp.name);
+        _ = try player.addView(shell.win.root, .{ .width = 320, .height = 180, .letterbox = cc, .channel = cp.ch });
+        try wall.labels.append(gpa, .{ .node = cc, .s = cp.name });
     }
 
     // ── four more streams, each its own decode thread ──────────────────────────
@@ -132,11 +117,14 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .path = test_media.seek, .name = "H.264 · own decode" },
     };
     for (others, other_cells) |o, oc| {
-        _ = try rtm.Video.open(rt, win.root, o.path, true, .{ .width = 320, .height = 180, .letterbox = oc });
-        try Label.add(&labels, win.root, oc, o.name);
+        _ = try rtm.Video.open(rt, shell.win.root, o.path, true, .{ .width = 320, .height = 180, .letterbox = oc });
+        try wall.labels.append(gpa, .{ .node = oc, .s = o.name });
     }
+    shell.raiseUi(); // the labels and the title bar over the videos
 
-    while (!win.shouldClose() and !rt.stopRequested()) try rt.tick();
-    dev.ctx.device.deviceWaitIdle() catch {}; // text resources outlive the frames using them
+    while (!shell.takeCloseRequest() and !rt.stopRequested()) {
+        shell.update();
+        try rt.tick();
+    }
     return 0;
 }

@@ -1,10 +1,11 @@
 //! nurnami demo.
 //!
-//! Root surface: two viewports (animated left half, info text right half).
-//! Children: a looping hardware-decoded video (Vulkan Video → YCbCr sampler → dmabuf,
-//! scaled by the compositor), a solid-color layer (single-pixel buffer, no GPU work)
-//! and a text panel subsurface with its own swapchain. Everything zero-copy with explicit sync, at the
-//! output's fractional scale.
+//! A lib/shell window (title bar, edges): its interface draws an animated left
+//! half and live info on the right (lib/ui). Child layers: a looping
+//! hardware-decoded video (Vulkan Video → YCbCr sampler → dmabuf, scaled by the
+//! compositor), a solid-color layer (single-pixel buffer, no GPU work) and a text
+//! panel subsurface with its own swapchain. Everything zero-copy with explicit
+//! sync, at the output's fractional scale.
 //!
 //!   drag the panel with the left button · Space: raise/lower the solid layer
 //!   H: hide/show the panel · S: toggle panel sync/desync · Escape: quit
@@ -14,27 +15,32 @@ const gpu = rtm.gpu;
 const text = rtm.text;
 const scene = rtm.scene;
 const vk = gpu.vk;
+const lui = @import("ui");
+const M = lui.Modifier;
 const fonts = @import("test_fonts");
 
-/// Shared text resources for one device.
-const Text = struct {
+const Panel = enum { demo };
+const Shell = @import("shell").Shell(Panel);
+
+/// The panel subsurface's own text (it draws into its own swapchain, so it
+/// can't share the interface's frame): glyphs at the panel's scale.
+const PanelText = struct {
     lib: text.Font.Library,
     font: text.Font,
     font_scale: u32 = 120,
     atlas: text.Atlas,
-    quads: rtm.gpu.Quads,
+    quads: gpu.Quads,
     gpa: std.mem.Allocator,
 
-    fn init(t: *Text, gpa: std.mem.Allocator, dev: *rtm.Device) !void {
+    fn init(t: *PanelText, gpa: std.mem.Allocator, dev: *rtm.Device) !void {
         t.lib = text.Font.Library.init();
         t.font = text.Font.init(&t.lib, fonts.inter_regular, 15);
         t.atlas = try text.Atlas.init(gpa);
-        t.quads = try rtm.gpu.Quads.init(&dev.ctx, &dev.heap);
+        t.quads = try gpu.Quads.init(&dev.ctx, &dev.heap);
         t.gpa = gpa;
     }
 
-    fn deinit(t: *Text, dev: *rtm.Device) void {
-        _ = dev;
+    fn deinit(t: *PanelText) void {
         t.quads.deinit();
         t.atlas.deinit();
         t.font.deinit();
@@ -42,128 +48,122 @@ const Text = struct {
     }
 
     /// Glyphs rasterized at device pixels: rebuild the face when the scale changes.
-    fn atScale(t: *Text, scale120: u32) void {
+    fn atScale(t: *PanelText, scale120: u32) void {
         if (t.font_scale == scale120) return;
         t.font.deinit();
         t.font = text.Font.init(&t.lib, fonts.inter_regular, 15 * scale120 / 120);
         t.font_scale = scale120;
     }
 
-    fn line(t: *Target, comptime fmt: []const u8, args: anytype) void {
+    fn line(t: *PanelText, y: *f32, k: f32, comptime fmt: []const u8, args: anytype) void {
         var buf: [256]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
-        const tx = t.text;
-        const r = tx.font.shape(tx.gpa, s) catch return;
-        defer r.deinit(tx.gpa);
-        text.draw.run(&tx.quads, &tx.atlas, &tx.font, r, 12 * t.k, t.y + tx.font.ascent(), t.color) catch return;
-        t.y += tx.font.lineHeight();
+        const r = t.font.shape(t.gpa, s) catch return;
+        defer r.deinit(t.gpa);
+        text.draw.run(&t.quads, &t.atlas, &t.font, r, 12 * k, y.* + t.font.ascent(), .{ 1, 1, 1, 1 }) catch return;
+        y.* += t.font.lineHeight();
     }
-
-    const Target = struct { text: *Text, vt: scene.ViewTarget, k: f32, y: f32, color: [4]f32 };
 };
 
 const App = struct {
     rt: *rtm.Runtime,
-    win: *rtm.Window,
-    solid: *rtm.Layer,
-    panel: *rtm.Layer,
-    text: Text,
+    shell: Shell = undefined,
+    solid: *rtm.Layer = undefined,
+    panel: *rtm.Layer = undefined,
+    text: PanelText = undefined,
     t: f32 = 0,
     quit: bool = false,
-    pointer: [2]f32 = .{ 0, 0 },
+    /// Where the panel is dragged from (pointer, logical).
     drag: ?[2]f32 = null,
     panel_pos: [2]i32 = .{ 60, 80 },
     panel_sync: bool = false,
     frames: u64 = 0,
 
-    // Left viewport: animated fill (a cleared view whose color changes each frame).
-    fn animPrepare(ctx: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {
-        const a: *App = @ptrCast(@alignCast(ctx));
-        a.t += 0.02;
-        const s = 0.5 + 0.5 * @sin(a.t);
-        a.win.root.views.items[0].clear = .{ 0.25 * s, 0.05, 0.3 * (1 - s), 1 };
+    fn panelLabel(_: Panel) []const u8 {
+        return "Demo";
     }
 
-    fn animRender(_: *anyopaque, _: vk.CommandBufferProxy, _: scene.ViewTarget) void {}
+    fn frame(ctx: *anyopaque, u: *lui.Ui) void {
+        const a: *App = @ptrCast(@alignCast(ctx));
+        for (u.keys()) |k| if (!k.repeat) switch (k.keysym) {
+            0xff1b => a.quit = true,
+            ' ' => {
+                if (a.shell.win.root.children.items[a.shell.win.root.children.items.len - 1] == a.solid) a.solid.lower() else a.solid.raise();
+                a.shell.raiseUi();
+            },
+            'h' => a.panel.setVisible(!a.panel.visible),
+            's' => {
+                a.panel_sync = !a.panel_sync;
+                a.panel.setMode(if (a.panel_sync) .sync else .desync);
+            },
+            else => {},
+        };
+    }
 
-    // Right viewport: live info.
-    fn infoRender(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
+    /// Left: an animated fill; right: live info; over the panel, its drag handle.
+    fn content(ctx: *anyopaque, u: *lui.Ui, _: Panel) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         a.frames += 1;
-        a.text.atScale(vt.scale120);
-        const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
-        var t: Text.Target = .{ .text = &a.text, .vt = vt, .k = k, .y = 12 * k, .color = .{ 0.85, 0.9, 1, 1 } };
-        Text.line(&t, "nurnami", .{});
-        Text.line(&t, "frame {d} · scale {d:.2}", .{ a.frames, k });
-        if (a.win.root.presented()) |p| Text.line(&t, "refresh {d:.2} ms", .{@as(f32, @floatFromInt(p.refresh_ns)) / 1e6});
-        Text.line(&t, "devices {d} · outputs {d}", .{ a.rt.devices.len, a.rt.platform.outputCount() });
-        t.color = .{ 0.55, 0.65, 0.75, 1 };
-        Text.line(&t, "drag panel · Space restack · H hide", .{});
-        Text.line(&t, "S sync/desync · Esc quit", .{});
-        a.text.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
+        a.t += 0.02;
+        u.animating = true;
+        const s = 0.5 + 0.5 * @sin(a.t);
+        const row = u.row(M.init().fillMaxSize(), .{});
+        {
+            u.spacer(M.init().weighted(1).fillMaxHeight().background(.{ 0.25 * s, 0.05, 0.3 * (1 - s), 0.35 }));
+            const info = u.column(M.init().weighted(1).fillMaxHeight().background(.{ 0.06, 0.07, 0.1, 0.5 }).padding(.{ .left = 12, .top = 12 + a.shell.topInset() }), .{ .spacing = 2 });
+            defer info.end();
+            const dim: lui.Ui.TextStyle = .{ .color = .{ 0.55, 0.65, 0.75, 1 } };
+            _ = u.text(.{}, "nurnami", .{});
+            u.textf(.{}, .{}, "frame {d} · scale {d:.2}", .{ a.frames, u.scale });
+            if (a.shell.win.root.presented()) |p| u.textf(.{}, .{}, "refresh {d:.2} ms", .{@as(f32, @floatFromInt(p.refresh_ns)) / 1e6});
+            u.textf(.{}, .{}, "devices {d} · outputs {d}", .{ a.rt.devices.len, a.rt.platform.outputCount() });
+            _ = u.text(.{}, "drag panel · Space restack · H hide", dim);
+            _ = u.text(.{}, "S sync/desync · Esc quit", dim);
+        }
+        row.end();
+        if (!a.panel.visible) return;
+        // The panel's drag handle (the interface is above the subsurfaces).
+        const handle = u.box(M.init().floatingOver().offsetBy(@floatFromInt(a.panel_pos[0]), @floatFromInt(a.panel_pos[1])).size(300, 90).hoverable().withCursor(.grab), .{});
+        defer handle.end();
+        const it = handle.interaction;
+        if (it.began) a.drag = u.pointer;
+        if (it.pressed) if (a.drag) |d| if (u.pointer) |p| {
+            a.panel_pos[0] += @intFromFloat(p[0] - d[0]);
+            a.panel_pos[1] += @intFromFloat(p[1] - d[1]);
+            a.drag = .{ d[0] + @trunc(p[0] - d[0]), d[1] + @trunc(p[1] - d[1]) };
+            a.panel.move(a.panel_pos[0], a.panel_pos[1]);
+        };
+        if (!it.pressed) a.drag = null;
     }
 
     fn panelRender(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
         const a: *App = @ptrCast(@alignCast(ctx));
         a.text.atScale(vt.scale120);
         const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
-        var t: Text.Target = .{ .text = &a.text, .vt = vt, .k = k, .y = 10 * k, .color = .{ 1, 1, 1, 1 } };
-        Text.line(&t, "subsurface panel", .{});
-        Text.line(&t, "mode {s}", .{if (a.panel_sync) "sync" else "desync"});
-        Text.line(&t, "pointer {d:.0}, {d:.0}", .{ a.pointer[0], a.pointer[1] });
+        var y = 10 * k;
+        a.text.line(&y, k, "subsurface panel", .{});
+        a.text.line(&y, k, "mode {s}", .{if (a.panel_sync) "sync" else "desync"});
+        a.text.line(&y, k, "at {d}, {d}", .{ a.panel_pos[0], a.panel_pos[1] });
         a.text.quads.draw(cmd, vt.rec, vt.area) catch |e| std.log.err("text draw: {t}", .{e});
     }
-
-    fn input(ctx: *anyopaque, e: scene.Event) void {
-        const a: *App = @ptrCast(@alignCast(ctx));
-        switch (e) {
-            .key => |k| if (k.pressed) switch (k.keysym) {
-                0xff1b => a.quit = true,
-                ' ' => if (a.win.root.children.items[a.win.root.children.items.len - 1] == a.solid) a.solid.lower() else a.solid.raise(),
-                'h' => a.panel.setVisible(!a.panel.visible),
-                's' => {
-                    a.panel_sync = !a.panel_sync;
-                    a.panel.setMode(if (a.panel_sync) .sync else .desync);
-                },
-                else => {},
-            },
-            else => {},
-        }
-    }
-
-    fn panelInput(ctx: *anyopaque, e: scene.Event) void {
-        const a: *App = @ptrCast(@alignCast(ctx));
-        switch (e) {
-            .pointer_motion => |m| {
-                a.pointer = .{ m.x, m.y };
-                if (a.drag) |d| {
-                    const k = @as(f32, @floatFromInt(a.panel.scale120)) / 120.0;
-                    a.panel_pos[0] += @intFromFloat((m.x - d[0]) / k);
-                    a.panel_pos[1] += @intFromFloat((m.y - d[1]) / k);
-                    a.panel.move(a.panel_pos[0], a.panel_pos[1]);
-                }
-            },
-            .pointer_button => |b| if (b.button == 272) {
-                a.drag = if (b.pressed) a.pointer else null;
-            },
-            .pointer_leave => a.drag = null,
-            else => input(ctx, e),
-        }
-    }
 };
+
+fn noFrame(_: *anyopaque, _: *lui.Ui) void {}
+fn noContent(_: *anyopaque, _: *lui.Ui, _: Panel) void {}
 
 /// `nurnami <file>`: play a media file (audio master, frame-queue video) and print
 /// playback statistics on exit (close the window, or SIGINT).
 fn play(rt: *rtm.Runtime, path: []const u8) !void {
-    // The layout outlives the layers bound to it: created first, freed last.
-    const layout = rtm.flex.Node.init(.{ .justify = .center, .align_items = .center });
-    defer layout.deinit();
-    const win = try rtm.Window.create(rt, "nurnami", .{ .width = 1280, .height = 720, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
-    defer win.destroy();
-    win.root.layout = layout;
-    const p = try rtm.Player.create(rt, win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = layout });
+    var shell: Shell = undefined;
+    try shell.init(rt, .demo, .{ .title = "nurnami", .mode = .single, .size = .{ 1280, 720 }, .background = .{ 0, 0, 0, 1 }, .font = fonts.inter_regular, .host = .{ .ctx = &shell, .frame = noFrame, .label = App.panelLabel, .content = noContent } });
+    defer shell.deinit();
+    const p = try rtm.Player.create(rt, shell.win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = try shell.cell(.demo, 0) });
+    shell.raiseUi();
     const t0 = rtm.sys.time.monotonicNs();
-    while (!win.shouldClose() and !p.finished() and !rt.stopRequested()) try rt.tick();
+    while (!shell.takeCloseRequest() and !p.finished() and !rt.stopRequested()) {
+        shell.update();
+        try rt.tick();
+    }
     const secs = @as(f64, @floatFromInt(rtm.sys.time.monotonicNs() - t0)) / 1e9;
     const v = p.view;
     const st = v.syncStats();
@@ -193,24 +193,25 @@ pub fn main(init: std.process.Init) !void {
     };
     const args = rtm.sys.cli.parse(Args, try init.minimal.args.toSlice(init.arena.allocator())) orelse std.process.exit(rtm.sys.cli.exitCode());
     if (args.file) |f| return play(rt, f);
-    const dev = rt.preferredDevice();
 
-    var app: App = undefined;
-    app = .{ .rt = rt, .win = undefined, .solid = undefined, .panel = undefined, .text = undefined };
-    try app.text.init(gpa, dev);
-    defer app.text.deinit(dev);
+    var app: App = .{ .rt = rt };
+    try app.shell.init(rt, .demo, .{ .title = "nurnami", .mode = .single, .size = .{ 960, 540 }, .background = .{ 0, 0, 0, 1 }, .font = fonts.inter_regular, .host = .{ .ctx = &app, .frame = App.frame, .label = App.panelLabel, .content = App.content } });
+    // The panel's text outlives the frames using it: freed after the shell
+    // (whose deinit destroys the window and waits for the GPU).
+    try app.text.init(gpa, app.shell.dev);
+    defer app.text.deinit();
+    defer app.shell.deinit();
+    const root = app.shell.win.root;
 
-    app.win = try rtm.Window.create(rt, "nurnami", .{ .width = 960, .height = 540, .content = .{ .views = .{ .background = .{ 0, 0, 0, 1 } } }, .device = dev });
-    defer app.win.destroy();
-    const root = app.win.root;
-    _ = try root.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 480, .h = 540 }, .handler = .{ .ctx = &app, .prepare = App.animPrepare, .render = App.animRender, .input = App.input }, .clear = .{ 0, 0, 0, 1 } });
-    _ = try root.addView(.{ .rect = .{ .x = 480, .y = 0, .w = 480, .h = 540 }, .handler = .{ .ctx = &app, .render = App.infoRender, .input = App.input }, .clear = .{ 0.06, 0.07, 0.1, 1 } });
-
-    // Owned by its layer: destroyed with the window.
+    // Owned by their layers: destroyed with the window.
     _ = try rtm.Video.open(rt, root, @import("test_media").h264, true, .{ .x = 40, .y = 220, .width = 400, .height = 225 });
     app.solid = try root.addChild(.{ .x = 380, .y = 300, .width = 200, .height = 120, .content = .{ .solid = .{ 0.9, 0.6, 0.1, 1 } } });
     app.panel = try root.addChild(.{ .x = app.panel_pos[0], .y = app.panel_pos[1], .width = 300, .height = 90, .content = .{ .views = .{ .background = .{ 0.04, 0.05, 0.08, 0.92 } } } });
-    _ = try app.panel.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 90 }, .handler = .{ .ctx = &app, .render = App.panelRender, .input = App.panelInput } });
+    _ = try app.panel.addView(.{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 90 }, .handler = .{ .ctx = &app, .render = App.panelRender } });
+    app.shell.raiseUi();
 
-    while (!app.win.shouldClose() and !app.quit and !rt.stopRequested()) try rt.tick();
+    while (!app.shell.takeCloseRequest() and !app.quit and !rt.stopRequested()) {
+        app.shell.update();
+        try rt.tick();
+    }
 }
