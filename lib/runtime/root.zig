@@ -258,6 +258,13 @@ pub const Runtime = struct {
         for (rt.seats.items) |*s| {
             s.input.tick(now);
             rt.routeSeat(s);
+            // Views change their cursor without the pointer moving (auto-hide):
+            // re-apply the hovered view's cursor every tick (no-op when unchanged).
+            if (s.pointer) |l| {
+                const r = l.routerFor(s.input);
+                const shape: scene.Cursor = if (r.hover) |h| if (h < l.views.items.len) l.views.items[h].cursor else .default else .default;
+                s.input.setCursor(rt.display.globals.wp_cursor_shape_manager_v1, cursorShape(shape));
+            }
             if (s.input.nextRepeat()) |t| rt.loop.wakeAt(t);
         }
     }
@@ -310,8 +317,9 @@ pub const Runtime = struct {
         return null;
     }
 
-    fn cursorShape(cu: scene.Cursor) u32 {
+    fn cursorShape(cu: scene.Cursor) ?u32 {
         return switch (cu) {
+            .hidden => null,
             .default => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
             .pointer => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
             .text => c.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,

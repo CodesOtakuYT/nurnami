@@ -1,0 +1,466 @@
+//! nurnami-play's state and every command it understands. Input (keys, mouse, the
+//! controls, drops) is turned into an `Action`; `act` is the one place actions
+//! change state, and each tells the user what it did (a toast).
+//!
+//! Layers: the window root is black; the video (runtime.Player) is letterboxed in
+//! it; on top, one transparent full-window views layer draws the controls, menus,
+//! toasts, title and subtitles (Ui) and the debug panel (Debug).
+const App = @This();
+const std = @import("std");
+const rtm = @import("runtime");
+const gpu = rtm.gpu;
+const text = rtm.text;
+const scene = rtm.scene;
+const flex = rtm.flex;
+const sys = rtm.sys;
+const media = rtm.media;
+const vk = gpu.vk;
+const fonts = @import("test_fonts");
+const icons = @import("icons");
+const Ui = @import("Ui.zig");
+const Debug = @import("Debug.zig");
+const Resume = @import("Resume.zig");
+const log = std.log.scoped(.play);
+
+pub const speeds = [_]f32{ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3, 4 };
+
+pub const SubChoice = union(enum) {
+    off,
+    /// A subtitle stream of the file (container index).
+    stream: u32,
+    /// An external file.
+    file: [:0]const u8,
+};
+
+pub const Menu = enum { speed, audio, subtitles };
+
+pub const Action = union(enum) {
+    toggle_pause,
+    /// Seconds; `scrub` for held keys (keyframe landings, coalesced).
+    seek_by: struct { s: f32, scrub: bool = false },
+    /// Fraction of the duration; `scrub` while dragging (keyframe landings).
+    seek_to: struct { frac: f32, scrub: bool = false },
+    /// ±1 frame (pauses first).
+    frame_step: i8,
+    volume_by: f32,
+    set_volume: f32,
+    toggle_mute,
+    toggle_fullscreen,
+    exit_fullscreen,
+    /// Steps through `speeds`.
+    speed_step: i8,
+    set_speed: f32,
+    cycle_audio,
+    set_audio: u32,
+    cycle_subs,
+    set_subs: SubChoice,
+    next,
+    prev,
+    /// Play playlist entry `i`.
+    play_index: usize,
+    screenshot,
+    toggle_menu: Menu,
+    close_menu,
+    debug_page,
+    quit,
+};
+
+rt: *rtm.Runtime,
+io: std.Io,
+/// Screenshots go to $HOME/Pictures/nurnami.
+home: []const u8,
+dev: *rtm.Device,
+win: *rtm.Window,
+player: *rtm.Player,
+osd: *rtm.Layer,
+/// Owned paths, in order; `index` is playing.
+playlist: std.ArrayList([:0]u8) = .empty,
+index: usize = 0,
+resume_store: Resume,
+
+// text
+lib: text.Font.Library,
+font: text.Font,
+font_big: text.Font,
+icon_font: text.Font,
+font_scale: u32 = 0,
+atlas: text.Atlas,
+quads: gpu.Quads,
+dbg_quads: gpu.Quads,
+
+// debug overlay
+page: Debug.Page = .hidden,
+dbg: Debug = .{},
+n_dbg: flex.Node = undefined,
+dbg_content_h: f32 = 200,
+
+// state
+volume: f32 = 1,
+muted: bool = false,
+fullscreen: bool = false,
+subs: ?*media.Subtitles = null,
+sub_choice: SubChoice = .off,
+/// External subtitle file given on the command line (applies to the first file).
+sub_file: ?[:0]const u8 = null,
+/// A dropped subtitle file's path (owned; `sub_choice.file` may point at it).
+dropped_sub: ?[:0]u8 = null,
+menu: ?Menu = null,
+toast: struct { buf: [96]u8 = undefined, len: usize = 0, until: i64 = 0 } = .{},
+ui: Ui = .{},
+quit: bool = false,
+
+// layout (owned; freed after the layers)
+win_layout: flex.Node = undefined,
+osd_layout: flex.Node = undefined,
+
+pub const Options = struct {
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    files: []const [:0]const u8,
+    debug: bool,
+    subtitles: ?[:0]const u8,
+    speed: f32,
+};
+
+/// In place: views and players point back at `a`.
+pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
+    const gpa = rt.gpa;
+    const dev = rt.preferredDevice();
+    a.* = .{
+        .rt = rt,
+        .io = o.io,
+        .home = o.env.get("HOME") orelse return error.NoHome,
+        .dev = dev,
+        .win = undefined,
+        .player = undefined,
+        .osd = undefined,
+        .resume_store = try Resume.load(gpa, o.io, o.env),
+        .lib = text.Font.Library.init(),
+        .font = undefined,
+        .font_big = undefined,
+        .icon_font = undefined,
+        .atlas = try text.Atlas.init(gpa),
+        .quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
+        .dbg_quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
+        .sub_file = o.subtitles,
+        .page = if (o.debug) .playback else .hidden,
+    };
+    a.setFontScale(120);
+    for (o.files) |f| try a.playlist.append(gpa, try gpa.dupeSentinel(u8, f, 0));
+
+    a.win_layout = flex.Node.init(.{ .justify = .center, .align_items = .center });
+    a.osd_layout = flex.Node.init(.{});
+    a.win = try rtm.Window.create(rt, "nurnami-play", .{ .width = 1280, .height = 720, .content = .{ .solid = .{ 0, 0, 0, 1 } } });
+    a.win.root.layout = a.win_layout;
+    const osd_node = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
+    a.win_layout.add(osd_node);
+    a.osd = try a.win.root.addChild(.{ .width = 1280, .height = 720, .node = osd_node, .content = .{ .views = .{ .background = .{ 0, 0, 0, 0 } } } });
+    try a.setupViews();
+    a.player = try a.openPlayer(a.playlist.items[0]);
+    try a.setSpeed(o.speed);
+}
+
+pub fn deinit(a: *App) void {
+    const gpa = a.rt.gpa;
+    a.rememberPosition();
+    a.resume_store.save() catch |e| log.err("saving resume positions: {t}", .{e});
+    a.resume_store.deinit();
+    if (a.subs) |s| s.close();
+    if (a.dropped_sub) |d| gpa.free(d);
+    a.win.destroy(); // the player and the OSD live in its tree
+    a.dev.ctx.device.deviceWaitIdle() catch {}; // text resources outlive the frames using them
+    a.win_layout.deinit();
+    a.osd_layout.deinit();
+    a.quads.deinit();
+    a.dbg_quads.deinit();
+    a.atlas.deinit();
+    a.font.deinit();
+    a.font_big.deinit();
+    a.icon_font.deinit();
+    a.lib.deinit();
+    for (a.playlist.items) |p| gpa.free(p);
+    a.playlist.deinit(gpa);
+}
+
+pub fn setFontScale(a: *App, scale120: u32) void {
+    if (a.font_scale == scale120) return;
+    if (a.font_scale != 0) {
+        a.font.deinit();
+        a.font_big.deinit();
+        a.icon_font.deinit();
+    }
+    a.font = text.Font.init(&a.lib, fonts.inter_regular, 15 * scale120 / 120);
+    a.font_big = text.Font.init(&a.lib, fonts.inter_regular, 26 * scale120 / 120);
+    a.icon_font = text.Font.init(&a.lib, icons.font, 20 * scale120 / 120);
+    a.font_scale = scale120;
+}
+
+fn setupViews(a: *App) !void {
+    const fill = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
+    a.osd_layout.add(fill);
+    a.n_dbg = flex.Node.init(dbgStyle(a.dbg_content_h));
+    a.osd_layout.add(a.n_dbg);
+    a.osd.layout = a.osd_layout;
+    _ = try a.osd.addView(.{ .node = fill, .handler = .{ .ctx = a, .prepare = Ui.prepare, .render = Ui.render, .input = Ui.input } });
+    _ = try a.osd.addView(.{ .node = a.n_dbg, .handler = .{ .ctx = a, .render = Debug.render }, .clear = .{ 0.11, 0.115, 0.13, 0.94 } });
+}
+
+pub const v_ui = 0;
+pub const v_debug = 1;
+
+fn dbgStyle(h: f32) flex.Style {
+    return .{ .absolute = true, .inset = .{ .left = 8, .top = 8 }, .width = .{ .points = Debug.panel_width }, .max_width = .{ .percent = 100 }, .height = .{ .points = h }, .max_height = .{ .percent = 100 } };
+}
+
+fn openPlayer(a: *App, path: [:0]const u8) !*rtm.Player {
+    const p = try rtm.Player.create(a.rt, a.win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = a.win_layout });
+    a.osd.raise(); // controls stay above the new video
+    p.setVolume(if (a.muted) 0 else a.volume);
+    const title = try std.fmt.allocPrintSentinel(a.rt.gpa, "{s} — nurnami-play", .{std.fs.path.basename(path)}, 0);
+    defer a.rt.gpa.free(title);
+    a.win.wl_window.setTitle(title);
+    // Resume where this file was left (unless near its start or end).
+    if (a.resume_store.get(path)) |at| {
+        p.seek(at, .exact) catch |e| log.err("resume: {t}", .{e});
+        a.say("Resumed at {f}", .{Ui.Time{ .ns = at }});
+    }
+    // Subtitles: the command-line file for the first entry, else the default stream.
+    a.closeSubs();
+    if (a.sub_file) |f| {
+        a.sub_file = null;
+        a.openSubs(p, .{ .file = f });
+    } else {
+        var buf: [16]media.tracks.Track = undefined;
+        for (p.tracks.of(.subtitle, &buf)) |t| if (t.default) {
+            a.openSubs(p, .{ .stream = t.index });
+            break;
+        };
+    }
+    return p;
+}
+
+fn closeSubs(a: *App) void {
+    if (a.subs) |s| s.close();
+    a.subs = null;
+    a.sub_choice = .off;
+}
+
+fn openSubs(a: *App, p: *rtm.Player, choice: SubChoice) void {
+    a.closeSubs();
+    const s = switch (choice) {
+        .off => return,
+        .stream => |i| media.Subtitles.open(a.rt.gpa, p.path, i),
+        .file => |f| media.Subtitles.open(a.rt.gpa, f, null),
+    } catch |e| {
+        a.say("Subtitles unavailable ({t})", .{e});
+        return;
+    };
+    a.subs = s;
+    a.sub_choice = choice;
+}
+
+fn rememberPosition(a: *App) void {
+    const p = a.player;
+    a.resume_store.put(p.path, p.position(), p.duration()) catch {};
+}
+
+/// Switch the playlist to entry `i`.
+fn play(a: *App, i: usize) !void {
+    if (i >= a.playlist.items.len) return;
+    a.rememberPosition();
+    const speed = a.player.speed;
+    a.player.destroy();
+    a.index = i;
+    a.player = try a.openPlayer(a.playlist.items[i]);
+    try a.player.setSpeed(speed);
+    a.menu = null;
+}
+
+/// Files dropped on the window: added to the playlist; the first plays now.
+fn takeDrops(a: *App) !void {
+    const drops = try a.win.takeDrops();
+    defer a.rt.gpa.free(drops);
+    if (drops.len == 0) return;
+    // Subtitle files dropped alone apply to what's playing.
+    if (drops.len == 1 and isSubtitleFile(drops[0])) {
+        a.openSubs(a.player, .{ .file = drops[0] });
+        if (a.dropped_sub) |old| a.rt.gpa.free(old);
+        a.dropped_sub = drops[0];
+        if (a.subs != null) a.say("Subtitles: {s}", .{std.fs.path.basename(drops[0])});
+        return;
+    }
+    const first = a.playlist.items.len;
+    for (drops) |d| try a.playlist.append(a.rt.gpa, d);
+    try a.play(first);
+    a.say("Added {d} file{s}", .{ drops.len, if (drops.len == 1) "" else "s" });
+}
+
+fn isSubtitleFile(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".srt", ".ass", ".ssa", ".vtt" }) |e| if (std.ascii.eqlIgnoreCase(ext, e)) return true;
+    return false;
+}
+
+/// A short message on screen.
+pub fn say(a: *App, comptime f: []const u8, args: anytype) void {
+    const s = std.fmt.bufPrint(&a.toast.buf, f, args) catch a.toast.buf[0..0];
+    a.toast.len = s.len;
+    a.toast.until = sys.time.monotonicNs() + 1500 * std.time.ns_per_ms;
+}
+
+fn setSpeed(a: *App, s: f32) !void {
+    try a.player.setSpeed(s);
+    a.say("Speed {d}×", .{a.player.speed});
+}
+
+fn applyVolume(a: *App) void {
+    a.player.setVolume(if (a.muted) 0 else a.volume);
+}
+
+/// The one place commands change state.
+pub fn act(a: *App, action: Action) void {
+    a.actOrFail(action) catch |e| a.say("Failed: {t}", .{e});
+    a.ui.poke();
+}
+
+fn actOrFail(a: *App, action: Action) !void {
+    const p = a.player;
+    switch (action) {
+        .toggle_pause => {
+            if (p.finished()) {
+                try p.seek(0, .exact); // play again from the start
+                return a.say("Playing", .{});
+            }
+            p.setPaused(!p.paused());
+            a.say("{s}", .{if (p.paused()) "Paused" else "Playing"});
+        },
+        .seek_by => |s| {
+            try p.seek(p.position() + @as(i64, @intFromFloat(s.s * std.time.ns_per_s)), if (s.scrub) .scrub else .auto);
+            if (!s.scrub) a.say("{s}{d} s", .{ if (s.s > 0) "+" else "", s.s });
+        },
+        .seek_to => |t| try p.seek(@intFromFloat(std.math.clamp(t.frac, 0, 1) * @as(f32, @floatFromInt(p.duration()))), if (t.scrub) .scrub else .exact),
+        .frame_step => |d| {
+            p.setPaused(true);
+            const frame: i64 = if (p.view.queue.fps_ns > 0) p.view.queue.fps_ns else std.time.ns_per_s / 30;
+            try p.seek(p.position() + d * frame, .exact);
+            a.say("Frame {s}", .{if (d > 0) "→" else "←"});
+        },
+        .volume_by => |d| {
+            a.volume = std.math.clamp(a.volume + d, 0, 2);
+            a.muted = false;
+            a.applyVolume();
+            a.say("Volume {d}%", .{@as(u32, @intFromFloat(@round(a.volume * 100)))});
+        },
+        .set_volume => |v| {
+            a.volume = std.math.clamp(v, 0, 2);
+            a.muted = false;
+            a.applyVolume();
+        },
+        .toggle_mute => {
+            a.muted = !a.muted;
+            a.applyVolume();
+            a.say("{s}", .{if (a.muted) "Muted" else "Unmuted"});
+        },
+        .toggle_fullscreen => {
+            a.fullscreen = !a.fullscreen;
+            a.win.wl_window.setFullscreen(a.fullscreen);
+        },
+        .exit_fullscreen => if (a.menu != null) {
+            a.menu = null;
+        } else if (a.fullscreen) {
+            a.fullscreen = false;
+            a.win.wl_window.setFullscreen(false);
+        },
+        .speed_step => |d| {
+            const cur = std.mem.indexOfScalar(f32, &speeds, p.speed) orelse 3;
+            const next: usize = @intCast(std.math.clamp(@as(i64, @intCast(cur)) + d, 0, speeds.len - 1));
+            try a.setSpeed(speeds[next]);
+        },
+        .set_speed => |s| try a.setSpeed(s),
+        .cycle_audio => {
+            var buf: [32]media.tracks.Track = undefined;
+            const list = p.tracks.of(.audio, &buf);
+            if (list.len < 2) return a.say("No other audio track", .{});
+            const cur = p.audioTrack() orelse list[0].index;
+            const i = for (list, 0..) |t, i| {
+                if (t.index == cur) break i;
+            } else 0;
+            try a.actOrFail(.{ .set_audio = list[(i + 1) % list.len].index });
+        },
+        .set_audio => |i| {
+            try p.setAudioTrack(i);
+            var buf: [32]media.tracks.Track = undefined;
+            for (p.tracks.of(.audio, &buf)) |t| if (t.index == i) a.say("Audio: {f}", .{Ui.TrackName{ .t = t }});
+        },
+        .cycle_subs => {
+            var buf: [32]media.tracks.Track = undefined;
+            const list = p.tracks.of(.subtitle, &buf);
+            const next: SubChoice = switch (a.sub_choice) {
+                .off => if (list.len > 0) .{ .stream = list[0].index } else return a.say("No subtitles", .{}),
+                .stream => |cur| blk: {
+                    for (list, 0..) |t, i| if (t.index == cur and i + 1 < list.len) break :blk .{ .stream = list[i + 1].index };
+                    break :blk .off;
+                },
+                .file => .off,
+            };
+            try a.actOrFail(.{ .set_subs = next });
+        },
+        .set_subs => |choice| {
+            a.openSubs(p, choice);
+            switch (a.sub_choice) {
+                .off => a.say("Subtitles off", .{}),
+                .file => |f| a.say("Subtitles: {s}", .{std.fs.path.basename(f)}),
+                .stream => |i| {
+                    var buf: [32]media.tracks.Track = undefined;
+                    for (p.tracks.of(.subtitle, &buf)) |t| if (t.index == i) a.say("Subtitles: {f}", .{Ui.TrackName{ .t = t }});
+                },
+            }
+        },
+        .next => if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1) else a.say("Last in playlist", .{}),
+        .prev => if (a.index > 0) try a.play(a.index - 1) else try p.seek(0, .exact),
+        .play_index => |i| try a.play(i),
+        .screenshot => try a.screenshot(),
+        .toggle_menu => |m| a.menu = if (a.menu == m) null else m,
+        .close_menu => a.menu = null,
+        .debug_page => a.page = switch (a.page) {
+            .hidden => .playback,
+            .playback => .gpu,
+            .gpu => .shaders,
+            .shaders => .hidden,
+        },
+        .quit => a.quit = true,
+    }
+}
+
+/// The frame on screen → ~/Pictures/nurnami/<file>-<m>m<ss>s.png (lossless; 16-bit
+/// for deep sources).
+fn screenshot(a: *App) !void {
+    const gpa = a.rt.gpa;
+    const px = try a.player.view.capture(gpa) orelse return a.say("No frame yet", .{});
+    defer gpa.free(px.data);
+    const png = try media.still.encode(gpa, px, .png);
+    defer gpa.free(png);
+    const dir = try std.fs.path.join(gpa, &.{ a.home, "Pictures", "nurnami" });
+    defer gpa.free(dir);
+    const io = a.io;
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    const secs: u64 = @intCast(@max(0, @divTrunc(a.player.position(), std.time.ns_per_s)));
+    const stem = std.fs.path.stem(a.player.path);
+    const path = try std.fmt.allocPrint(gpa, "{s}/{s}-{d}m{d:0>2}s.png", .{ dir, stem, secs / 60, secs % 60 });
+    defer gpa.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
+    a.say("Saved {s}", .{std.fs.path.basename(path)});
+}
+
+/// Per frame, before the runtime ticks: playlist advance, drops, overlay sizing.
+pub fn update(a: *App) !void {
+    try a.takeDrops();
+    if (a.player.finished()) {
+        if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1);
+    }
+    a.ui.update(a);
+    const views = a.osd.views.items;
+    views[v_debug].visible = a.page != .hidden;
+    a.n_dbg.setStyle(dbgStyle(a.dbg_content_h));
+    if (a.page != .hidden) a.dbg.sample(a.player);
+}

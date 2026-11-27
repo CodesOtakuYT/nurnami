@@ -226,3 +226,43 @@ fn destroyFn(ctx: *anyopaque) void {
     gpa.destroy(v);
     s.detach(v);
 }
+
+/// The frame this view last drew, read back from the GPU (blocks until the copy is
+/// done, ~1 ms). Pixels are the decoded slot: source-encoded RGB, 8- or 16-bit per
+/// channel as decoded. Null before the first frame. Caller frees `data`.
+pub fn capture(v: *Video, gpa: std.mem.Allocator) !?media.still.Pixels {
+    if (v.last_drawn == null) return null;
+    const s = v.stream;
+    const dev = s.device;
+    const ctx = &dev.ctx;
+    const img = s.source.pool[v.planned.ids[0]].image;
+    const depth: u8 = if (img.format == .r16g16b16a16_unorm) 16 else 8;
+    const size = @as(u64, img.extent.width) * img.extent.height * 4 * (depth / 8);
+    const buf_id = try ctx.resources.createBuffer(ctx, "video: capture readback", size);
+    defer ctx.resources.destroy(ctx, .buffer, buf_id);
+    const buf = ctx.resources.get(.buffer, buf_id);
+    // The slot is held by this view (shown frame), so it can't be recycled under us;
+    // the copy is ordered after the decode's write by the same queue + barrier.
+    const cmd = try dev.rec.begin(ctx);
+    gpu.barrier(cmd, gpu.Scope.compute_write, .{ .stage = .{ .copy = true }, .access = .{ .transfer_read = true } });
+    const b, const off = gpu.Arena.bufferOf(buf.range_);
+    cmd.copyImageToBuffer(img.handle, gpu.Image.layout, b, &.{.{
+        .buffer_offset = off,
+        .buffer_row_length = 0,
+        .buffer_image_height = 0,
+        .image_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 },
+        .image_offset = .{ .x = 0, .y = 0, .z = 0 },
+        .image_extent = .{ .width = img.extent.width, .height = img.extent.height, .depth = 1 },
+    }});
+    try dev.rec.wait(ctx, try dev.rec.submit(ctx, &.{}, &.{}));
+    const data = try gpa.dupe(u8, buf.mapped[0..size]);
+    // Opaque: alpha of a decoded frame is meaningless.
+    if (depth == 8) {
+        var i: usize = 3;
+        while (i < data.len) : (i += 4) data[i] = 255;
+    } else {
+        var i: usize = 6;
+        while (i < data.len) : (i += 8) std.mem.writeInt(u16, data[i..][0..2], 0xffff, .little);
+    }
+    return .{ .width = img.extent.width, .height = img.extent.height, .depth = depth, .data = data };
+}

@@ -93,18 +93,28 @@ pub fn freePaths(gpa: std.mem.Allocator, paths: [][:0]u8) void {
 }
 
 /// Show cursor `shape` (WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_*) on the surface the pointer
-/// is over. Cheap when unchanged.
-pub fn setCursor(self: *Input, mgr: *c.struct_wp_cursor_shape_manager_v1, shape: u32) void {
+/// is over, or none (null). Cheap when unchanged.
+pub fn setCursor(self: *Input, mgr: *c.struct_wp_cursor_shape_manager_v1, shape: ?u32) void {
     const p = self.pointer orelse return;
-    if (self.pointer_surface == null or shape == self.cursor_shape) return;
+    const want = shape orelse hidden_cursor;
+    if (self.pointer_surface == null or want == self.cursor_shape) return;
+    if (shape == null) {
+        c.wl_pointer_set_cursor(p, self.pointer_serial, null, 0, 0);
+        self.cursor_shape = hidden_cursor;
+        return;
+    }
+    const shape_v = shape.?;
     const dev = self.cursor_device orelse blk: {
         const d = c.wp_cursor_shape_manager_v1_get_pointer(mgr, p).?;
         self.cursor_device = d;
         break :blk d;
     };
-    c.wp_cursor_shape_device_v1_set_shape(dev, self.pointer_serial, shape);
-    self.cursor_shape = shape;
+    c.wp_cursor_shape_device_v1_set_shape(dev, self.pointer_serial, shape_v);
+    self.cursor_shape = shape_v;
 }
+
+/// `cursor_shape` value meaning "no cursor" (not a protocol shape).
+const hidden_cursor = std.math.maxInt(u32);
 
 /// Queue repeat events that are due. Call before `drain`.
 pub fn tick(self: *Input, now: i64) void {

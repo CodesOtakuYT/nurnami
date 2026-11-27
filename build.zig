@@ -225,7 +225,7 @@ pub fn build(b: *std.Build) void {
     const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8 };
     const exes = [_]Exe{
         .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"} },
-        .{ .name = "nurnami-play", .path = "app/player.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{"runtime"} },
+        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{"runtime"} },
         .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"} },
         .{ .name = "nurnami-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text", "sys" } },
         .{ .name = "nurnami-ctl", .path = "tools/ctl/main.zig", .step = "ctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats", "sys" } },
@@ -257,10 +257,12 @@ pub fn build(b: *std.Build) void {
         run.addPassthruArgs();
         b.step(e.step, e.desc).dependOn(&run.step);
         // The harness is part of the test suite, not an optional extra.
-        if (std.mem.eql(u8, e.step, "harness")) {
+        if (std.mem.eql(u8, e.step, "harness"))
             exe.root_module.addImport("spirv", shaderModule(b, "tools/harness/shaders", &.{ "textured.vert", "textured.frag", "diff.comp" }, optimize));
-            const ut = b.addTest(.{ .name = "harness-unit", .root_module = exe.root_module });
-            test_step.dependOn(&b.addRunArtifact(ut).step);
+        // Every program's own unit tests (pure logic: keymaps, parsers, stores).
+        const ut = b.addTest(.{ .name = b.fmt("{s}-unit", .{e.name}), .root_module = exe.root_module });
+        test_step.dependOn(&b.addRunArtifact(ut).step);
+        if (std.mem.eql(u8, e.step, "harness")) {
             const t = b.addRunArtifact(exe);
             t.setCwd(b.path("."));
             test_step.dependOn(&t.step);
