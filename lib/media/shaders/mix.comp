@@ -15,9 +15,18 @@ layout(push_constant, scalar) uniform Push { uvec2 size; uint a; uint b; uint ds
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(id, p.size))) return;
-    vec3 c = to_linear(texelFetch(frames[p.a], ivec2(id), 0).rgb, p.tf, p.lmin, p.lmax) * p.wa;
-    if (p.wb > 0.0) c += to_linear(texelFetch(frames[p.b], ivec2(id), 0).rgb, p.tf, p.lmin, p.lmax) * p.wb;
+    // Frames carry coverage in alpha (decoded: 1; a project canvas: 0 around the
+    // picture and in gaps): the output is premultiplied, so lower layers show
+    // through where nothing plays.
+    vec4 fa = texelFetch(frames[p.a], ivec2(id), 0);
+    vec3 c = to_linear(fa.rgb, p.tf, p.lmin, p.lmax) * fa.a * p.wa;
+    float alpha = fa.a * p.wa;
+    if (p.wb > 0.0) {
+        vec4 fb = texelFetch(frames[p.b], ivec2(id), 0);
+        c += to_linear(fb.rgb, p.tf, p.lmin, p.lmax) * fb.a * p.wb;
+        alpha += fb.a * p.wb;
+    }
     if (p.channel == 4u) c = vec3(dot(c, p.luma));
     else if (p.channel != 0u) c = vec3(c[p.channel - 1u]);
-    imageStore(images[p.dst], ivec2(id), vec4(c, 1.0));
+    imageStore(images[p.dst], ivec2(id), vec4(c, alpha));
 }

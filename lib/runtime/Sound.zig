@@ -10,15 +10,20 @@ const media = @import("media");
 const audio = @import("audio");
 
 rt: *rt_mod.Runtime,
-adec: *media.AudioDecoder,
+/// One file's decoder (null for a project's mix).
+adec: ?*media.AudioDecoder,
 /// Heap-allocated: PipeWire listeners hold their address.
 outs: std.ArrayList(*Out) = .empty,
 /// The decoded chunk being distributed (valid until the next decode) and its media
 /// time; every output takes all of it before the next chunk is decoded.
 chunk: []const f32 = &.{},
 chunk_pts: i64 = 0,
-/// The edit list's audio in timeline time (spans, trims, silence in gaps, loops).
-play: media.AudioPlayback,
+/// What's heard, in timeline time: one file's edit list (spans, trims, silence
+/// in gaps, loops), or a project's audio tracks mixed (owned).
+src: union(enum) {
+    file: media.AudioPlayback,
+    mix: *media.AudioMix,
+},
 done: bool = false,
 /// Playback speed; ≠ 1 routes decoded audio through `tempo` (pitch kept). Media
 /// time per output frame is `speed / rate`; anchors carry it.
@@ -103,8 +108,8 @@ pub fn open(rt: *rt_mod.Runtime, path: []const u8, looping: bool, list: media.Ed
     errdefer adec.close();
     const s = try rt.gpa.create(Sound);
     errdefer rt.gpa.destroy(s);
-    s.* = .{ .rt = rt, .adec = adec, .play = try media.AudioPlayback.init(rt.gpa, adec, list, looping) };
-    errdefer s.play.deinit();
+    s.* = .{ .rt = rt, .adec = adec, .src = .{ .file = try media.AudioPlayback.init(rt.gpa, adec, list, looping) } };
+    errdefer s.src.file.deinit();
     _ = try s.addOutput(first, false);
     return s;
 }
@@ -116,9 +121,40 @@ pub fn close(s: *Sound) void {
     }
     s.outs.deinit(s.rt.gpa);
     if (s.tempo) |t| t.deinit();
-    s.play.deinit();
-    s.adec.close();
+    switch (s.src) {
+        .file => |*f| f.deinit(),
+        .mix => |m| {
+            m.deinit();
+            s.rt.gpa.destroy(m);
+        },
+    }
+    if (s.adec) |a| a.close();
     s.rt.gpa.destroy(s);
+}
+
+/// A project's audio: `mix` (taken over: closed with the Sound), one output.
+pub fn openMix(rt: *rt_mod.Runtime, mix: *media.AudioMix, first: OutputOptions) !*Sound {
+    const s = try rt.gpa.create(Sound);
+    errdefer rt.gpa.destroy(s);
+    s.* = .{ .rt = rt, .adec = null, .src = .{ .mix = mix } };
+    _ = try s.addOutput(first, false);
+    return s;
+}
+
+/// A project changed: its new mix (taken over) replaces the old one; outputs stay
+/// (restart after).
+pub fn replaceMix(s: *Sound, mix: *media.AudioMix) void {
+    const old = s.src.mix;
+    old.deinit();
+    s.rt.gpa.destroy(old);
+    s.src = .{ .mix = mix };
+}
+
+pub fn setLooping(s: *Sound, on: bool) void {
+    switch (s.src) {
+        .file => |*f| f.looping = on,
+        .mix => |m| m.setLooping(on),
+    }
 }
 
 /// Another output of the same audio (e.g. a second sink); joins at the next chunk.
@@ -164,12 +200,15 @@ pub fn stop(s: *Sound) void {
 
 /// Play `list` from now on (the caller restarts at a time in it).
 pub fn setEditList(s: *Sound, list: media.EditList) !void {
-    try s.play.setList(list);
+    try s.src.file.setList(list);
 }
 
 /// Decode from timeline time `at` on (after a seek landed there, or a speed change).
 pub fn restart(s: *Sound, at: i64) !void {
-    try s.play.restart(at);
+    switch (s.src) {
+        .file => |*f| try f.restart(at),
+        .mix => |m| try m.restart(at),
+    }
     for (s.outs.items) |o| o.reset();
     s.chunk = &.{};
     s.done = false;
@@ -218,7 +257,10 @@ fn nextChunk(s: *Sound) !?media.AudioDecoder.Chunk {
 
 /// Decoded audio in timeline time (media.AudioPlayback).
 fn decodeTrimmed(s: *Sound) !?media.AudioDecoder.Chunk {
-    return s.play.next();
+    return switch (s.src) {
+        .file => |*f| f.next(),
+        .mix => |m| m.next(),
+    };
 }
 
 /// Decode and distribute: a chunk goes to every output; the next is decoded once all
@@ -242,8 +284,8 @@ pub fn fill(s: *Sound) !void {
 }
 
 /// The track being played (container stream index).
-pub fn track(s: *const Sound) u32 {
-    return @intCast(s.adec.stream);
+pub fn track(s: *const Sound) ?u32 {
+    return if (s.adec) |a| @intCast(a.stream) else null;
 }
 
 pub fn setVolume(s: *Sound, v: f32) void {

@@ -73,6 +73,10 @@ pub const Options = struct {
     looping: bool = true,
     /// What plays (media.EditList, copied); null: the whole file.
     list: ?media.EditList = null,
+    /// The files the list's spans name; null: just `path`.
+    paths: ?[]const []const u8 = null,
+    /// Fit frames into this size (a project's canvas).
+    canvas: ?[2]u32 = null,
     /// Follow the monotonic clock right away (no Player driving it).
     free_running: bool = true,
 };
@@ -81,7 +85,7 @@ pub fn create(rt: *rt_mod.Runtime, device: *rt_mod.Device, o: Options) !*VideoSt
     try rt.streams.ensureUnusedCapacity(rt.gpa, 1);
     const s = try rt.gpa.create(VideoStream);
     errdefer rt.gpa.destroy(s);
-    const source = try media.VideoSource.create(rt.gpa, try device.mediaDevice(), &device.heap, try device.converter(), &device.rec.timeline, o.path, .{ .looping = o.looping, .list = o.list });
+    const source = try media.VideoSource.create(rt.gpa, try device.mediaDevice(), &device.heap, try device.converter(), &device.rec.timeline, o.path, .{ .looping = o.looping, .list = o.list, .paths = o.paths, .canvas = o.canvas });
     s.* = .{ .rt = rt, .device = device, .source = source, .mode = if (o.free_running) .follow else .hold };
     rt.streams.appendAssumeCapacity(s);
     s.source.ready_ev.watch(&rt.loop);

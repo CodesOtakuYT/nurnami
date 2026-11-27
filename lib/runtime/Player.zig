@@ -5,6 +5,12 @@
 //! truth; video follows it) and the system monotonic clock when it doesn't. Both
 //! sit behind the same state machine, so seeking, pausing and landing behave the
 //! same for video-only files.
+//!
+//! A project (createProject) plays several video tracks — lanes, each a stream
+//! and a view stacked bottom → top over the same letterbox cell, fitted into one
+//! canvas, transparent where their track has nothing — and its audio tracks
+//! mixed (media.AudioMix). Every lane follows the one clock; a seek lands when
+//! every lane has its frame.
 const Player = @This();
 const std = @import("std");
 const sys = @import("sys");
@@ -16,9 +22,14 @@ pub const Sound = @import("Sound.zig");
 const log = std.log.scoped(.player);
 
 rt: *rt_mod.Runtime,
-/// The decoded video (shared by all views) and the view created with the Player.
+/// The decoded video (shared by all views) and the view created with the Player:
+/// a project's bottom track.
 video: *VideoStream,
 view: *Video,
+/// A project's other video tracks, bottom → top above `video`.
+upper: std.ArrayList(Lane) = .empty,
+/// Where lanes are created (a project).
+lane_parent: ?struct { layer: *rt_mod.Layer, letterbox: ?@import("flex").Node, canvas: [2]u32, paths: [][]u8, mode: rt_mod.Mode, width: u32, height: u32 } = null,
 /// The file's audio; null for video-only files.
 sound: ?*Sound,
 /// System clock source (no sound), set on every entry into `playing`: media time
@@ -53,6 +64,7 @@ refining: bool = false,
 /// Scrubbing: the last scrub target (repeats of it are no-ops).
 scrub_target: ?i64 = null,
 
+
 state: State = .{ .landing = .{ .target = 0, .then = .playing } },
 
 /// The playback state machine. Every transition is in `update` or a command below.
@@ -75,6 +87,123 @@ pub const State = union(enum) {
 };
 
 pub const OutputOptions = Sound.OutputOptions;
+
+pub const Lane = struct { video: *VideoStream, view: *Video };
+
+/// A project's audio track: what plays on it, its gain, muted or not.
+pub const AudioTrack = struct { list: media.EditList, gain: f32 = 1, muted: bool = false };
+
+pub const ProjectOptions = struct {
+    /// The files tracks name (span.source indexes it).
+    paths: []const []const u8,
+    /// Video tracks, bottom → top (at least one; a track with nothing is all gap).
+    /// All tracks (audio too) should have the project's length.
+    video: []const media.EditList,
+    audio: []const AudioTrack,
+    canvas: [2]u32,
+    width: u32,
+    height: u32,
+    mode: rt_mod.Mode = .desync,
+    letterbox: ?@import("flex").Node = null,
+    output: OutputOptions = .{},
+};
+
+/// A project: its video tracks as stacked lanes, its audio tracks mixed (the
+/// clock), one state machine. Starts landing at 0.
+pub fn createProject(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: ProjectOptions) !*Player {
+    std.debug.assert(o.video.len > 0);
+    try rt.players.ensureUnusedCapacity(rt.gpa, 1);
+    const gpa = rt.gpa;
+    const p = try gpa.create(Player);
+    errdefer gpa.destroy(p);
+    var tracks = try media.tracks.list(gpa, o.paths[0]);
+    errdefer tracks.deinit();
+    const path = try gpa.dupe(u8, o.paths[0]);
+    errdefer gpa.free(path);
+    const paths = try gpa.alloc([]u8, o.paths.len);
+    for (paths) |*x| x.* = &.{};
+    errdefer {
+        for (paths) |x| gpa.free(x);
+        gpa.free(paths);
+    }
+    for (paths, o.paths) |*d, x| d.* = try gpa.dupe(u8, x);
+    p.* = .{ .rt = rt, .video = undefined, .view = undefined, .sound = null, .looping = false, .path = path, .tracks = tracks, .list = try o.video[0].clone(gpa) };
+    errdefer p.list.deinit(gpa);
+    p.lane_parent = .{ .layer = parent, .letterbox = o.letterbox, .canvas = o.canvas, .paths = paths, .mode = o.mode, .width = o.width, .height = o.height };
+    p.video = try VideoStream.create(rt, parent.device, .{ .path = o.paths[0], .looping = false, .free_running = false, .list = o.video[0], .paths = o.paths, .canvas = o.canvas });
+    p.video.on_destroy = .{ .ctx = p, .f = videoGone };
+    errdefer {
+        p.video.on_destroy = null;
+        p.video.destroy();
+    }
+    p.view = try p.video.addView(parent, .{ .width = o.width, .height = o.height, .layer_mode = o.mode, .letterbox = o.letterbox });
+    for (o.video[1..]) |l| try p.addLane(l);
+    try p.setAudioTracks(o.audio, o.output);
+    rt.players.appendAssumeCapacity(p);
+    return p;
+}
+
+/// A video lane on top (a project).
+fn addLane(p: *Player, list: media.EditList) !void {
+    const lp = p.lane_parent.?;
+    const v = try VideoStream.create(p.rt, lp.layer.device, .{ .path = lp.paths[0], .looping = p.looping, .free_running = false, .list = list, .paths = @ptrCast(lp.paths), .canvas = lp.canvas });
+    errdefer v.destroy();
+    const view = try v.addView(lp.layer, .{ .width = lp.width, .height = lp.height, .layer_mode = lp.mode, .letterbox = lp.letterbox });
+    try p.upper.append(p.rt.gpa, .{ .video = v, .view = view });
+}
+
+/// The audio tracks (a project), replacing any: mixed into one Sound (the clock);
+/// none: the system clock.
+fn setAudioTracks(p: *Player, audio: []const AudioTrack, output: OutputOptions) !void {
+    const lp = p.lane_parent.?;
+    if (audio.len == 0) {
+        if (p.sound) |s| s.close();
+        p.sound = null;
+        return;
+    }
+    const mix = try p.rt.gpa.create(media.AudioMix);
+    mix.* = media.AudioMix.init(p.rt.gpa, .{}) catch |e| {
+        p.rt.gpa.destroy(mix);
+        return e;
+    };
+    errdefer {
+        mix.deinit();
+        p.rt.gpa.destroy(mix);
+    }
+    for (audio) |t| {
+        const lane = try mix.addLane(@ptrCast(lp.paths), t.list, p.looping);
+        lane.gain = t.gain;
+        lane.muted = t.muted;
+    }
+    // The outputs stay across edits (a new PipeWire stream each time would gap).
+    if (p.sound) |s| {
+        s.replaceMix(mix);
+        return;
+    }
+    p.sound = try Sound.openMix(p.rt, mix, output);
+    p.sound.?.setVolume(p.volume);
+    p.sound.?.speed = p.speed;
+}
+
+/// A project changed: these tracks play from now on, landing at timeline time `at`.
+pub fn setProject(p: *Player, video: []const media.EditList, audio: []const AudioTrack, at: i64) !void {
+    std.debug.assert(video.len > 0 and p.lane_parent != null);
+    const gpa = p.rt.gpa;
+    const list = try video[0].clone(gpa);
+    errdefer list.deinit(gpa);
+    // Lanes: as many as tracks (new ones on top, gone ones from the top).
+    while (p.upper.items.len > video.len - 1) {
+        const l = p.upper.pop().?;
+        l.video.destroy();
+    }
+    try p.video.source.setEditList(video[0]);
+    for (p.upper.items, video[1 .. 1 + p.upper.items.len]) |l, v| try l.video.source.setEditList(v);
+    while (p.upper.items.len < video.len - 1) try p.addLane(video[p.upper.items.len + 1]);
+    try p.setAudioTracks(audio, .{});
+    p.list.deinit(gpa);
+    p.list = list;
+    try p.landAt(at);
+}
 
 pub const Options = struct {
     path: []const u8,
@@ -120,7 +249,25 @@ pub fn create(rt: *rt_mod.Runtime, parent: *rt_mod.Layer, o: Options) !*Player {
 }
 
 pub fn destroy(p: *Player) void {
+    for (p.upper.items) |l| l.video.destroy();
+    p.upper.clearRetainingCapacity();
     p.video.destroy(); // views, then the stream → videoGone
+}
+
+/// Every lane has its first frame at the landing target: when (the bottom lane's).
+fn landed(p: *const Player) ?i64 {
+    for (p.upper.items) |l| if (l.video.landed == null) return null;
+    return p.video.landed;
+}
+
+fn seekLanes(p: *Player, m: i64, how: media.VideoSource.SeekMode) !void {
+    try p.video.seek(m, how);
+    for (p.upper.items) |l| try l.video.seek(m, how);
+}
+
+fn lanesFinished(p: *const Player) bool {
+    for (p.upper.items) |l| if (!l.video.finished()) return false;
+    return p.video.finished();
 }
 
 fn videoGone(ctx: *anyopaque) void {
@@ -131,6 +278,13 @@ fn videoGone(ctx: *anyopaque) void {
         break;
     };
     if (p.sound) |s| s.close();
+    // Upper lanes are layers of the same parent: destroy() took them down first, or
+    // the parent (window) is destroying them all.
+    p.upper.deinit(rt.gpa);
+    if (p.lane_parent) |lp| {
+        for (lp.paths) |x| rt.gpa.free(x);
+        rt.gpa.free(lp.paths);
+    }
     p.list.deinit(rt.gpa);
     p.tracks.deinit();
     rt.gpa.free(p.path);
@@ -170,17 +324,17 @@ fn clock(p: *Player) VideoStream.Clock {
 /// Per tick, before videos: advance the state machine, keep the audio fed.
 pub fn update(p: *Player) !void {
     switch (p.state) {
-        .landing => |l| if (p.video.landed) |at| if (p.pending) |next| {
+        .landing => |l| if (p.landed()) |at| if (p.pending) |next| {
             p.pending = null;
             p.refining = false;
-            try p.video.seek(next.t, next.how);
+            try p.seekLanes(next.t, next.how);
             log.debug("landed {d} ms, next seek {d} ms", .{ @divTrunc(at, std.time.ns_per_ms), @divTrunc(next.t, std.time.ns_per_ms) });
         } else if (p.scrub_then != null and !p.refining and at != l.target) {
             // Scrubbing and the keyframe is on screen with nothing newer asked:
             // refine to the exact frame under the pointer (interrupted by the next
             // scrub). The keyframe stays shown meanwhile.
             p.refining = true;
-            try p.video.seek(l.target, .exact);
+            try p.seekLanes(l.target, .exact);
             log.debug("scrub landed {d} ms, refining to {d} ms", .{ @divTrunc(at, std.time.ns_per_ms), @divTrunc(l.target, std.time.ns_per_ms) });
         } else {
             p.refining = false;
@@ -191,7 +345,7 @@ pub fn update(p: *Player) !void {
                 .paused => p.to(.{ .paused = at }),
             }
         },
-        .playing => if ((p.sound == null or p.sound.?.done) and p.video.finished()) {
+        .playing => if ((p.sound == null or p.sound.?.done) and p.lanesFinished()) {
             p.to(.ended);
         } else if (p.unclocked) try p.followVideo(),
         .paused, .ended => {},
@@ -209,6 +363,7 @@ fn play(p: *Player, at: i64) void {
     if (p.sound) |s| s.start() else p.system = .{ .at = sys.time.monotonicNs(), .media = at };
     p.to(.playing);
     p.video.follow(p.clock());
+    for (p.upper.items) |l| l.video.follow(p.clock());
 }
 
 pub fn finished(p: *const Player) bool {
@@ -261,8 +416,12 @@ pub fn setEditList(p: *Player, spans: []const media.EditList.Span, at: i64) !voi
     if (p.sound) |s| try s.setEditList(list);
     p.list.deinit(p.rt.gpa);
     p.list = list;
-    // A landing at `at` in the new timeline's first pass (media time restarts
-    // there); whatever was in flight is moot.
+    try p.landAt(at);
+}
+
+/// A landing at `at` in the timeline's first pass (media time restarts there);
+/// whatever was in flight is moot.
+fn landAt(p: *Player, at: i64) !void {
     const then: @FieldType(@FieldType(State, "landing"), "then") = if (p.paused()) .paused else .playing;
     const t = std.math.clamp(at, 0, p.list.total - 1);
     p.pending = null;
@@ -270,7 +429,7 @@ pub fn setEditList(p: *Player, spans: []const media.EditList.Span, at: i64) !voi
     p.scrub_then = null;
     p.scrub_target = null;
     if (p.sound) |snd| snd.stop();
-    try p.video.seek(t, .exact);
+    try p.seekLanes(t, .exact);
     p.to(.{ .landing = .{ .target = t, .then = then } });
 }
 
@@ -283,7 +442,8 @@ pub fn clearEditList(p: *Player, at: i64) !void {
 pub fn setLooping(p: *Player, on: bool) !void {
     p.looping = on;
     p.video.source.looping.store(on, .release);
-    if (p.sound) |s| s.play.looping = on;
+    for (p.upper.items) |l| l.video.source.looping.store(on, .release);
+    if (p.sound) |s| s.setLooping(on);
     // Already ended (both decoders stopped): start over.
     if (on and p.state == .ended) try p.seek(0, .exact);
 }
@@ -318,6 +478,7 @@ pub fn setPaused(p: *Player, on: bool) void {
             const at = p.position();
             if (p.sound) |s| s.pause();
             p.video.hold();
+            for (p.upper.items) |l| l.video.hold();
             p.to(.{ .paused = at });
         },
         .paused => |at| if (!on) p.play(at),
@@ -363,7 +524,7 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
     };
     const then: Then = if (mode == .scrub) .paused else if (p.scrub_then) |st| st else if (p.paused()) .paused else .playing;
     if (mode != .scrub) p.scrub_then = null;
-    if (p.state == .landing and p.video.landed == null and !p.refining) {
+    if (p.state == .landing and p.landed() == null and !p.refining) {
         p.pending = .{ .t = m, .how = how };
         p.state.landing.target = m;
         p.state.landing.then = then;
@@ -372,7 +533,7 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
     p.pending = null;
     p.refining = false;
     if (p.sound) |s| s.stop();
-    try p.video.seek(m, how);
+    try p.seekLanes(m, how);
     p.to(.{ .landing = .{ .target = m, .then = then } });
 }
 
