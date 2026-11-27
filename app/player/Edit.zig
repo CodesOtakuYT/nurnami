@@ -40,6 +40,9 @@ selected: ?usize = null,
 /// ambiguous when clips overlap in the source: the last one sought wins).
 current: ?usize = null,
 job: ?*media.cut.Job = null,
+/// The playhead's last known timeline time: shown while the frame on screen is
+/// outside every clip (a landing's keyframe before the clip, a part just cut).
+last_head: i64 = 0,
 /// Thumbnails of the file for the strip (by source time: edits keep them).
 thumbs: ?*media.Thumbnails = null,
 
@@ -100,6 +103,15 @@ pub fn playhead(e: *const Edit, a: *App) ?i64 {
     const t = &(e.tl orelse return null);
     const i = e.clipAtFrame(a) orelse return null;
     return t.clipStart(i) + (a.frameTime() - t.clips.items[i].in);
+}
+
+/// The playhead to show: the frame on screen, else where it last was (clamped
+/// to the cut) — it never disappears.
+pub fn shownHead(e: *Edit, a: *App) i64 {
+    const t = &(e.tl orelse return 0);
+    if (e.playhead(a)) |h| e.last_head = h;
+    e.last_head = std.math.clamp(e.last_head, 0, @max(0, t.duration() - 1));
+    return e.last_head;
 }
 
 /// The clip edits apply to: the selected one, else the one under the playhead.
@@ -168,6 +180,7 @@ fn seekTimeline(e: *Edit, a: *App, at: i64, scrub: bool) !void {
     const t = &(e.tl orelse return);
     const l = t.locate(std.math.clamp(at, 0, t.duration() - 1)) orelse return;
     e.current = l.clip;
+    e.last_head = at;
     try a.player.seek(l.source_ns, if (scrub) .scrub else .exact);
 }
 

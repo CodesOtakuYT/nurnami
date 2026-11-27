@@ -435,7 +435,7 @@ fn editPanel(u: *Ui, a: *App) void {
         const bar = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
         defer bar.end();
         _ = u.icon(.{}, icons.scissors, 18, u.theme.colors.primary);
-        const head: i64 = if (a.edit_dragging) if (a.ui_state.drag) |f| @intFromFloat(f * @as(f32, @floatFromInt(t.duration()))) else e.playhead(a) orelse 0 else e.playhead(a) orelse 0;
+        const head: i64 = if (a.edit_dragging) if (a.ui_state.drag) |f| @intFromFloat(f * @as(f32, @floatFromInt(t.duration()))) else e.shownHead(a) else e.shownHead(a);
         u.textf(M.init().margin(.xy(8, 0)), .{}, "{f}  /  {f}", .{ Time{ .ns = head }, Time{ .ns = t.duration() } });
         u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} clip{s}", .{ t.clips.items.len, if (t.clips.items.len == 1) "" else "s" });
         u.spacer(M.init().weighted(1));
@@ -506,7 +506,7 @@ fn editPanel(u: *Ui, a: *App) void {
         .tiles = tiles.items,
         .clips = fracs,
         .selected = e.selected,
-        .head = if (a.edit_dragging) a.ui_state.drag else if (e.playhead(a)) |h| @as(f32, @floatFromInt(h)) / @as(f32, @floatFromInt(@max(dur, 1))) else null,
+        .head = (if (a.edit_dragging) a.ui_state.drag else null) orelse @as(f32, @floatFromInt(e.shownHead(a))) / @as(f32, @floatFromInt(@max(dur, 1))),
         .colors = .{ u.theme.colors.primary, withAlpha(u.theme.colors.primary, 0.6) },
         .outline = u.theme.colors.on_surface,
     };
@@ -532,7 +532,7 @@ const StripDraw = struct {
     /// Each clip's [start, end) as fractions of the timeline.
     clips: []const [2]f32,
     selected: ?usize,
-    head: ?f32,
+    head: f32,
     colors: [2][4]f32,
     outline: [4]f32,
 
@@ -552,7 +552,7 @@ const StripDraw = struct {
             const x1 = r.x + r.w * f[1] - 1;
             p.rect(.{ .x = x0, .y = r.y + r.h - 8, .w = @max(1, x1 - x0), .h = 4 }, d.colors[i % 2], 2);
         }
-        if (d.head) |h| p.rect(.{ .x = r.x + r.w * h - 1, .y = r.y, .w = 2, .h = r.h }, .{ 1, 1, 1, 1 }, 1);
+        p.rect(.{ .x = r.x + r.w * d.head - 1, .y = r.y, .w = 2, .h = r.h }, .{ 1, 1, 1, 1 }, 1);
     }
 };
 
