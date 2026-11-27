@@ -48,6 +48,8 @@ scrub_then: ?@FieldType(@FieldType(State, "landing"), "then") = null,
 /// Scrubbing: the landing in flight is the exact refine of a keyframe landing
 /// (the pointer rested long enough for it); a new scrub interrupts it at once.
 refining: bool = false,
+/// Scrubbing: the last scrub target (repeats of it are no-ops).
+scrub_target: ?i64 = null,
 state: State = .{ .landing = .{ .target = 0, .then = .playing } },
 
 /// The playback state machine. Every transition is in `update` or a command below.
@@ -273,7 +275,10 @@ pub fn seek(p: *Player, ns: i64, mode: SeekMode) !void {
     };
     // A scrub to where we're already landing (the pointer held still: drags
     // report every frame) changes nothing — and mustn't cancel the exact refine.
-    if (mode == .scrub and p.state == .landing and p.state.landing.target == t and p.scrub_then != null) return;
+    // Tracked for the whole drag: once the refine settles (paused there), the
+    // same report must not start over from the keyframe.
+    if (mode == .scrub and p.scrub_then != null and p.scrub_target == t) return;
+    p.scrub_target = if (mode == .scrub) t else null;
     const Then = @FieldType(@FieldType(State, "landing"), "then");
     // Entering a scrub: remember where playback goes after it.
     if (mode == .scrub and p.scrub_then == null) p.scrub_then = switch (p.state) {
