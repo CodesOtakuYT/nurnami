@@ -259,6 +259,74 @@ pub fn render(gpa: std.mem.Allocator, dev: *Device, heap: *gpu.Heap, spans: []co
     return stats;
 }
 
+/// `render` on its own thread (the spans and paths copied).
+pub const Job = struct {
+    gpa: std.mem.Allocator,
+    ctx: *const gpu.Context,
+    heap: *gpu.Heap,
+    spans: []Span,
+    out: []u8,
+    thread: std.Thread = undefined,
+    done_spans: std.atomic.Value(usize) = .init(0),
+    finished: std.atomic.Value(bool) = .init(false),
+    result: anyerror!Stats = error.NotFinished,
+
+    pub fn start(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, spans: []const Span, out: []const u8) !*Job {
+        const j = try gpa.create(Job);
+        errdefer gpa.destroy(j);
+        const copy = try gpa.alloc(Span, spans.len);
+        var made: usize = 0;
+        errdefer {
+            for (copy[0..made]) |x| gpa.free(x.path);
+            gpa.free(copy);
+        }
+        for (copy, spans) |*d, x| {
+            d.* = .{ .path = try gpa.dupe(u8, x.path), .in = x.in, .out = x.out };
+            made += 1;
+        }
+        j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .spans = copy, .out = try gpa.dupe(u8, out) };
+        j.thread = try std.Thread.spawn(.{}, run, .{j});
+        return j;
+    }
+
+    /// 0 … 1 (by spans).
+    pub fn progress(j: *const Job) f32 {
+        return @as(f32, @floatFromInt(j.done_spans.load(.acquire))) / @as(f32, @floatFromInt(j.spans.len));
+    }
+
+    pub fn done(j: *const Job) bool {
+        return j.finished.load(.acquire);
+    }
+
+    /// Wait for it, free it; its result.
+    pub fn join(j: *Job) anyerror!Stats {
+        j.thread.join();
+        const r = j.result;
+        for (j.spans) |x| j.gpa.free(x.path);
+        j.gpa.free(j.spans);
+        j.gpa.free(j.out);
+        j.gpa.destroy(j);
+        return r;
+    }
+
+    fn run(j: *Job) void {
+        j.result = j.work();
+        j.finished.store(true, .release);
+    }
+
+    fn work(j: *Job) !Stats {
+        var dev = try Device.init(j.ctx);
+        defer dev.deinit();
+        const P = struct {
+            fn f(ctx: *anyopaque, d: u64, _: u64) void {
+                const job: *Job = @ptrCast(@alignCast(ctx));
+                job.done_spans.store(@intCast(d), .release);
+            }
+        };
+        return render(j.gpa, &dev, j.heap, j.spans, j.out, .{ .progress = .{ .ctx = j, .f = P.f } });
+    }
+};
+
 /// The GOP whose keyframe is at `pts`, searching from `from` (packets come in
 /// order; a seek can land a GOP early, so search the whole table if needed).
 fn gopAt(gops: []const Gop, from: usize, pts: i64) ?usize {

@@ -23,6 +23,7 @@ const vector = rtm.vector;
 const annotate = rtm.annotate;
 const Debug = @import("Debug.zig");
 const Resume = @import("Resume.zig");
+const Edit = @import("Edit.zig");
 const log = std.log.scoped(.play);
 
 pub const speeds = [_]f32{ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3, 4 };
@@ -85,6 +86,9 @@ pub const Action = union(enum) {
     set_hold: u32,
     toggle_track,
     export_drawings,
+    /// Edit mode: cut the file on a timeline (Edit).
+    toggle_edit,
+    edit: Edit.Op,
     quit,
 };
 
@@ -169,6 +173,8 @@ export_job: ?*annotate.ExportJob = null,
 /// pulled.
 trackers: std.ArrayList(*annotate.Tracker) = .empty,
 track_refresh_at: i64 = 0,
+/// Edit mode: the cut timeline of the current file, its preview and export.
+edit: Edit = .{},
 quit: bool = false,
 
 // layout (owned; freed after the layers)
@@ -239,6 +245,7 @@ pub fn deinit(a: *App) void {
     a.ui.deinit();
     a.spinner.deinit(&a.dev.ctx, &a.dev.heap);
     if (a.export_job) |j| _ = j.join() catch {};
+    a.edit.deinit();
     for (a.trackers.items) |j| j.cancel(); // quitting: stop them now
     for (a.trackers.items) |j| {
         const r = j.join();
@@ -334,6 +341,12 @@ fn play(a: *App, i: usize) !void {
     a.trackers.clearRetainingCapacity();
     a.annotations.deinit();
     a.annotations = annotate.Annotations.init(a.rt.gpa);
+    // So does the cut timeline.
+    a.edit.reset();
+    if (a.edit.on) {
+        a.edit.on = false;
+        try a.edit.toggle(a);
+    }
     try a.player.setSpeed(speed);
     a.menu = null;
 }
@@ -390,6 +403,11 @@ fn actOrFail(a: *App, action: Action) !void {
     const p = a.player;
     switch (action) {
         .toggle_pause => {
+            if (a.edit.atEnd(a)) {
+                try a.edit.apply(a, .{ .seek = .{ .t = 0 } });
+                p.setPaused(false);
+                return a.say(icons.play, "Playing the cut from the start", .{});
+            }
             if (p.finished()) {
                 try p.seek(0, .exact); // play again from the start
                 return a.say(icons.play, "Playing", .{});
@@ -534,6 +552,8 @@ fn actOrFail(a: *App, action: Action) !void {
             a.say(icons.crosshair, "{s}", .{if (a.draw.track) "Tracking: new strokes follow what they're drawn on" else "Tracking off"});
         },
         .export_drawings => try a.startExport(),
+        .toggle_edit => try a.edit.toggle(a),
+        .edit => |op| try a.edit.apply(a, op),
         .quit => a.quit = true,
     }
 }
@@ -704,6 +724,7 @@ pub fn update(a: *App) !void {
         if (a.index + 1 < a.playlist.items.len) try a.play(a.index + 1);
     }
     a.updateDrawing();
+    a.edit.update(a);
     Ui.update(a);
     if (a.page != .hidden) a.dbg.sample(a.player);
     // A capture covers one displayed frame: from the request until a submission

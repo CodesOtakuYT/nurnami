@@ -120,12 +120,13 @@ fn content(u: *Ui, a: *App) void {
         a.act(.toggle_fullscreen);
     }
     if (root.interaction.scroll != 0) a.act(.{ .volume_by = if (root.interaction.scroll > 0) -0.05 else 0.05 });
-    for (u.keys()) |k| if (keymap(k.keysym, k.repeat)) |act| a.act(act);
+    for (u.keys()) |k| if (keymap(k.keysym, k.repeat, a.edit.on)) |act| a.act(act);
 
     subtitles(u, a, fade);
     drawingLayer(u, a);
     if (a.spectrum) analyserBars(u, a);
     if (a.draw.on) drawToolbar(u, a);
+    if (a.edit.on) editPanel(u, a);
     loading(u, a);
     if (fade > 0.01) {
         title(u, a, fade);
@@ -177,6 +178,7 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     if (w.iconButton(u, icons.@"chart-spline", .{ .tint = if (a.spectrum) u.theme.colors.primary else null, .tooltip = "Spectrum: video and audio (V)" }).clicked) a.act(.toggle_spectrum);
     if (w.iconButton(u, icons.sparkles, .{ .tint = if (a.interpolate) u.theme.colors.primary else null, .tooltip = if (a.interpolate) "Motion interpolation: on (I)" else "Motion interpolation: off (I)" }).clicked) a.act(.toggle_interpolate);
     if (w.iconButton(u, icons.@"pen-line", .{ .tint = if (a.draw.on) u.theme.colors.primary else null, .tooltip = "Draw on frames (E)" }).clicked) a.act(.toggle_draw);
+    if (w.iconButton(u, icons.scissors, .{ .tint = if (a.edit.on) u.theme.colors.primary else null, .tooltip = "Edit: cut on a timeline (R)" }).clicked) a.act(.toggle_edit);
     if (w.iconButton(u, icons.captions, .{ .tint = if (a.sub_choice == .off) u.theme.colors.on_surface_dim else null, .tooltip = "Subtitles (C)" }).clicked) a.act(.{ .toggle_menu = .subtitles });
     if (w.iconButton(u, icons.@"audio-lines", .{ .tooltip = "Audio track (A)" }).clicked) a.act(.{ .toggle_menu = .audio });
     if (w.iconButton(u, icons.camera, .{ .tooltip = "Screenshot (S)" }).clicked) a.act(.screenshot);
@@ -406,6 +408,103 @@ fn drawToolbar(u: *Ui, a: *App) void {
     if (w.iconButton(u, icons.x, .{ .size = 34, .icon_size = 18, .tooltip = "Leave drawing (E)" }).clicked) a.act(.toggle_draw);
 }
 
+/// Edit mode: a toolbar and the timeline strip — clips side by side (width by
+/// length), the selected one outlined, the playhead; click selects, drag scrubs.
+fn editPanel(u: *Ui, a: *App) void {
+    const e = &a.edit;
+    const t = &(e.tl orelse return);
+    const dock = u.box(M.init().fillMaxSize().padding(.{ .left = 16, .right = 16, .bottom = 104 }), .{ .content_align = .{ .center, .end } });
+    defer dock.end();
+    const panel = u.column(M.init().fillMaxWidth().background(u.theme.colors.surface).rounded(12).padding(.xy(10, 8)).shadow(8).hoverable(), .{ .spacing = 6 });
+    defer panel.end();
+    if (u.pointerIn(panel.interaction.rect)) a.ui_state.over_controls = true;
+    {
+        const bar = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
+        defer bar.end();
+        _ = u.icon(.{}, icons.scissors, 18, u.theme.colors.primary);
+        const head = e.playhead(a) orelse 0;
+        u.textf(M.init().margin(.xy(8, 0)), .{}, "{f}  /  {f}", .{ Time{ .ns = head }, Time{ .ns = t.duration() } });
+        u.textf(.{}, .{ .color = u.theme.colors.on_surface_dim }, "{d} clip{s}", .{ t.clips.items.len, if (t.clips.items.len == 1) "" else "s" });
+        u.spacer(M.init().weighted(1));
+        const o: w.IconButtonOptions = .{ .size = 34, .icon_size = 18 };
+        if (w.iconButton(u, icons.scissors, withTip(o, "Split at this frame (B)")).clicked) a.act(.{ .edit = .split });
+        if (w.iconButton(u, icons.@"arrow-right-to-line", withTip(o, "Clip starts here (I)")).clicked) a.act(.{ .edit = .trim_in });
+        if (w.iconButton(u, icons.@"arrow-left-to-line", withTip(o, "Clip ends here (O)")).clicked) a.act(.{ .edit = .trim_out });
+        if (w.iconButton(u, icons.@"chevron-left", withTip(o, "Move clip earlier (−)")).clicked) a.act(.{ .edit = .{ .move = -1 } });
+        if (w.iconButton(u, icons.@"chevron-right", withTip(o, "Move clip later (=)")).clicked) a.act(.{ .edit = .{ .move = 1 } });
+        if (w.iconButton(u, icons.trash, withTip(o, "Remove clip (Delete)")).clicked) a.act(.{ .edit = .remove });
+        if (w.iconButton(u, icons.undo, withTip(o, "Undo (Z)")).clicked) a.act(.{ .edit = .undo });
+        if (w.iconButton(u, icons.redo, withTip(o, "Redo (Y)")).clicked) a.act(.{ .edit = .redo });
+        if (e.job) |j| {
+            _ = u.icon(.{}, icons.hourglass, 18, u.theme.colors.primary);
+            w.meter(u, M.init().size(70, 6), j.progress(), u.theme.colors.primary, .{ 1, 1, 1, 0.15 });
+            u.animating = true;
+        } else if (w.iconButton(u, icons.@"file-video", withTip(o, "Export the cut (X)")).clicked) a.act(.{ .edit = .export_cut });
+        if (w.iconButton(u, icons.x, withTip(o, "Leave editing (R)")).clicked) a.act(.toggle_edit);
+    }
+    const strip = u.box(M.init().fillMaxWidth().height(44).hoverable().withCursor(.pointer), .{});
+    defer strip.end();
+    const dur = t.duration();
+    const it = strip.interaction;
+    if (it.pressed and dur > 0) {
+        const at: i64 = @intFromFloat(it.fraction[0] * @as(f32, @floatFromInt(dur)));
+        if (it.began) if (t.locate(at)) |l| a.act(.{ .edit = .{ .select = l.clip } });
+        a.ui_state.seeking = true;
+        a.act(.{ .edit = .{ .seek = .{ .t = at, .scrub = true } } });
+    }
+    if (it.released and dur > 0) {
+        a.ui_state.seeking = false;
+        a.act(.{ .edit = .{ .seek = .{ .t = @intFromFloat(it.fraction[0] * @as(f32, @floatFromInt(dur))) } } });
+    }
+    const d = u.frameAllocator().create(StripDraw) catch return;
+    const fracs = u.frameAllocator().alloc([2]f32, t.clips.items.len) catch return;
+    var start: i64 = 0;
+    for (t.clips.items, fracs) |c, *f| {
+        const fd: f32 = @floatFromInt(@max(dur, 1));
+        f.* = .{ @as(f32, @floatFromInt(start)) / fd, @as(f32, @floatFromInt(start + c.len())) / fd };
+        start += c.len();
+    }
+    d.* = .{
+        .clips = fracs,
+        .selected = e.selected,
+        .head = if (e.playhead(a)) |h| @as(f32, @floatFromInt(h)) / @as(f32, @floatFromInt(@max(dur, 1))) else null,
+        .colors = .{ u.theme.colors.primary, withAlpha(u.theme.colors.primary, 0.6) },
+        .outline = u.theme.colors.on_surface,
+    };
+    _ = u.canvas(M.init().fillMaxSize(), .{ .ctx = d, .draw = StripDraw.draw });
+}
+
+fn withTip(o: w.IconButtonOptions, tip: []const u8) w.IconButtonOptions {
+    var x = o;
+    x.tooltip = tip;
+    return x;
+}
+
+fn withAlpha(c: [4]f32, alpha: f32) [4]f32 {
+    return .{ c[0], c[1], c[2], alpha };
+}
+
+const StripDraw = struct {
+    /// Each clip's [start, end) as fractions of the timeline.
+    clips: []const [2]f32,
+    selected: ?usize,
+    head: ?f32,
+    colors: [2][4]f32,
+    outline: [4]f32,
+
+    fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
+        const d: *const StripDraw = @ptrCast(@alignCast(ctx));
+        for (d.clips, 0..) |f, i| {
+            const x0 = r.x + r.w * f[0] + 1;
+            const x1 = r.x + r.w * f[1] - 1;
+            const cr: Ui.Rect = .{ .x = x0, .y = r.y + 4, .w = @max(1, x1 - x0), .h = r.h - 8 };
+            if (d.selected == i) p.rect(.{ .x = cr.x - 2, .y = cr.y - 2, .w = cr.w + 4, .h = cr.h + 4 }, d.outline, 6);
+            p.rect(cr, d.colors[i % 2], 5);
+        }
+        if (d.head) |h| p.rect(.{ .x = r.x + r.w * h - 1, .y = r.y, .w = 2, .h = r.h }, .{ 1, 1, 1, 1 }, 1);
+    }
+};
+
 /// A spinner in the middle while a seek is landing (after 150 ms: quick seeks don't
 /// flash it).
 fn loading(u: *Ui, a: *App) void {
@@ -493,8 +592,22 @@ fn languageName(code: []const u8) []const u8 {
 ///   N / PgDn    next                 P / PgUp  previous          0–9  jump to 0–90%
 ///   Home End    start / end          D    debug overlay         Esc  leave fullscreen / menu
 ///   Q           quit
-pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
+pub fn keymap(keysym: u32, repeat: bool, editing: bool) ?App.Action {
+    // Editing takes over a few keys (drawing's undo/redo/delete/export among them).
+    if (editing) if (switch (keysym) {
+        'b' => if (repeat) null else App.Action{ .edit = .split },
+        'i' => if (repeat) null else App.Action{ .edit = .trim_in },
+        'o' => if (repeat) null else App.Action{ .edit = .trim_out },
+        0xffff => if (repeat) null else App.Action{ .edit = .remove }, // Delete
+        '-' => App.Action{ .edit = .{ .move = -1 } },
+        '=' => App.Action{ .edit = .{ .move = 1 } },
+        'z' => App.Action{ .edit = .undo },
+        'y' => App.Action{ .edit = .redo },
+        'x' => if (repeat) null else App.Action{ .edit = .export_cut },
+        else => @as(?App.Action, null),
+    }) |act| return act;
     return switch (keysym) {
+        'r' => if (repeat) null else .toggle_edit,
         ' ', 'k' => if (repeat) null else .toggle_pause,
         0xff51 => .{ .seek_by = .{ .s = -5, .scrub = repeat } }, // Left
         0xff53 => .{ .seek_by = .{ .s = 5, .scrub = repeat } }, // Right
@@ -535,7 +648,11 @@ pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
 }
 
 test "keymap: repeats scrub, toggles don't repeat" {
-    try std.testing.expectEqual(true, keymap(0xff53, true).?.seek_by.scrub);
-    try std.testing.expectEqual(@as(?App.Action, null), keymap(' ', true));
-    try std.testing.expectEqual(@as(f32, 0.3), keymap('3', false).?.seek_to.frac);
+    try std.testing.expectEqual(true, keymap(0xff53, true, false).?.seek_by.scrub);
+    try std.testing.expectEqual(@as(?App.Action, null), keymap(' ', true, false));
+    try std.testing.expectEqual(@as(f32, 0.3), keymap('3', false, false).?.seek_to.frac);
+    // Editing: Z undoes the cut, not the drawing; other keys unchanged.
+    try std.testing.expectEqual(App.Action{ .edit = .undo }, keymap('z', false, true).?);
+    try std.testing.expectEqual(App.Action.undo_drawing, keymap('z', false, false).?);
+    try std.testing.expectEqual(App.Action.toggle_pause, keymap(' ', false, true).?);
 }
