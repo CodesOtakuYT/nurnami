@@ -120,6 +120,7 @@ pub const Target = struct {
     extent: vk.Extent2D,
     /// The colour space the mixer wrote.
     space: gpu.color.Space = .{},
+    initialized: bool = false,
 };
 
 /// An off-screen view of `s` drawing into an image of `extent` (a compositor's
@@ -132,7 +133,7 @@ pub fn createOffscreen(s: *VideoStream, extent: vk.Extent2D) !*Video {
     errdefer rt.gpa.destroy(v);
     var mixer = try media.Mixer.init(ctx);
     errdefer mixer.deinit(ctx);
-    const id = try ctx.resources.createImage(ctx, "video: off-screen view", .{ .format = .r16g16b16a16_sfloat, .extent = extent, .usage = .{ .storage = true, .sampled = true, .transfer_dst = true }, .tiling = .device });
+    const id = try ctx.resources.createImage(ctx, "video: off-screen view", .{ .format = .r16g16b16a16_sfloat, .extent = extent, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
     errdefer ctx.resources.destroy(ctx, .image, id);
     const img = ctx.resources.get(.image, id);
     v.* = .{ .stream = s, .layer = null, .mixer = mixer, .channel = .color, .target = .{
@@ -142,12 +143,9 @@ pub fn createOffscreen(s: *VideoStream, extent: vk.Extent2D) !*Video {
         .sampled = try s.device.heap.image(ctx, .sampled, img.handle, img.format),
         .extent = extent,
     } };
-    // Transparent until the first frame (nothing drawn yet).
-    const cmd = try s.device.rec.begin(ctx);
-    img.initBarrier(cmd, gpu.Scope.transfer_write);
-    cmd.clearColorImage(img.handle, gpu.Image.layout, &.{ .float_32 = .{ 0, 0, 0, 0 } }, &.{.{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1, .base_array_layer = 0, .layer_count = 1 }});
-    gpu.barrier(cmd, gpu.Scope.transfer_write, gpu.Scope.compute_write);
-    _ = try s.device.rec.submit(ctx, &.{}, &.{});
+    // Its layout is set up on its first draw (in the drawing command buffer: this
+    // may run while the device's recorder is open, e.g. from a UI callback); the
+    // compositor doesn't sample it before then.
     try s.attach(v);
     return v;
 }
@@ -162,6 +160,10 @@ pub fn plan(v: *Video, scanout_ns: i64) !?i64 {
 /// tag); the waits the submission needs.
 pub fn record(v: *Video, dev: *rt_mod.Device, cmd: vk.CommandBufferProxy) !rt_mod.Waits {
     const t = &v.target.?;
+    if (!t.initialized) {
+        t.image.initBarrier(cmd, gpu.Scope.compute_write);
+        t.initialized = true;
+    }
     return recordFn(v, .{ .device = dev, .cmd = cmd, .image = t.image, .image_index = t.storage, .extent = t.extent });
 }
 
