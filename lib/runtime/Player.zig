@@ -50,6 +50,9 @@ scrub_then: ?@FieldType(@FieldType(State, "landing"), "then") = null,
 refining: bool = false,
 /// Scrubbing: the last scrub target (repeats of it are no-ops).
 scrub_target: ?i64 = null,
+/// At the end, start over (switchable while playing; `looping` is the decoder's
+/// seamless loop chosen at creation).
+loop_on_end: bool = false,
 state: State = .{ .landing = .{ .target = 0, .then = .playing } },
 
 /// The playback state machine. Every transition is in `update` or a command below.
@@ -185,7 +188,7 @@ pub fn update(p: *Player) !void {
             }
         },
         .playing => if ((p.sound == null or p.sound.?.done) and p.video.finished()) {
-            p.to(.ended);
+            if (p.loop_on_end) try p.seek(0, .exact) else p.to(.ended);
         } else if (p.unclocked) try p.followVideo(),
         .paused, .ended => {},
     }

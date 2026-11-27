@@ -176,6 +176,33 @@ pub fn apply(e: *Edit, a: *App, op: Op) !void {
     }
 }
 
+/// One frame on (+1) or back (−1) in the cut: past a clip's edge to the
+/// neighbouring clip's first / last frame; held at the cut's ends.
+pub fn step(e: *Edit, a: *App, d: i8) !void {
+    const t = &(e.tl orelse return);
+    const frame = a.frameNs();
+    const c = e.clipAtFrame(a) orelse e.current orelse 0;
+    if (c >= t.clips.items.len) return;
+    const cl = t.clips.items[c];
+    const src = std.math.clamp(a.frameTime(), cl.in, cl.out - 1);
+    var to = src + d * frame;
+    var clip = c;
+    // Half a frame of slack: frame times round either way.
+    if (d > 0 and to >= cl.out - @divTrunc(frame, 2)) {
+        if (c + 1 >= t.clips.items.len) return;
+        clip = c + 1;
+        to = t.clips.items[clip].in;
+    } else if (d < 0 and to < cl.in) {
+        if (c == 0) return;
+        clip = c - 1;
+        const prev = t.clips.items[clip];
+        to = @max(prev.in, prev.out - frame);
+    }
+    e.current = clip;
+    e.last_head = t.clipStart(clip) + (to - t.clips.items[clip].in);
+    try a.player.seek(to, .exact);
+}
+
 fn seekTimeline(e: *Edit, a: *App, at: i64, scrub: bool) !void {
     const t = &(e.tl orelse return);
     const l = t.locate(std.math.clamp(at, 0, t.duration() - 1)) orelse return;
@@ -220,6 +247,8 @@ pub fn update(e: *Edit, a: *App) void {
     if (c + 1 < t.clips.items.len) {
         e.current = c + 1;
         p.seek(t.clips.items[c + 1].in, .exact) catch {};
+    } else if (p.loop_on_end) {
+        e.seekTimeline(a, 0, false) catch {}; // looping: the cut again
     } else {
         p.setPaused(true); // the cut's end
     }

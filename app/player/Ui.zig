@@ -179,6 +179,8 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     defer row.end();
     if (w.iconButton(u, if (p.paused() or p.finished()) icons.play else icons.pause, .{ .tooltip = "Play / pause (Space)" }).clicked) a.act(.toggle_pause);
     if (w.iconButton(u, icons.@"skip-back", .{ .tooltip = "Previous (P)" }).clicked) a.act(.prev);
+    if (w.iconButton(u, icons.@"chevron-left", .{ .tooltip = "Frame back (,)" }).clicked) a.act(.{ .frame_step = -1 });
+    if (w.iconButton(u, icons.@"chevron-right", .{ .tooltip = "Frame forward (.)" }).clicked) a.act(.{ .frame_step = 1 });
     if (w.iconButton(u, icons.@"skip-forward", .{ .enabled = a.index + 1 < a.playlist.items.len, .tooltip = "Next (N)" }).clicked) a.act(.next);
     const vol_icon = if (a.muted or a.volume == 0) icons.@"volume-x" else if (a.volume < 0.5) icons.@"volume-1" else icons.@"volume-2";
     if (w.iconButton(u, vol_icon, .{ .tooltip = "Mute (M)" }).clicked) a.act(.toggle_mute);
@@ -193,6 +195,7 @@ fn controls(u: *Ui, a: *App, fade: f32) void {
     if (w.iconButton(u, icons.@"chart-spline", .{ .tint = if (a.spectrum) u.theme.colors.primary else null, .tooltip = "Spectrum: video and audio (V)" }).clicked) a.act(.toggle_spectrum);
     if (w.iconButton(u, icons.sparkles, .{ .tint = if (a.interpolate) u.theme.colors.primary else null, .tooltip = if (a.interpolate) "Motion interpolation: on (I)" else "Motion interpolation: off (I)" }).clicked) a.act(.toggle_interpolate);
     if (w.iconButton(u, icons.@"pen-line", .{ .tint = if (a.draw.on) u.theme.colors.primary else null, .tooltip = "Draw on frames (E)" }).clicked) a.act(.toggle_draw);
+    if (w.iconButton(u, if (a.loop) icons.repeat else icons.@"repeat-off", .{ .tint = if (a.loop) u.theme.colors.primary else null, .tooltip = if (a.loop) "Loop: on (Shift+L)" else "Loop: off (Shift+L)" }).clicked) a.act(.toggle_loop);
     if (w.iconButton(u, icons.scissors, .{ .tint = if (a.edit.on) u.theme.colors.primary else null, .tooltip = "Edit: cut on a timeline (R)" }).clicked) a.act(.toggle_edit);
     if (w.iconButton(u, icons.captions, .{ .tint = if (a.sub_choice == .off) u.theme.colors.on_surface_dim else null, .tooltip = "Subtitles (C)" }).clicked) a.act(.{ .toggle_menu = .subtitles });
     if (w.iconButton(u, icons.@"audio-lines", .{ .tooltip = "Audio track (A)" }).clicked) a.act(.{ .toggle_menu = .audio });
@@ -659,6 +662,7 @@ pub fn keymap(keysym: u32, repeat: bool, editing: bool) ?App.Action {
     }) |act| return act;
     return switch (keysym) {
         'r' => if (repeat) null else .toggle_edit,
+        'L' => if (repeat) null else .toggle_loop, // Shift+L (l is +10 s)
         ' ', 'k' => if (repeat) null else .toggle_pause,
         0xff51 => .{ .seek_by = .{ .s = -5, .scrub = repeat } }, // Left
         0xff53 => .{ .seek_by = .{ .s = 5, .scrub = repeat } }, // Right
@@ -706,4 +710,7 @@ test "keymap: repeats scrub, toggles don't repeat" {
     try std.testing.expectEqual(App.Action{ .edit = .undo }, keymap('z', false, true).?);
     try std.testing.expectEqual(App.Action.undo_drawing, keymap('z', false, false).?);
     try std.testing.expectEqual(App.Action.toggle_pause, keymap(' ', false, true).?);
+    // Shift+L loops; plain l still seeks.
+    try std.testing.expectEqual(App.Action.toggle_loop, keymap('L', false, false).?);
+    try std.testing.expectEqual(@as(f32, 10), keymap('l', false, false).?.seek_by.s);
 }

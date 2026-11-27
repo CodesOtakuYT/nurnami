@@ -88,6 +88,8 @@ pub const Action = union(enum) {
     export_drawings,
     /// Edit mode: cut the file on a timeline (Edit).
     toggle_edit,
+    /// Start over at the end (the file, or the cut while editing).
+    toggle_loop,
     edit: Edit.Op,
     quit,
 };
@@ -175,6 +177,8 @@ trackers: std.ArrayList(*annotate.Tracker) = .empty,
 track_refresh_at: i64 = 0,
 /// Edit mode: the cut timeline of the current file, its preview and export.
 edit: Edit = .{},
+/// Loop at the end (kept across files).
+loop: bool = false,
 /// The drag in Ui.State.drag is the timeline strip's (not the seek bar's).
 edit_dragging: bool = false,
 quit: bool = false,
@@ -276,6 +280,7 @@ fn openPlayer(a: *App, path: [:0]const u8) !*rtm.Player {
     const p = try rtm.Player.create(a.rt, a.win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = a.win_layout });
     a.osd.raise(); // controls stay above the new video
     p.setVolume(if (a.muted) 0 else a.volume);
+    p.loop_on_end = a.loop;
     const title = try std.fmt.allocPrintSentinel(a.rt.gpa, "{s} — nurnami-play", .{std.fs.path.basename(path)}, 0);
     defer a.rt.gpa.free(title);
     a.win.wl_window.setTitle(title);
@@ -425,7 +430,8 @@ fn actOrFail(a: *App, action: Action) !void {
         .frame_step => |d| {
             p.setPaused(true);
             const frame: i64 = if (p.view.queue.fps_ns > 0) p.view.queue.fps_ns else std.time.ns_per_s / 30;
-            try p.seek(p.position() + d * frame, .exact);
+            // Editing: through the cut (across clip edges, skipping what's cut out).
+            if (a.edit.on) try a.edit.step(a, d) else try p.seek(p.position() + d * frame, .exact);
             a.say(icons.@"step-forward", "Frame {s}", .{if (d > 0) "→" else "←"});
         },
         .volume_by => |d| {
@@ -555,6 +561,11 @@ fn actOrFail(a: *App, action: Action) !void {
         },
         .export_drawings => try a.startExport(),
         .toggle_edit => try a.edit.toggle(a),
+        .toggle_loop => {
+            a.loop = !a.loop;
+            p.loop_on_end = a.loop;
+            a.say(if (a.loop) icons.repeat else icons.@"repeat-off", "{s}", .{if (a.loop) "Loop on" else "Loop off"});
+        },
         .edit => |op| try a.edit.apply(a, op),
         .quit => a.quit = true,
     }
