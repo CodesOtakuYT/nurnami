@@ -637,7 +637,32 @@ fn sourceMonitor(u: *Ui, a: *App) void {
         _ = u.text(.{}, "Click a file in Media to view it here", .{ .color = u.theme.colors.on_surface_dim });
         return;
     };
-    u.spacer(M.init().weighted(1)); // the picture shows through (its cell is above the controls)
+    // The picture shows through (its cell is above the controls); an audio-only
+    // file's waveform is drawn there instead.
+    {
+        const pic = u.box(M.init().fillMaxWidth().weighted(1).hoverable(), .{});
+        defer pic.end();
+        const file = a.session.project.sources.items[src.file];
+        if (!file.has_video and pic.interaction.rect.w > 1) {
+            const r = pic.interaction.rect;
+            const size: [2]u32 = .{ @intFromFloat(@ceil(r.w * u.scale)), @intFromFloat(@ceil(r.h * 0.6 * u.scale)) };
+            // A clip id of its own for the waveform cache (no timeline clip has it).
+            const wid: u64 = (@as(u64, 1) << 62) + src.file;
+            if (a.session.wantWave(.{ .clip = wid, .source = src.file, .t0 = 0, .t1 = file.duration, .size = size })) |img| {
+                const Wave = struct {
+                    tex: u32,
+                    uv: [2]f32,
+                    fn draw(ctx: *const anyopaque, p: Ui.Painter, rr: Ui.Rect) void {
+                        const wv: *const @This() = @ptrCast(@alignCast(ctx));
+                        p.image(.{ .x = rr.x, .y = rr.y + rr.h * 0.2, .w = rr.w, .h = rr.h * 0.6 }, wv.tex, .{ 0, 0, wv.uv[0], wv.uv[1] }, 0);
+                    }
+                };
+                const wv = u.frameAllocator().create(Wave) catch return;
+                wv.* = .{ .tex = img.sampled.slot(), .uv = img.uv };
+                _ = u.canvas(M.init().fillMaxSize(), .{ .ctx = wv, .draw = Wave.draw });
+            }
+        }
+    }
     const bar = u.row(M.init().fillMaxWidth().height(44).background(u.theme.colors.surface).padding(.xy(6, 4)), .{ .spacing = 2, .cross = .center });
     defer bar.end();
     const sp = src.player;

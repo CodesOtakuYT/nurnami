@@ -95,7 +95,13 @@ pub fn create(rt: *rt_mod.Runtime, device: *rt_mod.Device, o: Options) !*VideoSt
 /// Destroys every view (their layers), which destroys the stream.
 pub fn destroy(s: *VideoStream) void {
     if (s.views.items.len == 0) return s.free();
-    while (s.views.items.len > 0) s.views.items[s.views.items.len - 1].destroy();
+    // The last view going frees the stream: don't look at it after that.
+    while (true) {
+        const n = s.views.items.len;
+        if (n == 0) return;
+        s.views.items[n - 1].destroy();
+        if (n == 1) return;
+    }
 }
 
 /// A new view of this stream: a layer under `parent` (on the stream's device).

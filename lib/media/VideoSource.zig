@@ -140,9 +140,10 @@ pub const Options = struct {
     canvas: ?[2]u32 = null,
 };
 
-/// A decoder and the file it has open.
+/// A decoder and the file it has open (none until a span needs one: a track
+/// that's all gap never opens a file).
 const Lane = struct {
-    dec: *Decoder,
+    dec: ?*Decoder,
     source: u32,
 };
 
@@ -162,16 +163,16 @@ pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converte
         d.* = try gpa.dupe(u8, x);
         made += 1;
     }
-    // Both lanes start on the first span's file.
-    const first: u32 = if (o.list) |l| blk: {
+    // Both lanes start on the first span's file (none if it's all gap).
+    const first: ?u32 = if (o.list) |l| blk: {
         for (l.spans) |sp| if (!sp.isGap()) break :blk sp.source;
-        break :blk 0;
+        break :blk null;
     } else 0;
-    const dec = try Decoder.open(gpa, device, paths[first]);
-    errdefer dec.close();
-    const second = try Decoder.open(gpa, device, paths[first]);
-    errdefer second.close();
-    const list = if (o.list) |l| try l.clone(gpa) else try EditList.whole(gpa, dec.durationNs());
+    const dec: ?*Decoder = if (first) |f| try Decoder.open(gpa, device, paths[f]) else null;
+    errdefer if (dec) |d| d.close();
+    const second: ?*Decoder = if (first) |f| try Decoder.open(gpa, device, paths[f]) else null;
+    errdefer if (second) |d| d.close();
+    const list = if (o.list) |l| try l.clone(gpa) else try EditList.whole(gpa, dec.?.durationNs());
     s.* = .{
         .gpa = gpa,
         .ctx = device.ctx,
@@ -179,8 +180,8 @@ pub fn create(gpa: std.mem.Allocator, device: *Device, heap: *gpu.Heap, converte
         .converter = converter,
         .device = device,
         .paths = paths,
-        .duration_ns = dec.durationNs(),
-        .lanes = .{ .{ .dec = dec, .source = first }, .{ .dec = second, .source = first } },
+        .duration_ns = if (dec) |d| d.durationNs() else list.total,
+        .lanes = .{ .{ .dec = dec, .source = first orelse EditList.gap }, .{ .dec = second, .source = first orelse EditList.gap } },
         .canvas = o.canvas,
         .fit = try gpu.Shader.create(device.ctx, spirv.@"fit.comp"),
         .consumer_timeline = consumer_timeline,
@@ -215,7 +216,7 @@ pub fn destroy(s: *VideoSource) void {
     }
     gpu.Shader.destroy(s.ctx, s.fit);
     s.rec.deinit(s.ctx);
-    for (s.lanes) |l| l.dec.close();
+    for (s.lanes) |l| if (l.dec) |d| d.close();
     for (s.paths) |x| s.gpa.free(x);
     s.gpa.free(s.paths);
     s.ready_ev.deinit();
@@ -304,12 +305,12 @@ const Play = struct {
     };
 
     fn dropPreroll(p: *Play) void {
-        if (p.preroll == .ready) p.pre.dec.release(p.preroll.ready.frame);
+        if (p.preroll == .ready) p.pre.dec.?.release(p.preroll.ready.frame);
         p.preroll = .idle;
     }
 
     fn dropFirst(p: *Play) void {
-        if (p.first) |f| p.cur.dec.release(f);
+        if (p.first) |f| p.cur.dec.?.release(f);
         p.first = null;
     }
 };
@@ -371,29 +372,29 @@ fn loop(s: *VideoSource) !void {
         const f = if (p.first) |x| blk: {
             p.first = null;
             break :blk x;
-        } else try p.cur.dec.next() orelse {
+        } else try p.cur.dec.?.next() orelse {
             std.debug.assert(s.free.push(fr));
             if (!try s.join(&p)) try s.ended(&ring, seen_gen);
             continue;
         };
         const sp = p.list.spans[p.span];
         if (f.pts_ns >= sp.out) {
-            p.cur.dec.release(f);
+            p.cur.dec.?.release(f);
             std.debug.assert(s.free.push(fr));
             if (!try s.join(&p)) try s.ended(&ring, seen_gen);
             continue;
         }
-        defer p.cur.dec.release(f);
+        defer p.cur.dec.?.release(f);
         if (p.drop_before) |t| {
             // Decode everything again for the last stretch so the target frame itself
             // (which may be a non-reference frame) is decoded.
-            if (f.pts_ns + 300 * std.time.ns_per_ms >= t) p.cur.dec.skipNonRef(false);
+            if (f.pts_ns + 300 * std.time.ns_per_ms >= t) p.cur.dec.?.skipNonRef(false);
             if (f.pts_ns + 1_000_000 < t) {
                 std.debug.assert(s.free.push(fr)); // before the target: not delivered
                 continue;
             }
             p.drop_before = null;
-            p.cur.dec.skipNonRef(false);
+            p.cur.dec.?.skipNonRef(false);
         }
         try s.deliver(f, fr, p.list.timelineOf(p.pass, p.span, f.pts_ns));
         // The preroll goes on alongside (a step per frame delivered; more while the
@@ -404,14 +405,15 @@ fn loop(s: *VideoSource) !void {
 
 /// The decoder of `lane` on file `source` (reopened on a different file).
 fn ensure(s: *VideoSource, lane: *Lane, source: u32) !void {
-    if (lane.source == source) return;
+    if (lane.dec != null and lane.source == source) return;
     const path = blk: {
         s.list_lock.lock();
         defer s.list_lock.unlock();
         break :blk try s.gpa.dupe(u8, s.paths[source]);
     };
     defer s.gpa.free(path);
-    lane.dec.close();
+    if (lane.dec) |d| d.close();
+    lane.dec = null;
     lane.dec = try Decoder.open(s.gpa, s.device, path);
     lane.source = source;
 }
@@ -451,8 +453,8 @@ fn enter(s: *VideoSource, p: *Play, pass: i64, span: usize, at: ?i64, exact: boo
     p.blank_at = null;
     const src = if (at) |t| p.list.locate(t).source else sp.in;
     try s.ensure(p.cur, sp.source);
-    try p.cur.dec.seek(@max(0, src));
-    p.cur.dec.skipNonRef(exact);
+    try p.cur.dec.?.seek(@max(0, src));
+    p.cur.dec.?.skipNonRef(exact);
     p.drop_before = if (exact) src else null;
 }
 
@@ -499,8 +501,8 @@ fn prerollStep(s: *VideoSource, p: *Play) !bool {
     switch (p.preroll) {
         .idle => {
             try s.ensure(p.pre, p.list.spans[n.span].source);
-            try p.pre.dec.seek(in);
-            p.pre.dec.skipNonRef(true);
+            try p.pre.dec.?.seek(in);
+            p.pre.dec.?.skipNonRef(true);
             p.preroll = .{ .decoding = want };
             return true;
         },
@@ -509,16 +511,16 @@ fn prerollStep(s: *VideoSource, p: *Play) !bool {
                 p.preroll = .idle; // the list or looping changed: start over
                 return true;
             }
-            const f = try p.pre.dec.next() orelse {
+            const f = try p.pre.dec.?.next() orelse {
                 p.preroll = .{ .failed = t };
                 return false;
             };
-            if (f.pts_ns + 300 * std.time.ns_per_ms >= in) p.pre.dec.skipNonRef(false);
+            if (f.pts_ns + 300 * std.time.ns_per_ms >= in) p.pre.dec.?.skipNonRef(false);
             if (f.pts_ns + 1_000_000 < in) {
-                p.pre.dec.release(f);
+                p.pre.dec.?.release(f);
                 return true;
             }
-            p.pre.dec.skipNonRef(false);
+            p.pre.dec.?.skipNonRef(false);
             p.preroll = .{ .ready = .{ .at = t, .frame = f } };
             return false;
         },

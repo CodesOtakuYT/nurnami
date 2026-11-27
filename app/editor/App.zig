@@ -15,6 +15,7 @@ const text = rtm.text;
 const flex = rtm.flex;
 const sys = rtm.sys;
 const vector = rtm.vector;
+const media = rtm.media;
 const fonts = @import("test_fonts");
 const icons = @import("icons");
 const lui = @import("ui");
@@ -60,6 +61,10 @@ preview_at: [4]f32 = .{ 0, 0, 0, 0 },
 /// The source monitor: a player of one bin file, its marks, its cell.
 source: ?struct { player: *rtm.Player, file: u32, in: ?i64 = null, out: ?i64 = null } = null,
 source_cell: flex.Node = undefined,
+/// A file to show in the source monitor: opened in `update`, outside the UI's
+/// frame (replacing a player destroys its layer, which can't happen while the
+/// frame is being prepared).
+source_pending: ?u32 = null,
 source_at: [4]f32 = .{ 0, 0, 0, 0 },
 /// The panel keys go to (the last one pressed in).
 focus: Panel = .preview,
@@ -218,7 +223,7 @@ fn actOrFail(a: *App, action: Action) !void {
             a.view.start = @max(0, head - @as(i64, @intFromFloat(hx * a.view.ns_per_px)));
         },
         .edit => |op| try a.session.apply(op),
-        .source_open => |i| try a.openSource(i),
+        .source_open => |i| a.source_pending = i,
         .source_toggle => if (a.source) |src| {
             const sp = src.player;
             if (sp.finished()) try sp.seek(src.in orelse 0, .exact);
@@ -260,11 +265,25 @@ fn openSource(a: *App, i: u32) !void {
         src.player.destroy();
         a.source = null;
     }
-    const path = a.session.project.sources.items[i].path;
-    const p = try rtm.Player.create(a.rt, a.win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = a.source_cell });
+    const src = a.session.project.sources.items[i];
+    const path = src.path;
+    // An audio-only file plays as a project of its one audio track (the picture
+    // stays black: its waveform is drawn over it).
+    const p = if (src.has_video) try rtm.Player.create(a.rt, a.win.root, .{ .path = path, .width = 1280, .height = 720, .looping = false, .letterbox = a.source_cell }) else blk: {
+        const gpa = a.rt.gpa;
+        const whole = try media.EditList.init(gpa, &.{.{ .in = 0, .out = src.duration }});
+        defer whole.deinit(gpa);
+        const nothing = try media.EditList.init(gpa, &.{.{ .source = media.EditList.gap, .in = 0, .out = src.duration }});
+        defer nothing.deinit(gpa);
+        break :blk try rtm.Player.createProject(a.rt, a.win.root, .{ .paths = &.{path}, .video = &.{nothing}, .audio = &.{.{ .list = whole }}, .canvas = .{ 64, 36 }, .width = 64, .height = 36, .letterbox = a.source_cell, .transforms = .{ .ctx = a, .at = noTransform } });
+    };
     p.setPaused(true);
     a.overlay.raise(); // the panels stay above it
     a.source = .{ .player = p, .file = i };
+}
+
+fn noTransform(_: *anyopaque, _: usize, _: i64) media.Composite.Transform {
+    return .{};
 }
 
 /// Monitor `cell`'s place: where the dock shows panel `p` (1×1 when hidden).
@@ -282,6 +301,10 @@ fn placeCell(a: *App, cell: flex.Node, p: Panel, last: *[4]f32) void {
 /// Per frame, before the runtime ticks: the monitors follow their panels; files
 /// dropped on the window go into the bin.
 pub fn update(a: *App) !void {
+    if (a.source_pending) |i| {
+        a.source_pending = null;
+        a.openSource(i) catch |e| a.toastf(icons.@"circle-alert", "Can't open it: {t}", .{e});
+    }
     a.placeCell(a.preview_cell, .preview, &a.preview_at);
     a.placeCell(a.source_cell, .source, &a.source_at);
     // One monitor plays at a time.
