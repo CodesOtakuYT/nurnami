@@ -83,6 +83,7 @@ pub const Action = union(enum) {
     set_brush_width: f32,
     /// Frames a new stroke stays on (from the current one); 0 = until deleted.
     set_hold: u32,
+    toggle_track,
     export_drawings,
     quit,
 };
@@ -105,6 +106,8 @@ pub const Draw = struct {
     /// Fraction of the frame height at full pressure.
     width: f32 = 0.008,
     hold: u32 = 0,
+    /// New strokes follow the motion of what they're drawn on (annotate.Tracker).
+    track: bool = false,
 };
 
 rt: *rtm.Runtime,
@@ -162,6 +165,8 @@ interpolate: bool = false,
 spectrum: bool = false,
 analyser: ?Analyser = null,
 export_job: ?*annotate.ExportJob = null,
+/// Strokes being tracked (one job each).
+trackers: std.ArrayList(*annotate.Tracker) = .empty,
 quit: bool = false,
 
 // layout (owned; freed after the layers)
@@ -232,6 +237,11 @@ pub fn deinit(a: *App) void {
     a.ui.deinit();
     a.spinner.deinit(&a.dev.ctx, &a.dev.heap);
     if (a.export_job) |j| _ = j.join() catch {};
+    for (a.trackers.items) |j| {
+        const r = j.join();
+        if (r.track) |t| t.deinit(a.rt.gpa) else |_| {}
+    }
+    a.trackers.deinit(a.rt.gpa);
     if (a.analyser) |*an| an.deinit(&a.dev.ctx);
     a.drawing.deinit(&a.dev.ctx, &a.dev.heap);
     if (a.drawing_scene) |*s| s.deinit();
@@ -312,7 +322,13 @@ fn play(a: *App, i: usize) !void {
     a.player = try a.openPlayer(a.playlist.items[i]);
     a.player.view.setInterpolate(a.interpolate);
     a.player.view.setSpectrum(a.spectrum);
-    // Drawings belong to their file.
+    // Drawings belong to their file (and so do tracking jobs: stroke ids restart).
+    for (a.trackers.items) |j| {
+        j.cancel();
+        const r = j.join();
+        if (r.track) |t| t.deinit(a.rt.gpa) else |_| {}
+    }
+    a.trackers.clearRetainingCapacity();
     a.annotations.deinit();
     a.annotations = annotate.Annotations.init(a.rt.gpa);
     try a.player.setSpeed(speed);
@@ -510,6 +526,10 @@ fn actOrFail(a: *App, action: Action) !void {
         .set_brush_color => |i| a.draw.color = @min(i, brush_colors.len - 1),
         .set_brush_width => |wd| a.draw.width = std.math.clamp(wd, 0.002, 0.05),
         .set_hold => |h| a.draw.hold = h,
+        .toggle_track => {
+            a.draw.track = !a.draw.track;
+            a.say(icons.crosshair, "{s}", .{if (a.draw.track) "Tracking: new strokes follow what they're drawn on" else "Tracking off"});
+        },
         .export_drawings => try a.startExport(),
         .quit => a.quit = true,
     }
@@ -599,8 +619,35 @@ fn startExport(a: *App) !void {
     a.say(icons.@"file-video", "Exporting {s}…", .{std.fs.path.basename(out)});
 }
 
+/// A stroke just finished: track it if tracking is on.
+pub fn strokeEnded(a: *App) void {
+    if (!a.draw.track) return;
+    const s = a.annotations.last() orelse return;
+    const j = annotate.Tracker.start(a.rt.gpa, &a.dev.ctx, &a.dev.heap, a.player.path, s, .{}) catch |e| return a.say(icons.@"circle-alert", "Tracking failed: {t}", .{e});
+    a.trackers.append(a.rt.gpa, j) catch {
+        const r = j.join();
+        if (r.track) |t| t.deinit(a.rt.gpa) else |_| {}
+    };
+}
+
 /// Per frame: an export that finished, and the drawing shown on this frame.
 fn updateDrawing(a: *App) void {
+    // Finished tracking jobs: their strokes start following.
+    var ti: usize = 0;
+    while (ti < a.trackers.items.len) {
+        const j = a.trackers.items[ti];
+        if (!j.done()) {
+            ti += 1;
+            continue;
+        }
+        _ = a.trackers.swapRemove(ti);
+        const r = j.join();
+        if (r.track) |t| {
+            const secs = @as(f64, @floatFromInt(t.frames[t.frames.len - 1] - t.frames[0])) / 1e9;
+            a.annotations.setTrack(r.id, t);
+            a.say(icons.crosshair, "Tracked {d:.1} s", .{secs});
+        } else |e| a.say(icons.@"circle-alert", "Tracking failed: {t}", .{e});
+    }
     if (a.export_job) |j| if (j.done()) {
         a.export_job = null;
         if (j.join()) |st| {

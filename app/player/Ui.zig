@@ -342,7 +342,10 @@ fn drawingLayer(u: *Ui, a: *App) void {
     const n = @min(buf.len, ink.points.len);
     for (ink.points[0..n], buf[0..n]) |p, *q| q.* = .{ .at = p.at, .pressure = p.pressure };
     a.annotations.add(buf[0..n]) catch {};
-    if (ink.ended) a.annotations.end() catch {};
+    if (ink.ended) {
+        a.annotations.end() catch {};
+        a.strokeEnded();
+    }
 }
 
 /// Draw mode's tools: brush colors, width, how many frames a stroke stays, undo /
@@ -378,6 +381,11 @@ fn drawToolbar(u: *Ui, a: *App) void {
             const lab = if (h == 0) "∞" else std.fmt.allocPrint(u.frameAllocator(), "{d}f", .{h}) catch "";
             if (w.chip(u, lab, if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.08 }, if (on) u.theme.colors.on_primary else u.theme.colors.on_surface_dim, M.init().clickable()).clicked) a.act(.{ .set_hold = h });
         }
+    }
+    if (w.iconButton(u, icons.crosshair, .{ .size = 34, .icon_size = 18, .tint = if (a.draw.track) u.theme.colors.primary else null, .tooltip = if (a.draw.track) "Tracking: on — strokes follow motion (T)" else "Tracking: off (T)" }).clicked) a.act(.toggle_track);
+    if (a.trackers.items.len > 0) {
+        _ = u.icon(.{}, icons.@"scan-search", 18, u.theme.colors.primary);
+        u.animating = true; // finished jobs are picked up per frame
     }
     if (w.iconButton(u, icons.undo, .{ .size = 34, .icon_size = 18, .tooltip = "Undo (Z)" }).clicked) a.act(.undo_drawing);
     if (w.iconButton(u, icons.redo, .{ .size = 34, .icon_size = 18, .tooltip = "Redo (Y)" }).clicked) a.act(.redo_drawing);
@@ -506,6 +514,7 @@ pub fn keymap(keysym: u32, repeat: bool) ?App.Action {
         'e' => if (repeat) null else .toggle_draw,
         'i' => if (repeat) null else .toggle_interpolate,
         'v' => if (repeat) null else .toggle_spectrum,
+        't' => if (repeat) null else .toggle_track,
         'z' => .undo_drawing,
         'y' => .redo_drawing,
         0xffff => if (repeat) null else .clear_frame_drawing, // Delete

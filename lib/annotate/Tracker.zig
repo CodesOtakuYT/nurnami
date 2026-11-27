@@ -31,6 +31,7 @@ thread: std.Thread = undefined,
 /// Progress: media time tracked so far (ns past t0), and when done.
 tracked_ns: std.atomic.Value(i64) = .init(0),
 finished: std.atomic.Value(bool) = .init(false),
+stop: std.atomic.Value(bool) = .init(false),
 result: anyerror!root.Track = error.NotFinished,
 
 /// Track `stroke` (copied) in the video at `path`.
@@ -43,6 +44,11 @@ pub fn start(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, p
     j.* = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .path = try gpa.dupe(u8, path), .id = stroke.id, .t0 = stroke.t0, .t1 = stroke.t1, .points = pts, .o = o };
     j.thread = try std.Thread.spawn(.{}, run, .{j});
     return j;
+}
+
+/// Ask the job to stop early (it finishes with what it tracked so far).
+pub fn cancel(j: *Tracker) void {
+    j.stop.store(true, .release);
 }
 
 pub fn done(j: *const Tracker) bool {
@@ -104,7 +110,7 @@ fn work(j: *Tracker) !root.Track {
     while (try dec.next()) |f| {
         defer dec.release(f);
         if (f.pts_ns < j.t0) continue;
-        if (f.pts_ns >= j.t1 or f.pts_ns - j.t0 > j.o.max_ns) break;
+        if (f.pts_ns >= j.t1 or f.pts_ns - j.t0 > j.o.max_ns or j.stop.load(.acquire)) break;
         if (slots[0] == null) {
             for (&slots) |*sl| {
                 const id = try ctx.resources.createImage(ctx, "annotate: tracking frame", .{ .format = .r8g8b8a8_unorm, .extent = .{ .width = f.width, .height = f.height }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
