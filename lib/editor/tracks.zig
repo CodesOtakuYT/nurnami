@@ -181,10 +181,14 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     const it = box.interaction;
     // Last frame's layout (0 on the very first: nothing to fit to yet).
     const width = @max(1, it.rect.w);
+    const resized = view.width != it.rect.w;
     view.width = it.rect.w;
     const dur = if (p.duration() > 0) p.duration() else std.time.ns_per_s;
+    // Fitted: grows with the project, and re-fits when the panel is resized —
+    // but a shorter project (a trim, a delete) doesn't zoom in under the hand.
     if (view.fit and it.rect.w > 1) {
-        view.ns_per_px = @as(f64, @floatFromInt(dur)) * 1.02 / width;
+        const want = @as(f64, @floatFromInt(dur)) * 1.02 / width;
+        if (resized or want > view.ns_per_px) view.ns_per_px = want;
         view.start = 0;
     }
     const head = s.playhead();
