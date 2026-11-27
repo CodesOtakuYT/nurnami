@@ -42,6 +42,9 @@ pub fn Shell(comptime Panel: type) type {
 
         pub const Options = struct {
             title: [:0]const u8,
+            /// The panels' default arrangement (laid out at start, and again on
+            /// "Reset layout").
+            layout: *const fn (d: *lui.Dock(Panel)) void,
             size: [2]u32 = .{ 1600, 900 },
             background: [4]f32 = .{ 0.012, 0.012, 0.016, 1 },
             font: []const u8,
@@ -69,6 +72,7 @@ pub fn Shell(comptime Panel: type) type {
         overlay_layout: flex.Node,
         title_buf: [256]u8 = undefined,
         title_len: usize = 0,
+        layout: *const fn (d: *lui.Dock(Panel)) void = undefined,
         /// The title bar: a press on it (a drag past a few px moves the window),
         /// the last press (two quick ones maximize).
         bar_press: ?[2]f32 = null,
@@ -102,6 +106,8 @@ pub fn Shell(comptime Panel: type) type {
             s.overlay_layout.add(fill);
             s.overlay.layout = s.overlay_layout;
             _ = try s.overlay.addView(.{ .node = fill, .handler = .{ .ctx = s, .prepare = prepare, .render = render, .input = input } });
+            s.layout = o.layout;
+            s.layout(&s.dock);
         }
 
         /// Native layers (players …) went first (they live in the window's tree).
@@ -163,6 +169,10 @@ pub fn Shell(comptime Panel: type) type {
         /// Per frame, before the runtime ticks: native layers follow their panels,
         /// the cursor follows the interface, frames keep coming while anything moves.
         pub fn update(s: *Self) void {
+            if (s.dock.reset_asked) {
+                s.dock.reset();
+                s.layout(&s.dock);
+            }
             for (s.cells.items) |*c| {
                 const r = s.dock.rectOf(c.panel) orelse Ui.Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
                 const at: [4]f32 = .{ r.x, r.y, @max(1, r.w), @max(1, r.h - c.bottom) };

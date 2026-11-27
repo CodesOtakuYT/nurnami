@@ -44,12 +44,14 @@ pub const Dashboard = struct {
     scanned_once: bool = false,
     sampled_at: i64 = 0,
 
+    fn defaultLayout(k: *@TypeOf(@as(Dashboard, undefined).shell.dock)) void {
+        k.setRoot(k.split(false, 0.34, k.split(true, 0.62, k.leaf(&.{.runs}), k.leaf(&.{.usage})), k.leaf(&.{.output})));
+    }
+
     /// In place (the shell's views point back at it).
     pub fn init(d: *Dashboard, rt: *rtm.Runtime, io: std.Io, env: *const std.process.Environ.Map) !void {
         d.* = .{ .gpa = rt.gpa, .rt = rt, .io = io, .dir = try runs.dir(rt.gpa, env) };
-        try d.shell.init(rt, .output, .{ .title = "nurnami-runs", .size = .{ 1500, 900 }, .font = fonts.inter_regular, .host = .{ .ctx = d, .frame = frame, .label = label, .content = content, .busy = busy } });
-        const k = &d.shell.dock;
-        k.setRoot(k.split(false, 0.34, k.split(true, 0.62, k.leaf(&.{.runs}), k.leaf(&.{.usage})), k.leaf(&.{.output})));
+        try d.shell.init(rt, .output, .{ .title = "nurnami-runs", .size = .{ 1500, 900 }, .layout = defaultLayout, .font = fonts.inter_regular, .host = .{ .ctx = d, .frame = frame, .label = label, .content = content, .busy = busy } });
         d.scan();
     }
 

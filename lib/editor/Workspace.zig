@@ -140,17 +140,19 @@ pub const Options = struct {
     files: []const []const u8,
 };
 
+/// (media | source | program | inspector) over the timeline.
+fn defaultLayout(d: *@TypeOf(@as(Workspace, undefined).shell.dock)) void {
+    const row = d.split(false, 0.15, d.leaf(&.{.media}), d.split(false, 0.45, d.leaf(&.{.source}), d.split(false, 0.72, d.leaf(&.{.preview}), d.leaf(&.{.inspector}))));
+    d.setRoot(d.split(true, 0.64, row, d.leaf(&.{.timeline})));
+}
+
 /// In place: the window's views and the session point back at it. The runtime's
 /// process (rt.setProcess) is set (documents, state).
 pub fn init(a: *Workspace, rt: *rtm.Runtime, o: Options) !void {
     const gpa = rt.gpa;
     a.* = .{ .rt = rt };
-    try a.shell.init(rt, .preview, .{ .title = app_name, .font = fonts.inter_regular, .host = .{ .ctx = a, .frame = panels.frame, .label = panels.panelLabel, .content = panels.content, .prepare = prepareGpu, .busy = busy, .overlay = panels.overlay } });
+    try a.shell.init(rt, .preview, .{ .title = app_name, .font = fonts.inter_regular, .layout = defaultLayout, .host = .{ .ctx = a, .frame = panels.frame, .label = panels.panelLabel, .content = panels.content, .prepare = prepareGpu, .busy = busy, .overlay = panels.overlay } });
     errdefer a.shell.deinit();
-    // (media | source | program | inspector) over the timeline.
-    const d = &a.shell.dock;
-    const row = d.split(false, 0.15, d.leaf(&.{.media}), d.split(false, 0.45, d.leaf(&.{.source}), d.split(false, 0.72, d.leaf(&.{.preview}), d.leaf(&.{.inspector}))));
-    d.setRoot(d.split(true, 0.64, row, d.leaf(&.{.timeline})));
     // The monitors' pictures: above their 44 px of controls.
     a.preview_cell = try a.shell.cell(.preview, 44);
     a.source_cell = try a.shell.cell(.source, 44);

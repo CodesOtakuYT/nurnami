@@ -2,7 +2,9 @@
 //! or stacked, at a ratio) and leaves (tabs of panels, one shown). Drag a
 //! splitter to resize; click a tab to show its panel; drag a tab onto a panel to
 //! move it there — an edge splits that panel, the middle adds a tab. A leaf left
-//! empty closes and its sibling takes its place.
+//! empty closes and its sibling takes its place. A tab's menu (right-click)
+//! stacks it with another panel, or asks for the layout to be reset
+//! (`reset_asked`: the host rebuilds its default).
 //!
 //! The host owns the `Dock` (state across frames) and draws each panel's
 //! contents (`Host.content`); `rectOf` says where a shown panel is (e.g. to place
@@ -50,6 +52,18 @@ pub fn Dock(comptime Panel: type) type {
         /// A tab dropped this frame: moved once the tree is drawn (moving it
         /// mid-draw frees nodes the drawing is still in).
         dropped: ?struct { panel: Panel, leaf: u8, zone: Zone } = null,
+        /// "Reset layout" was picked: the host clears (`reset`) and lays out its
+        /// default again.
+        reset_asked: bool = false,
+
+        /// Empty: no panels anywhere (lay out again with `leaf`/`split`/`setRoot`).
+        pub fn reset(d: *Self) void {
+            d.nodes = @splat(.{});
+            d.root = none;
+            d.drag = null;
+            d.dropped = null;
+            d.reset_asked = false;
+        }
 
         // ── building ──
 
@@ -248,6 +262,7 @@ pub fn Dock(comptime Panel: type) type {
                                     if (d.dropAt(dr.at)) |dz| d.dropped = .{ .panel = dr.panel, .leaf = dz.leaf, .zone = dz.zone };
                                 } else d.nodes[i].active = @intCast(k);
                             };
+                            d.tabMenu(u, t, p, i, host);
                         }
                     }
                     const content = u.box(M.init().fillMaxWidth().weighted(1).hoverable(), .{});
@@ -256,6 +271,24 @@ pub fn Dock(comptime Panel: type) type {
                     content.end();
                 },
             }
+        }
+
+        /// A tab's menu: stack it with each other panel group, reset the layout.
+        fn tabMenu(d: *Self, u: *Ui, t: Ui.Interaction, p: Panel, from: u8, host: Host) void {
+            const fa = u.frameAllocator();
+            var items: std.ArrayList(Ui.ContextItem) = .empty;
+            var targets: std.ArrayList(u8) = .empty;
+            for (d.nodes, 0..) |n, li| if (n.kind == .leaf and li != from and n.ntabs > 0) {
+                const label = std.fmt.allocPrint(fa, "Stack with {s}", .{host.label(n.tabs[0])}) catch return;
+                items.append(fa, .{ .label = label }) catch return;
+                targets.append(fa, @intCast(li)) catch return;
+            };
+            if (items.items.len > 0) items.append(fa, .{ .separator = true }) catch return;
+            items.append(fa, .{ .label = "Reset layout" }) catch return;
+            const k = w.contextMenu(u, t, 0xD0C0_0000 + @as(u64, @intFromEnum(p)), items.items) orelse return;
+            if (k < targets.items.len) {
+                d.dropped = .{ .panel = p, .leaf = targets.items[k], .zone = .center };
+            } else if (k == items.items.len - 1) d.reset_asked = true;
         }
 
         /// The leaf and zone under window point `at` (the outer quarter of a side:
