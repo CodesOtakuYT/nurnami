@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_descriptor_heap : require
 #extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 // Modes: 0 solid, 1 image (premultiplied texture × color), 2 coverage (color × r),
 // 3 gradient (color → color_end top to bottom, smoothstep-eased, dithered),
 // 4 line (capsule distance: round caps, 1 px antialiased edge).
@@ -16,6 +18,19 @@ layout(location = 4) flat in float radius;
 layout(location = 5) flat in uvec3 tex;
 layout(location = 6) flat in vec4 color_end;
 layout(location = 7) in float along;
+layout(location = 8) flat in vec4 clip;
+layout(location = 9) flat in float clip_radius;
+layout(push_constant, scalar) uniform Push { uint64_t quads; vec2 target_size; vec2 origin; } p;
+
+// Coverage of this pixel by the clip (rounded box), antialiased.
+float clipCoverage() {
+    vec2 pos = gl_FragCoord.xy - p.origin;
+    vec2 half_c = clip.zw * 0.5;
+    float r = min(clip_radius, min(half_c.x, half_c.y));
+    vec2 d = abs(pos - (clip.xy + half_c)) - (half_c - r);
+    float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+    return clamp(0.5 - dist, 0.0, 1.0);
+}
 layout(location = 0) out vec4 out_color;
 void main() {
     vec4 c = color;
@@ -23,7 +38,7 @@ void main() {
         // Distance to the segment [0, len] along x, minus the half-width.
         float t = clamp(local.x, 0.0, half_size.x);
         float dist = length(local - vec2(t, 0.0)) - radius;
-        out_color = c * clamp(0.5 - dist, 0.0, 1.0);
+        out_color = c * clamp(0.5 - dist, 0.0, 1.0) * clipCoverage();
         return;
     }
     if (tex.z == 3u) {
@@ -39,5 +54,5 @@ void main() {
         float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
         c *= clamp(0.5 - dist, 0.0, 1.0);
     }
-    out_color = c;
+    out_color = c * clipCoverage();
 }

@@ -72,6 +72,9 @@ offset: [2]f32 = .{ 0, 0 },
 /// parent's content origin (then `offset`), never changing the parent's size —
 /// so it can't move what's under the pointer that made it appear.
 floating: bool = false,
+/// Children are drawn (and hit) only inside this element's bounds (rounded by
+/// `radius`).
+clip: bool = false,
 
 pub const Cursor = enum { default, pointer, text, grab, grabbing, ew_resize };
 
@@ -186,6 +189,11 @@ pub fn hoverable(m: Modifier) Modifier {
 pub fn withCursor(m: Modifier, c: Cursor) Modifier {
     var r = m;
     r.cursor = c;
+    return r;
+}
+pub fn clipped(m: Modifier) Modifier {
+    var r = m;
+    r.clip = true;
     return r;
 }
 pub fn floatingOver(m: Modifier) Modifier {

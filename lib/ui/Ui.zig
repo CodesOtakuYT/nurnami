@@ -118,6 +118,8 @@ const Node = struct {
     style: TextStyle = .{},
     icon: u21 = 0,
     canvas: ?Canvas = null,
+    /// Scroll container: its remembered state (content offset, sizes).
+    scroll: ?*ScrollState = null,
     // results
     size: [2]f32 = .{ 0, 0 },
     rect: Rect = .{},
@@ -130,6 +132,27 @@ const none = std.math.maxInt(u32);
 const FontKey = struct { face: Theme.Face, px: u32 };
 
 const Slot = struct { bytes: []align(16) u8, frame: u64 };
+
+/// A scroll container's state (remembered at its identity).
+pub const ScrollState = struct {
+    /// Content scrolled out of view at the start (logical units, ≥ 0).
+    offset: f32 = 0,
+    /// From the last layout: the content's and the viewport's extent along the axis.
+    content: f32 = 0,
+    viewport: f32 = 0,
+    /// Dragging the scrollbar: pointer offset within the thumb.
+    grab: ?f32 = null,
+    horizontal: bool = false,
+
+    pub fn max(s: ScrollState) f32 {
+        return @max(0, s.content - s.viewport);
+    }
+    /// Scroll so [start, start+len) (content coordinates) is visible.
+    pub fn reveal(s: *ScrollState, start: f32, len: f32) void {
+        if (start < s.offset) s.offset = start else if (start + len > s.offset + s.viewport) s.offset = start + len - s.viewport;
+        s.offset = std.math.clamp(s.offset, 0, s.max());
+    }
+};
 
 gpa: std.mem.Allocator,
 theme: Theme,
@@ -288,7 +311,7 @@ pub fn end(u: *Ui) void {
     _ = u.measure(0, .{ .max_w = u.size[0], .max_h = u.size[1] });
     u.place(0, 0, 0);
     u.targets.clearRetainingCapacity();
-    u.collectTargets(0, .{ 0, 0 });
+    u.collectTargets(0, .{ 0, 0 }, everywhere);
     // Garbage-collect remembered state not touched this frame.
     var it = u.slots.iterator();
     var dead: std.ArrayList(u64) = .empty;
@@ -311,13 +334,29 @@ pub fn pointerIn(u: *const Ui, r: Rect) bool {
     return r.contains(p[0], p[1]);
 }
 
-fn collectTargets(u: *Ui, i: u32, origin: [2]f32) void {
+fn collectTargets(u: *Ui, i: u32, origin: [2]f32, clip: Rect) void {
     const n = &u.nodes.items[i];
     const o = .{ origin[0] + n.m.offset[0], origin[1] + n.m.offset[1] };
-    if (n.m.interactive) u.targets.append(u.gpa, .{ .id = n.id, .rect = .{ .x = n.rect.x + o[0], .y = n.rect.y + o[1], .w = n.rect.w, .h = n.rect.h }, .cursor = n.m.cursor }) catch @panic("oom");
+    const r: Rect = .{ .x = n.rect.x + o[0], .y = n.rect.y + o[1], .w = n.rect.w, .h = n.rect.h };
+    // Hit only where visible: clipped by every clipping ancestor.
+    if (n.m.interactive) {
+        const v = intersect(r, clip);
+        if (v.w > 0 and v.h > 0) u.targets.append(u.gpa, .{ .id = n.id, .rect = v, .cursor = n.m.cursor }) catch @panic("oom");
+    }
+    const inner_clip = if (n.m.clip) intersect(clip, r) else clip;
     var c = n.first;
-    while (c != none) : (c = u.nodes.items[c].next) u.collectTargets(c, o);
+    while (c != none) : (c = u.nodes.items[c].next) u.collectTargets(c, o, inner_clip);
 }
+
+fn intersect(a: Rect, b: Rect) Rect {
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    const x1 = @min(a.x + a.w, b.x + b.w);
+    const y1 = @min(a.y + a.h, b.y + b.h);
+    return .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) };
+}
+
+const everywhere: Rect = .{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 };
 
 fn freeShaped(u: *Ui) void {
     for (u.nodes.items) |*n| {
@@ -413,6 +452,85 @@ pub fn box(u: *Ui, m: Modifier, o: BoxOptions) Scope {
     u.nodes.items[s.node].content_align = o.content_align;
     return s;
 }
+
+pub const ScrollOptions = struct {
+    spacing: f32 = 0,
+    cross: Align = .start,
+    /// Logical units per wheel step.
+    step: f32 = 48,
+};
+
+/// A column whose content can be taller than it: wheel scrolls, the scrollbar on the
+/// right edge can be dragged, content outside is clipped (and can't be clicked).
+/// `state` gives access (reveal, offset) — e.g. `s.state.reveal(y, h)`.
+pub fn scrollColumn(u: *Ui, m: Modifier, o: ScrollOptions) ScrollScope {
+    return u.scrollable(.column, m, o);
+}
+
+/// A row that scrolls horizontally (wheel scrolls it; bar along the bottom).
+pub fn scrollRow(u: *Ui, m: Modifier, o: ScrollOptions) ScrollScope {
+    return u.scrollable(.row, m, o);
+}
+
+pub const ScrollScope = struct {
+    scope: Scope,
+    state: *ScrollState,
+    pub fn end(s: ScrollScope) void {
+        s.scope.end();
+    }
+};
+
+fn scrollable(u: *Ui, kind: Kind, m: Modifier, o: ScrollOptions) ScrollScope {
+    const s = u.open(kind, m.clipped().hoverable());
+    const n = &u.nodes.items[s.node];
+    n.spacing = o.spacing;
+    n.cross = o.cross;
+    const st = u.remember(ScrollState, .{ .horizontal = kind == .row });
+    u.nodes.items[s.node].scroll = st;
+    const it = s.interaction;
+    st.offset += it.scroll * o.step;
+    // Scrollbar drag: press within the bar's strip, then the thumb follows.
+    const along = if (st.horizontal) it.pointer[0] else it.pointer[1];
+    const across = if (st.horizontal) it.rect.h - it.pointer[1] else it.rect.w - it.pointer[0];
+    if (it.began and across <= 12 and st.content > st.viewport) st.grab = 0;
+    if (st.grab != null) {
+        if (!it.pressed) st.grab = null else {
+            const len = @max(24, st.viewport * st.viewport / @max(1, st.content));
+            st.offset = std.math.clamp((along - len / 2) / @max(1, st.viewport - len), 0, 1) * st.max();
+        }
+    }
+    st.offset = std.math.clamp(st.offset, 0, st.max());
+    return .{ .scope = s, .state = st };
+}
+
+/// A vertical list of `count` rows, each `row_height` tall, composing only the rows
+/// in view (plus a little margin): iterate `range()`, key each row by its index.
+pub fn lazyColumn(u: *Ui, m: Modifier, count: usize, row_height: f32) Lazy {
+    const sc = u.scrollColumn(m, .{});
+    const st = sc.state;
+    const view = if (st.viewport > 0) st.viewport else u.size[1];
+    const first: usize = @intFromFloat(@max(0, @floor(st.offset / row_height) - 2));
+    const last: usize = @min(count, @as(usize, @intFromFloat(@ceil((st.offset + view) / row_height) + 2)));
+    const lo = @min(first, last);
+    u.spacer(Modifier.init().height(@as(f32, @floatFromInt(lo)) * row_height));
+    return .{ .scroll = sc, .first = lo, .last = last, .count = count, .row_height = row_height };
+}
+
+pub const Lazy = struct {
+    scroll: ScrollScope,
+    first: usize,
+    last: usize,
+    count: usize,
+    row_height: f32,
+
+    pub fn range(l: Lazy) struct { i: usize, end: usize } {
+        return .{ .i = l.first, .end = l.last };
+    }
+    pub fn end(l: Lazy) void {
+        l.scroll.scope.ui.spacer(Modifier.init().height(@as(f32, @floatFromInt(l.count - l.last)) * l.row_height));
+        l.scroll.end();
+    }
+};
 
 /// Text (copied for this frame).
 pub fn text(u: *Ui, m: Modifier, s: []const u8, style: TextStyle) Interaction {
@@ -532,13 +650,22 @@ fn measure(u: *Ui, i: u32, c: Constraints) [2]f32 {
         .max_w = @max(0, @min(fixed_w orelse avail_w, m.max_width) - m.inner.horizontal()),
         .max_h = @max(0, @min(fixed_h orelse avail_h, m.max_height) - m.inner.vertical()),
     };
-    const content = u.measureContent(i, inner);
+    var content_c = inner;
+    if (n.scroll) |st| {
+        if (st.horizontal) content_c.max_w = std.math.inf(f32) else content_c.max_h = std.math.inf(f32);
+    }
+    const content = u.measureContent(i, content_c);
     n = &u.nodes.items[i];
     var w = fixed_w orelse (content[0] + m.inner.horizontal());
     var h = fixed_h orelse (content[1] + m.inner.vertical());
     w = std.math.clamp(w, m.min_width, @max(m.min_width, @min(m.max_width, @max(0, avail_w))));
     h = std.math.clamp(h, m.min_height, @max(m.min_height, @min(m.max_height, @max(0, avail_h))));
     n.size = .{ w, h };
+    if (n.scroll) |st| {
+        st.content = if (st.horizontal) content[0] else content[1];
+        st.viewport = if (st.horizontal) w - m.inner.horizontal() else h - m.inner.vertical();
+        st.offset = std.math.clamp(st.offset, 0, st.max());
+    }
     return .{ w + m.outer.horizontal(), h + m.outer.vertical() };
 }
 
@@ -666,7 +793,17 @@ fn ellipsize(u: *Ui, f: *txt.Font, s: []const u8, max_px: f32) []const u8 {
 fn place(u: *Ui, i: u32, x: f32, y: f32) void {
     const n = &u.nodes.items[i];
     n.rect = .{ .x = x + n.m.outer.left, .y = y + n.m.outer.top, .w = n.size[0], .h = n.size[1] };
-    const inner: Rect = .{ .x = n.rect.x + n.m.inner.left, .y = n.rect.y + n.m.inner.top, .w = n.rect.w - n.m.inner.horizontal(), .h = n.rect.h - n.m.inner.vertical() };
+    var inner: Rect = .{ .x = n.rect.x + n.m.inner.left, .y = n.rect.y + n.m.inner.top, .w = n.rect.w - n.m.inner.horizontal(), .h = n.rect.h - n.m.inner.vertical() };
+    if (n.scroll) |st| {
+        // Children laid out over the whole content, shifted by the offset.
+        if (st.horizontal) {
+            inner.x -= st.offset;
+            inner.w = @max(inner.w, st.content);
+        } else {
+            inner.y -= st.offset;
+            inner.h = @max(inner.h, st.content);
+        }
+    }
     switch (n.kind) {
         .box => {
             var ch = n.first;
@@ -821,8 +958,20 @@ fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
         .canvas => if (n.canvas) |c| c.draw(c.ctx, p, inner),
         else => {},
     }
+    const prev = if (n.m.clip) p.quads.pushClip(.{ r.x * u.scale, r.y * u.scale, r.w * u.scale, r.h * u.scale }, @min(n.m.radius, @min(r.w, r.h) / 2) * u.scale) else null;
     var ch = n.first;
     while (ch != none) : (ch = u.nodes.items[ch].next) u.drawNode(ch, p, o);
+    if (n.scroll) |st| drawScrollbar(p, r, st.*, u.theme.colors.on_surface);
+    if (prev) |c| p.quads.popClip(c);
+}
+
+/// A thin bar along the scrolling edge, only when the content overflows.
+fn drawScrollbar(p: Painter, r: Rect, s: ScrollState, color: [4]f32) void {
+    if (s.content <= s.viewport + 0.5) return;
+    const len = @max(24, s.viewport * s.viewport / s.content);
+    const pos = (s.viewport - len) * (s.offset / s.max());
+    const c = .{ color[0], color[1], color[2], if (s.grab != null) 0.7 else 0.35 };
+    if (s.horizontal) p.rect(.{ .x = r.x + pos, .y = r.y + r.h - 6, .w = len, .h = 4 }, c, 2) else p.rect(.{ .x = r.x + r.w - 6, .y = r.y + pos, .w = 4, .h = len }, c, 2);
 }
 
 fn drawText(u: *Ui, n: *Node, p: Painter, inner: Rect) void {
@@ -1017,4 +1166,53 @@ test "animate eases toward a target and reports it is moving" {
     try testing.expectEqual(@as(f32, 0), values[1]); // target just changed: starts from 0
     try testing.expect(values[2] > 0.8 and values[2] < 1); // halfway in time, ease-out
     try testing.expect(u.animating);
+}
+
+test "scroll column: content measured unbounded, clipped, wheel scrolls, clamped" {
+    var u = testUi();
+    defer u.deinit();
+    var offset: f32 = 0;
+    const script = [_][]const Input{ &.{}, &.{ .{ .motion = .{ 50, 50 } }, .{ .scroll = 3 } }, &.{.{ .scroll = 100 }} };
+    var last_child: Rect = .{};
+    for (script) |ev| {
+        for (ev) |e| u.feed(e);
+        u.begin(.{ 200, 200 }, 1, 0);
+        {
+            const sc = u.scrollColumn(Modifier.init().size(100, 100), .{ .step = 10 });
+            defer sc.end();
+            for (0..10) |k| {
+                u.key(k);
+                u.spacer(Modifier.init().fillMaxWidth().height(30));
+            }
+            offset = sc.state.offset;
+        }
+        u.end();
+        last_child = u.nodes.items[u.nodes.items.len - 1].rect;
+    }
+    try testing.expectEqual(@as(f32, 200), offset); // 300 content − 100 viewport
+    try testing.expectEqual(@as(f32, 270 - 200), last_child.y); // the last row moved up
+}
+
+test "lazy column composes only visible rows" {
+    var u = testUi();
+    defer u.deinit();
+    var composed: usize = 0;
+    for (0..2) |_| {
+        u.begin(.{ 200, 200 }, 1, 0);
+        {
+            const list = u.lazyColumn(Modifier.init().size(100, 100), 100_000, 20);
+            defer list.end();
+            composed = 0;
+            var r = list.range();
+            while (r.i < r.end) : (r.i += 1) {
+                u.key(r.i);
+                u.spacer(Modifier.init().fillMaxWidth().height(20));
+                composed += 1;
+            }
+        }
+        u.end();
+    }
+    try testing.expect(composed < 12);
+    const sc = u.nodes.items[1];
+    try testing.expectEqual(@as(f32, 100_000 * 20), sc.scroll.?.content);
 }

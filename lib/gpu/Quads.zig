@@ -37,7 +37,16 @@ pub const Quad = extern struct {
     mode: Mode = .solid,
     /// Gradient end color (bottom edge), linear premultiplied.
     color_end: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Clip: x, y, w, h in pixels, rounded by `clip_radius` (set from the batch's
+    /// current clip by `add`).
+    clip: [4]f32 = no_clip,
+    clip_radius: f32 = 0,
 };
+
+pub const no_clip: [4]f32 = .{ -1e9, -1e9, 2e9, 2e9 };
+
+/// The clip quads get stamped with (see pushClip).
+pub const Clip = struct { rect: [4]f32 = no_clip, radius: f32 = 0 };
 
 ctx: *const Context,
 heap: *Heap,
@@ -45,6 +54,7 @@ vs: Shader.Ref,
 fs: Shader.Ref,
 gpa: std.mem.Allocator,
 pending: std.ArrayList(Quad) = .empty,
+clip: Clip = .{},
 
 pub fn init(ctx: *const Context, heap: *Heap) !Quads {
     const g = try Shader.createGraphics(ctx, spirv.@"quad.vert", spirv.@"quad.frag");
@@ -58,7 +68,27 @@ pub fn deinit(self: *Quads) void {
 }
 
 pub fn add(self: *Quads, q: Quad) !void {
-    try self.pending.append(self.gpa, q);
+    var c = q;
+    c.clip = self.clip.rect;
+    c.clip_radius = self.clip.radius;
+    try self.pending.append(self.gpa, c);
+}
+
+/// Clip everything added from now on to `rect` (pixels), intersected with the
+/// current clip, with rounded corners; returns the previous clip for `popClip`.
+pub fn pushClip(self: *Quads, r: [4]f32, radius: f32) Clip {
+    const prev = self.clip;
+    const a = prev.rect;
+    const x0 = @max(a[0], r[0]);
+    const y0 = @max(a[1], r[1]);
+    const x1 = @min(a[0] + a[2], r[0] + r[2]);
+    const y1 = @min(a[1] + a[3], r[1] + r[3]);
+    self.clip = .{ .rect = .{ x0, y0, @max(0, x1 - x0), @max(0, y1 - y0) }, .radius = radius };
+    return prev;
+}
+
+pub fn popClip(self: *Quads, prev: Clip) void {
+    self.clip = prev;
 }
 
 /// A rectangle in an sRGB-encoded premultiplied API color, optionally rounded.
@@ -89,7 +119,7 @@ pub fn draw(self: *Quads, cmd: vk.CommandBufferProxy, rec: *Recorder, area: vk.R
     Shader.defaultGraphicsState(cmd, area);
     cmd.setColorBlendEnableEXT(0, &.{.true});
     Shader.bindGraphics(cmd, .{ .vs = self.vs, .fs = self.fs });
-    const Push = extern struct { quads: u64, target_size: [2]f32 };
-    Heap.push(cmd, &Push{ .quads = chunk.address, .target_size = .{ @floatFromInt(area.extent.width), @floatFromInt(area.extent.height) } });
+    const Push = extern struct { quads: u64, target_size: [2]f32, origin: [2]f32 };
+    Heap.push(cmd, &Push{ .quads = chunk.address, .target_size = .{ @floatFromInt(area.extent.width), @floatFromInt(area.extent.height) }, .origin = .{ @floatFromInt(area.offset.x), @floatFromInt(area.offset.y) } });
     cmd.draw(6, @intCast(n), 0, 0);
 }

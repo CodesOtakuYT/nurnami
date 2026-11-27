@@ -273,6 +273,10 @@ fn quadsCase(h: *H) !gpu.ImageId {
     // Line primitive: a diagonal and a horizontal segment, 4 px wide, round caps.
     try q.line(120, 70, 190, 110, 4, .{ 0.3, 0.9, 0.4, 1 });
     try q.line(120, 115, 180, 115, 4, .{ 1, 1, 1, 1 });
+    // Clip: a full-target rect drawn through a rounded 50×26 window.
+    const prev = q.pushClip(.{ 60, 92, 50, 26 }, 8);
+    try q.rect(0, 0, 200, 120, .{ 0.8, 0.2, 0.8, 1 }, 0);
+    q.popClip(prev);
 
     const cmd = try h.rec.begin(h.ctx);
     h.heap.bind(cmd);
