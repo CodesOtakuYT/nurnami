@@ -12,6 +12,7 @@ const lui = @import("ui");
 const Ui = lui.Ui;
 const M = lui.Modifier;
 const runs = @import("runs");
+const sysmon = @import("sysmon");
 const shell_mod = @import("shell");
 const fonts = @import("fonts");
 const icons = @import("icons");
@@ -212,8 +213,7 @@ pub const Dashboard = struct {
                 if (r.running()) {
                     const q = r.quiet();
                     stat(u, icons.moon, if (q > 5) stateColor(.stalled) else dim, "{d:.0} s", .{q});
-                    stat(u, icons.cpu, dim, "{d:.0}%", .{r.usage.cpu});
-                    stat(u, icons.@"memory-stick", dim, "{d:.0} MB", .{@as(f64, @floatFromInt(r.usage.rss)) / 1e6});
+                    for (summary) |m| metric(u, r, m, dim);
                 }
                 info.end();
             }
@@ -301,10 +301,7 @@ pub const Dashboard = struct {
             _ = u.icon(.{}, stateIcon(r.state), 18, stateColor(r.state));
             stat(u, icons.clock, fg, "{d:.1} s", .{r.elapsed});
             if (r.running()) {
-                stat(u, icons.cpu, fg, "{d:.0}%", .{r.usage.cpu});
-                stat(u, icons.@"memory-stick", fg, "{d:.1} MB", .{@as(f64, @floatFromInt(r.usage.rss)) / 1e6});
-                stat(u, icons.activity, fg, "{d}", .{r.usage.threads});
-                stat(u, icons.terminal, fg, "{d}", .{r.usage.procs});
+                for (summary) |m| metric(u, r, m, fg);
             } else if (r.code) |c| stat(u, icons.terminal, if (c == 0) stateColor(.passed) else stateColor(.failed), "{d}", .{c});
             top.end();
         }
@@ -314,34 +311,80 @@ pub const Dashboard = struct {
             _ = u.text(M.init().weighted(1), r.stage(), .{ .size = 12, .color = dim });
             at.end();
         }
-        stat(u, icons.cpu, dim, "", .{});
-        _ = u.canvas(M.init().fillMaxWidth().height(70), .{ .ctx = @ptrCast(r), .draw = drawCpu });
-        stat(u, icons.@"memory-stick", dim, "", .{});
-        _ = u.canvas(M.init().fillMaxWidth().height(70), .{ .ctx = @ptrCast(r), .draw = drawRss });
-    }
-
-    fn drawSeries(p: Ui.Painter, rect: Ui.Rect, h: *const runs.History, series: @TypeOf(.cpu), color: [4]f32) void {
-        p.rect(rect, .{ 1, 1, 1, 0.04 }, 4);
-        const n = h.count();
-        if (n < 2) return;
-        var top: f32 = if (series == .cpu) 100 else 1;
-        for (0..n) |i| top = @max(top, h.at(series, i));
-        var pts: [runs.History.len][2]f32 = undefined;
-        for (0..n) |i| {
-            const x = rect.x + rect.w * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(runs.History.len - 1));
-            const y = rect.y + rect.h - rect.h * (h.at(series, i) / top) * 0.95;
-            pts[i] = .{ x, y };
+        // Every metric: its icon, name, value now, and its history.
+        const grid = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 8 });
+        defer grid.end();
+        for (std.enums.values(sysmon.Metric)) |m| {
+            if ((m == .gpu or m == .gpu_memory or m == .gpu_encode or m == .gpu_decode) and !(r.monitor orelse sysmon.Monitor{}).gpu_available) continue;
+            const head = u.row(M.init().fillMaxWidth(), .{ .spacing = 6, .cross = .center });
+            _ = u.icon(.{}, metricIcon(m), 14, metricColor(m));
+            _ = u.text(M.init().weighted(1), m.label(), .{ .size = 12, .color = dim });
+            var b: [32]u8 = undefined;
+            _ = u.text(.{}, m.unit().format(r.usage.get(m), &b), .{ .size = 12, .color = fg });
+            head.end();
+            const g = u.frameAllocator().create(Graph) catch continue;
+            g.* = .{ .h = &r.history, .m = m };
+            _ = u.canvas(M.init().fillMaxWidth().height(44), .{ .ctx = @ptrCast(g), .draw = Graph.draw });
         }
-        p.polyline(pts[0..n], 1.5, color);
     }
 
-    fn drawCpu(ctx: *const anyopaque, p: Ui.Painter, rect: Ui.Rect) void {
-        const r: *const runs.Run = @ptrCast(@alignCast(ctx));
-        drawSeries(p, rect, &r.history, .cpu, .{ 0.98, 0.56, 0.12, 1 });
+    /// The metrics shown with each run (the rest: the resources panel).
+    const summary = [_]sysmon.Metric{ .cpu, .memory, .gpu, .disk_read, .disk_write };
+
+    fn metricIcon(m: sysmon.Metric) Ui.Icon {
+        return switch (m) {
+            .cpu => icons.cpu,
+            .memory => icons.@"memory-stick",
+            .threads => icons.activity,
+            .processes => icons.terminal,
+            .open_files => icons.@"file-text",
+            .disk_read => icons.@"hard-drive-download",
+            .disk_write => icons.@"hard-drive-upload",
+            .gpu => icons.gauge,
+            .gpu_memory => icons.microchip,
+            .gpu_encode => icons.@"file-video",
+            .gpu_decode => icons.film,
+        };
     }
 
-    fn drawRss(ctx: *const anyopaque, p: Ui.Painter, rect: Ui.Rect) void {
-        const r: *const runs.Run = @ptrCast(@alignCast(ctx));
-        drawSeries(p, rect, &r.history, .rss, .{ 0.45, 0.70, 0.98, 1 });
+    fn metricColor(m: sysmon.Metric) [4]f32 {
+        return switch (m) {
+            .cpu => .{ 0.98, 0.56, 0.12, 1 },
+            .memory => .{ 0.45, 0.70, 0.98, 1 },
+            .gpu, .gpu_encode, .gpu_decode => .{ 0.55, 0.85, 0.35, 1 },
+            .gpu_memory => .{ 0.35, 0.80, 0.70, 1 },
+            .disk_read, .disk_write => .{ 0.85, 0.55, 0.95, 1 },
+            .threads, .processes, .open_files => .{ 0.80, 0.80, 0.85, 1 },
+        };
     }
+
+    /// A metric's icon and value, small (hidden while zero, except CPU / memory).
+    fn metric(u: *Ui, r: *const runs.Run, m: sysmon.Metric, color: [4]f32) void {
+        const v = r.usage.get(m);
+        if (v == 0 and m != .cpu and m != .memory) return;
+        var b: [32]u8 = undefined;
+        stat(u, metricIcon(m), color, "{s}", .{m.unit().format(v, &b)});
+    }
+
+    /// One metric's history, drawn in a canvas.
+    const Graph = struct {
+        h: *const sysmon.History,
+        m: sysmon.Metric,
+
+        fn draw(ctx: *const anyopaque, p: Ui.Painter, rect: Ui.Rect) void {
+            const g: *const Graph = @ptrCast(@alignCast(ctx));
+            p.rect(rect, .{ 1, 1, 1, 0.04 }, 4);
+            const n = g.h.count();
+            if (n < 2) return;
+            const floor: f64 = if (g.m.unit() == .percent) 100 else 1;
+            const top = @max(floor, g.h.max(g.m));
+            var pts: [sysmon.History.len][2]f32 = undefined;
+            for (0..n) |i| {
+                const x = rect.x + rect.w * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(sysmon.History.len - 1));
+                const y = rect.y + rect.h - rect.h * @as(f32, @floatCast(g.h.at(g.m, i) / top)) * 0.92;
+                pts[i] = .{ x, y };
+            }
+            p.polyline(pts[0..n], 1.5, metricColor(g.m));
+        }
+    };
 };

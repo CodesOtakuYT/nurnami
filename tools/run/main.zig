@@ -20,6 +20,7 @@
 //! always "== end: …".
 const std = @import("std");
 const runs = @import("runs");
+const sysmon = @import("sysmon");
 const linux = std.os.linux;
 const posix = std.posix;
 
@@ -33,6 +34,13 @@ const Options = struct {
     show: bool = false,
     from_start: bool = false,
     query: Query = .{},
+    /// An app with a window (and sound): the display stays, no stall limit.
+    gui: bool = false,
+    list: bool = false,
+    kill: bool = false,
+    reap: bool = false,
+    yes: bool = false,
+    retry: bool = false,
     log: []const u8 = "",
     argv: []const [*:0]const u8 = &.{},
 };
@@ -42,6 +50,8 @@ const usage =
     \\       nurnami-run --wait <log> [--cap S]
     \\       nurnami-run --follow <log> [--from-start] [--cap S]
     \\       nurnami-run --show <log> [--failures] [--grep P] [--around N] [--last N]
+    \\       nurnami-run --list | --reap [--yes] | --kill <log> | --retry <log>
+    \\  --gui: an app with a window (keeps the display and sound; no stall limit)
     \\  <log>: a path, or a name (a run in $XDG_STATE_HOME/nurnami/runs)
     \\
 ;
@@ -68,6 +78,20 @@ pub fn main(init: std.process.Init) !u8 {
             o.cap_s = try std.fmt.parseInt(i64, args[i], 10);
         } else if (std.mem.eql(u8, a, "--detach")) {
             o.detach = true;
+        } else if (std.mem.eql(u8, a, "--gui")) {
+            o.gui = true;
+            o.stall_s = std.math.maxInt(i32);
+            o.timeout_s = std.math.maxInt(i32);
+        } else if (std.mem.eql(u8, a, "--list")) {
+            o.list = true;
+        } else if (std.mem.eql(u8, a, "--kill")) {
+            o.kill = true;
+        } else if (std.mem.eql(u8, a, "--reap")) {
+            o.reap = true;
+        } else if (std.mem.eql(u8, a, "--yes")) {
+            o.yes = true;
+        } else if (std.mem.eql(u8, a, "--retry")) {
+            o.retry = true;
         } else if (std.mem.eql(u8, a, "--wait")) {
             o.wait = true;
         } else if (std.mem.eql(u8, a, "--follow")) {
@@ -94,6 +118,8 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         }
     }
+    if (o.list) return listRuns(arena, init.io, init.environ_map);
+    if (o.reap) return reap(arena, init.io, init.environ_map, o.yes);
     if (o.log.len == 0) {
         std.debug.print(usage, .{});
         return 2;
@@ -110,14 +136,25 @@ pub fn main(init: std.process.Init) !u8 {
     if (o.wait) return waitFor(arena, logz, o.cap_s);
     if (o.follow) return follow(arena, logz, o.cap_s, o.from_start);
     if (o.show) return show(arena, logz, o.query);
+    if (o.kill) return killRun(arena, logz);
+    if (o.retry) return retry(arena, logz);
     if (argv.items.len == 0) {
         std.debug.print(usage, .{});
         return 2;
     }
     try argv.append(arena, null);
 
-    // The log, fresh.
+    // The log, fresh; beside it how it was started (for --retry): our
+    // arguments, NUL-separated.
     const lfd = try open(logz, linux.O{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true });
+    {
+        const afd = try open((try std.fmt.allocPrintSentinel(arena, "{s}.args", .{log_path}, 0)).ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true });
+        defer _ = linux.close(afd);
+        for (args[1..]) |a| if (!std.mem.eql(u8, a, "--detach")) {
+            writeAll(afd, if (std.mem.eql(u8, a, o.log)) log_path else a);
+            writeAll(afd, "\x00");
+        };
+    }
 
     if (o.detach) {
         // Detached: a grandchild in its own session supervises; we return.
@@ -161,7 +198,7 @@ const Stage = struct {
 };
 
 fn supervise(arena: std.mem.Allocator, map: *const std.process.Environ.Map, lfd: i32, argv: []const ?[*:0]const u8, o: Options) !u8 {
-    const env = try childEnv(arena, map);
+    const env = try childEnv(arena, map, o.gui);
     // The stages: the command line split at "|" arguments.
     var stages: std.ArrayList(Stage) = .empty;
     var first: usize = 0;
@@ -338,14 +375,15 @@ fn candidatesFor(arena: std.mem.Allocator, map: *const std.process.Environ.Map, 
 }
 
 /// The command's environment: ours, away from the desktop, nothing interactive.
-fn childEnv(arena: std.mem.Allocator, map: *const std.process.Environ.Map) ![]?[*:0]const u8 {
+fn childEnv(arena: std.mem.Allocator, map: *const std.process.Environ.Map, gui: bool) ![]?[*:0]const u8 {
     var list: std.ArrayList(?[*:0]const u8) = .empty;
     const drop = [_][]const u8{ "WAYLAND_DISPLAY", "DISPLAY", "PIPEWIRE_REMOTE", "PAGER", "GIT_PAGER", "GIT_EDITOR", "EDITOR", "VISUAL" };
     outer: for (map.keys(), map.values()) |k, v| {
-        for (drop) |d| if (std.mem.eql(u8, k, d)) continue :outer;
+        if (!gui) for (drop) |d| if (std.mem.eql(u8, k, d)) continue :outer;
         try list.append(arena, (try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ k, v }, 0)).ptr);
     }
-    for ([_][:0]const u8{ "PIPEWIRE_REMOTE=/nonexistent", "PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true", "EDITOR=true", "VISUAL=true" }) |x| try list.append(arena, x.ptr);
+    if (!gui) try list.append(arena, "PIPEWIRE_REMOTE=/nonexistent");
+    for ([_][:0]const u8{ "PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true", "EDITOR=true", "VISUAL=true" }) |x| try list.append(arena, x.ptr);
     try list.append(arena, null);
     return list.items;
 }
@@ -394,6 +432,131 @@ const Out = struct {
         o.write(std.fmt.bufPrint(&b, f, args) catch f);
     }
 };
+
+// ── managing runs ──
+
+/// Every run: name, state, elapsed, quiet time, its process group.
+fn listRuns(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
+    const d = try runs.dir(arena, env);
+    const paths = try runs.list(arena, io, d);
+    for (paths) |p| {
+        var r = try load(arena, p);
+        std.debug.print("{s:<24} {t:<10} {d:>8.1} s", .{ std.fs.path.stem(p), r.state, r.elapsed });
+        if (r.running()) std.debug.print("  quiet {d:.0} s  pgid {?d}", .{ r.quiet(), r.pid });
+        if (r.test_total > 0) std.debug.print("  test {d}/{d}", .{ r.test_at, r.test_total });
+        if (r.failures > 0) std.debug.print("  {d} failure line(s)", .{r.failures});
+        std.debug.print("\n", .{});
+    }
+    return 0;
+}
+
+/// Processes in group `pgid` now.
+fn groupAlive(pgid: i32) usize {
+    var m = sysmon.Monitor{};
+    return @intFromFloat(m.sample(pgid).get(.processes));
+}
+
+/// Stop a run: its whole process group (TERM, then KILL) — by the group the
+/// run recorded, never by a name pattern.
+fn killRun(arena: std.mem.Allocator, log: []const u8) !u8 {
+    const r = try load(arena, log);
+    const pgid = r.pid orelse {
+        std.debug.print("{s}: no process recorded\n", .{log});
+        return 1;
+    };
+    if (groupAlive(pgid) == 0) {
+        std.debug.print("{s}: nothing running (group {d})\n", .{ std.fs.path.stem(log), pgid });
+        return 0;
+    }
+    _ = linux.kill(-pgid, linux.SIG.TERM);
+    var waited: u32 = 0;
+    while (groupAlive(pgid) > 0 and waited < 20) : (waited += 1) sleepMs(100);
+    if (groupAlive(pgid) > 0) _ = linux.kill(-pgid, linux.SIG.KILL);
+    sleepMs(200);
+    const left = groupAlive(pgid);
+    std.debug.print("{s}: group {d} {s}\n", .{ std.fs.path.stem(log), pgid, if (left == 0) "stopped" else "still has processes" });
+    return if (left == 0) 0 else 1;
+}
+
+/// Start a run again as it was first started (detached).
+fn retry(arena: std.mem.Allocator, log: []const u8) !u8 {
+    const saved = (try std.fmt.allocPrintSentinel(arena, "{s}.args", .{log}, 0));
+    const fd = open(saved.ptr, .{ .ACCMODE = .RDONLY }) catch {
+        std.debug.print("{s}: no saved command\n", .{log});
+        return 1;
+    };
+    var bytes: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        try bytes.appendSlice(arena, buf[0..n]);
+    }
+    _ = linux.close(fd);
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    try argv.append(arena, "/proc/self/exe");
+    try argv.append(arena, "--detach");
+    var it = std.mem.splitScalar(u8, bytes.items, 0);
+    while (it.next()) |a| if (a.len > 0) try argv.append(arena, (try arena.dupeSentinel(u8, a, 0)).ptr);
+    try argv.append(arena, null);
+    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    _ = linux.execve("/proc/self/exe", @ptrCast(argv.items.ptr), envp);
+    return 127;
+}
+
+/// Processes running a binary of this repository's build (its cache, its
+/// zig-out) that no live run owns: left behind by killed parents. Listed;
+/// killed with --yes. The dashboard and the editor launched as runs are owned.
+fn reap(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, yes: bool) !u8 {
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd_n = linux.getcwd(&cwd_buf, cwd_buf.len);
+    if (linux.errno(cwd_n) != .SUCCESS) return 1;
+    const root = std.mem.sliceTo(&cwd_buf, 0);
+    const cache = try std.fmt.allocPrint(arena, "{s}/.zig-cache/", .{root});
+    const out = try std.fmt.allocPrint(arena, "{s}/zig-out/", .{root});
+    // Groups that belong to live runs.
+    var owned: std.ArrayList(i32) = .empty;
+    const d = try runs.dir(arena, env);
+    for (try runs.list(arena, io, d)) |p| {
+        const r = try load(arena, p);
+        if (r.pid) |g| if (groupAlive(g) > 0) try owned.append(arena, g);
+    }
+    const me = linux.getpid();
+    var found: usize = 0;
+    const pfd_r = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    const pfd: i32 = @intCast(pfd_r);
+    defer _ = linux.close(pfd);
+    var buf: [16384]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(pfd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const de: *align(1) linux.dirent64 = @ptrCast(&buf[off]);
+            off += de.reclen;
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&de.name)), 0);
+            const pid = std.fmt.parseInt(i32, name, 10) catch continue;
+            if (pid == me) continue;
+            var lb: [64]u8 = undefined;
+            const link = std.fmt.bufPrintSentinel(&lb, "/proc/{d}/exe", .{pid}, 0) catch continue;
+            var eb: [4096]u8 = undefined;
+            const en = linux.readlink(link, &eb, eb.len);
+            if (linux.errno(en) != .SUCCESS) continue;
+            const exe = eb[0..en];
+            if (!std.mem.startsWith(u8, exe, cache) and !std.mem.startsWith(u8, exe, out)) continue;
+            const pg: i32 = @intCast(linux.getpgid(pid));
+            const is_owned = for (owned.items) |g| {
+                if (g == pg) break true;
+            } else false;
+            if (is_owned) continue;
+            found += 1;
+            std.debug.print("{s} pid {d} group {d}: {s}\n", .{ if (yes) "killing" else "orphan", pid, pg, exe[root.len + 1 ..] });
+            if (yes) _ = linux.kill(pid, linux.SIG.KILL);
+        }
+    }
+    if (found == 0) std.debug.print("no orphans\n", .{}) else if (!yes) std.debug.print("(nurnami-run --reap --yes kills them)\n", .{});
+    return 0;
+}
 
 // ── reading runs (lib/runs) ──
 

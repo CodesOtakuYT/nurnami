@@ -10,6 +10,7 @@
 //! the exit code) computed here, once, from the lines; the runner's summary and
 //! the dashboard only read it.
 const std = @import("std");
+const sysmon = @import("sysmon");
 const linux = std.os.linux;
 
 /// The runs directory: $XDG_STATE_HOME/nurnami/runs (or ~/.local/state/…).
@@ -72,9 +73,9 @@ pub const Run = struct {
     /// When the log last grew (monotonic ns, as seen by `update`).
     grew_at: i64 = 0,
     /// The group's resource use, sampled (`sample`), and its recent history.
-    usage: Usage = .{},
-    history: History = .{},
-    prev_ticks: ?struct { ticks: u64, at: i64 } = null,
+    monitor: ?sysmon.Monitor = null,
+    usage: sysmon.Sample = sysmon.Sample.initFill(0),
+    history: sysmon.History = .{},
 
     pub fn init(gpa: std.mem.Allocator, path: []const u8) !Run {
         return .{ .gpa = gpa, .path = try gpa.dupe(u8, path), .arena = .init(gpa) };
@@ -194,124 +195,16 @@ pub const Run = struct {
     pub fn sample(r: *Run) void {
         const pid = r.pid orelse return;
         if (!r.running()) return;
-        const u = sampleGroup(pid);
-        const now = monotonic();
-        if (r.prev_ticks) |p| {
-            const dt = @as(f32, @floatFromInt(now - p.at)) / 1e9;
-            if (dt > 0) r.usage.cpu = @as(f32, @floatFromInt(u.ticks -| p.ticks)) / clock_ticks / dt * 100;
-        }
-        r.prev_ticks = .{ .ticks = u.ticks, .at = now };
-        r.usage.rss = u.rss;
-        r.usage.threads = u.threads;
-        r.usage.procs = u.procs;
-        r.history.push(r.usage.cpu, @floatFromInt(u.rss));
+        if (r.monitor == null) r.monitor = sysmon.Monitor.init();
+        r.usage = r.monitor.?.sample(pid);
+        r.history.push(r.usage);
     }
 };
-
-/// A process group's resource use.
-pub const Usage = struct {
-    /// CPU, percent of one core (summed over threads: 400 = four cores busy).
-    cpu: f32 = 0,
-    /// Resident memory, bytes.
-    rss: u64 = 0,
-    threads: u32 = 0,
-    procs: u32 = 0,
-};
-
-/// The last samples (oldest first via `ordered`).
-pub const History = struct {
-    pub const len = 240;
-    cpu: [len]f32 = @splat(0),
-    rss: [len]f32 = @splat(0),
-    n: usize = 0,
-
-    fn push(h: *History, cpu: f32, rss: f32) void {
-        h.cpu[h.n % len] = cpu;
-        h.rss[h.n % len] = rss;
-        h.n += 1;
-    }
-
-    /// Sample `i` of the last `count()` (0 = oldest).
-    pub fn at(h: *const History, series: enum { cpu, rss }, i: usize) f32 {
-        const start = h.n - h.count();
-        const k = (start + i) % len;
-        return switch (series) {
-            .cpu => h.cpu[k],
-            .rss => h.rss[k],
-        };
-    }
-
-    pub fn count(h: *const History) usize {
-        return @min(h.n, len);
-    }
-};
-
-const clock_ticks: f32 = 100; // USER_HZ
 
 fn monotonic() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
-}
-
-/// Every process in group `pgid` (/proc/<pid>/stat): CPU ticks, memory, threads.
-fn sampleGroup(pgid: i32) struct { ticks: u64 = 0, rss: u64 = 0, threads: u32 = 0, procs: u32 = 0 } {
-    var out: @TypeOf(sampleGroup(0)) = .{};
-    const fd_r = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(fd_r) != .SUCCESS) return out;
-    const fd: i32 = @intCast(fd_r);
-    defer _ = linux.close(fd);
-    var buf: [16384]u8 align(8) = undefined;
-    while (true) {
-        const n = linux.getdents64(fd, &buf, buf.len);
-        if (linux.errno(n) != .SUCCESS or n == 0) break;
-        var off: usize = 0;
-        while (off < n) {
-            const d: *align(1) linux.dirent64 = @ptrCast(&buf[off]);
-            off += d.reclen;
-            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&d.name)), 0);
-            _ = std.fmt.parseInt(u32, name, 10) catch continue;
-            var pb: [64]u8 = undefined;
-            const path = std.fmt.bufPrintSentinel(&pb, "/proc/{s}/stat", .{name}, 0) catch continue;
-            const sfd_r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-            if (linux.errno(sfd_r) != .SUCCESS) continue;
-            const sfd: i32 = @intCast(sfd_r);
-            var sb: [1024]u8 = undefined;
-            const sn = linux.read(sfd, &sb, sb.len);
-            _ = linux.close(sfd);
-            if (linux.errno(sn) != .SUCCESS) continue;
-            const st = statFields(sb[0..sn]) orelse continue;
-            if (st.pgrp != pgid) continue;
-            out.ticks += st.ticks;
-            out.rss += st.rss_pages * 4096;
-            out.threads += st.threads;
-            out.procs += 1;
-        }
-    }
-    return out;
-}
-
-/// /proc/<pid>/stat after the command name: field 5 pgrp, 14/15 utime/stime,
-/// 20 threads, 24 rss (pages).
-fn statFields(s: []const u8) ?struct { pgrp: i32, ticks: u64, threads: u32, rss_pages: u64 } {
-    const close = std.mem.lastIndexOfScalar(u8, s, ')') orelse return null;
-    var it = std.mem.tokenizeScalar(u8, s[close + 1 ..], ' ');
-    var f: [25]u64 = @splat(0);
-    var i: usize = 3; // the first field after ')' is field 3 (state)
-    while (it.next()) |tok| : (i += 1) {
-        if (i >= f.len) break;
-        f[i] = std.fmt.parseInt(u64, tok, 10) catch 0;
-    }
-    return .{ .pgrp = @intCast(f[5]), .ticks = f[14] + f[15], .threads = @intCast(f[20]), .rss_pages = f[24] };
-}
-
-test "stat fields: group, ticks, threads, memory" {
-    const s = "1234 (my (odd) prog) S 1 1234 1234 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 7 0 1000 100000 300 18446744073709551615";
-    const f = statFields(s).?;
-    try std.testing.expectEqual(@as(i32, 1234), f.pgrp);
-    try std.testing.expectEqual(@as(u64, 300), f.ticks);
-    try std.testing.expectEqual(@as(u32, 7), f.threads);
-    try std.testing.expectEqual(@as(u64, 300), f.rss_pages);
 }
 
 fn codeOf(end: []const u8) ?u8 {

@@ -39,7 +39,9 @@ const libs = [_]Lib{
     // Geometry + interpolation/easing: one Rect/Edges for every library.
     .{ .name = "geom", .deps = &.{} },
     // Run logs (nurnami-run): read live, one published status per run.
-    .{ .name = "runs", .deps = &.{} },
+    // What a process group uses: CPU, memory, files, disk, GPU (NVML).
+    .{ .name = "sysmon", .deps = &.{} },
+    .{ .name = "runs", .deps = &.{"sysmon"} },
     .{ .name = "flex", .deps = &.{"geom"}, .vendored = &.{"yoga"} },
     .{ .name = "dbus", .deps = &.{"sys"}, .c_libs = &.{"libsystemd"} },
     .{ .name = "portal", .deps = &.{ "sys", "dbus" } },
@@ -96,7 +98,7 @@ const libs = [_]Lib{
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
     // L6 — an app's window with panels, interface, toasts, drops (apps wire it).
     .{ .name = "shell", .deps = &.{ "runtime", "ui" } },
-    .{ .name = "rundash", .deps = &.{ "runtime", "ui", "shell", "runs" } },
+    .{ .name = "rundash", .deps = &.{ "runtime", "ui", "shell", "runs", "sysmon" } },
     .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container", "shell" }, .c_from = "container" },
 };
 
@@ -330,7 +332,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "nurnami-transcode", .path = "tools/transcode/main.zig", .step = "transcode", .desc = "GPU transcode (Vulkan decode→encode): zig build transcode -- <in> <out>", .deps = &.{ "container", "media", "gpu", "sys" } },
         .{ .name = "nurnami-eval", .path = "tools/eval/main.zig", .step = "eval", .desc = "Frame interpolation quality (PSNR vs dropped frames): zig build eval -- <file>", .deps = &.{ "media", "gpu", "sys" } },
         .{ .name = "nurnami-runs", .path = "app/runs/main.zig", .step = "runs", .desc = "The runs dashboard: everything nurnami-run supervises, live", .deps = &.{ "runtime", "rundash" } },
-        .{ .name = "nurnami-run", .path = "tools/run/main.zig", .step = "runner", .desc = "Run a command so it can't hang its caller (log, stall stacks, detach/wait/follow/show)", .deps = &.{"runs"} },
+        .{ .name = "nurnami-run", .path = "tools/run/main.zig", .step = "runner", .desc = "Run a command so it can't hang its caller (log, stall stacks, detach/wait/follow/show/list/kill/reap/retry)", .deps = &.{ "runs", "sysmon" } },
         .{ .name = "nurnami-remux", .path = "tools/remux/main.zig", .step = "remux", .desc = "Copy streams into another container (container only): zig build remux -- <in> <out>", .deps = &.{ "container", "sys" } },
     };
     const pix = b.createModule(.{ .root_source_file = b.path("tools/common/pix.zig"), .target = target, .optimize = optimize });
