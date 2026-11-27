@@ -196,6 +196,8 @@ scale: f32 = 1,
 /// Modifiers held at the latest press (shift-click, alt-drag read them).
 mods: struct { ctrl: bool = false, shift: bool = false, alt: bool = false } = .{},
 size: [2]f32 = .{ 0, 0 },
+/// Set by `setCursor` for this frame (cleared by `begin`).
+cursor_override: ?Modifier.Cursor = null,
 /// Frame time (monotonic ns) and counter.
 now: i64 = 0,
 frame: u64 = 0,
@@ -288,7 +290,14 @@ pub fn font(u: *Ui, face: Theme.Face, size: f32) *txt.Font {
 // ── frame ─────────────────────────────────────────────────────────────────
 
 /// Start composing a frame for a `size` (logical units) target at `scale`.
+/// This frame's cursor, whatever is under the pointer (a widget that knows more
+/// than its element's: a trim edge inside a timeline, a handle on a picture).
+pub fn setCursor(u: *Ui, c: Modifier.Cursor) void {
+    u.cursor_override = c;
+}
+
 pub fn begin(u: *Ui, size: [2]f32, scale: f32, now: i64) void {
+    u.cursor_override = null;
     u.freeShaped();
     u.nodes.clearRetainingCapacity();
     u.stack.clearRetainingCapacity();
@@ -468,6 +477,7 @@ pub fn end(u: *Ui) void {
 
 /// Cursor for the element under the pointer (the host shows it).
 pub fn cursor(u: *const Ui) Modifier.Cursor {
+    if (u.cursor_override) |c| return c;
     const id = u.active orelse u.hover orelse return .default;
     for (u.targets.items) |t| if (t.id == id) return t.cursor;
     return .default;

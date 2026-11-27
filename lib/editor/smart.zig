@@ -98,7 +98,7 @@ fn passThrough(scene: Scene, t: i64, streams: []const ?Stream, reference: *?Stre
         shown = on.clip;
     }
     const c = shown orelse return null;
-    if (p.sources.items[c.source].text != null) return null;
+    if (p.sources.items[c.source].drawn()) return null;
     if (c.keys.n > 0 or !identity(c.xf)) return null;
     const fi: i64 = @intFromFloat(c.xf.fade_in * 1e9);
     const fo: i64 = @intFromFloat(c.xf.fade_out * 1e9);

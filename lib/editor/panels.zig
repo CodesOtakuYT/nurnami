@@ -68,7 +68,7 @@ fn bin(u: *Ui, a: *App) void {
     const list = u.scrollColumn(M.init().fillMaxWidth().weighted(1), .{ .spacing = 2 });
     defer list.end();
     for (pr.sources.items, 0..) |src, i| {
-        if (src.text != null) continue; // titles live on the timeline
+        if (src.drawn()) continue; // titles and shapes live on the timeline
         u.key(i + 1);
         const on = if (a.bin_selected) |b| b == i else false;
         const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 6)).rounded(8).background(if (on) .{ 1, 1, 1, 0.03 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 10, .cross = .center });
@@ -560,6 +560,7 @@ fn inspector(u: *Ui, a: *App) void {
         if (s.sel.items.len > 1) field(u, "Selected", "{d} clips", .{s.sel.items.len});
     }
     if (pr.sources.items[c.source].text != null) titleCard(u, a, id, c);
+    if (pr.sources.items[c.source].shape) |sh| shapeCard(u, a, id, sh);
     if (tr.kind == .video) keysCard(u, a, id, c);
     switch (tr.kind) {
         .video => {
@@ -647,6 +648,70 @@ fn animRow(u: *Ui, a: *App, clip: ?u64, keys: @import("timeline").Project.Keys, 
     if (on) if (w.iconButton(u, if (here) icons.diamond else icons.@"diamond-plus", .{ .size = 22, .icon_size = 14, .tint = if (here) acc else u.theme.colors.on_surface_dim, .tooltip = if (here) "A key here: click to remove it" else "Add a key here" }).clicked)
         a.act(.{ .edit = .{ .key_field = .{ .clip = clip, .field = @intCast(fi) } } });
     u.textf(.{}, .{ .face = .label }, fmt, .{v});
+}
+
+/// A shape clip's look: size, fill, stroke, corners. Applied when a slider is
+/// let go (or a colour picked).
+fn shapeCard(u: *Ui, a: *App, id: u64, sh: @import("timeline").Project.ShapeStyle) void {
+    const card = section(u, "Shape");
+    defer card.end();
+    var n = sh;
+    var apply = false;
+    const closed = sh.kind == .rect or sh.kind == .ellipse;
+    const Row = struct { label: []const u8, ptr: *f32, lo: f32, hi: f32, fmt: []const u8 };
+    var rows: [4]Row = undefined;
+    var nr: usize = 0;
+    rows[nr] = .{ .label = "Width", .ptr = &n.w, .lo = 0.01, .hi = 1.5, .fmt = "{d:.3}" };
+    nr += 1;
+    if (closed) {
+        rows[nr] = .{ .label = "Height", .ptr = &n.h, .lo = 0.01, .hi = 1.5, .fmt = "{d:.3}" };
+        nr += 1;
+    }
+    rows[nr] = .{ .label = if (closed) "Outline" else "Thickness", .ptr = &n.stroke_w, .lo = 0, .hi = 0.05, .fmt = "{d:.3}" };
+    nr += 1;
+    if (sh.kind == .rect) {
+        rows[nr] = .{ .label = "Corners", .ptr = &n.radius, .lo = 0, .hi = 0.5, .fmt = "{d:.2}" };
+        nr += 1;
+    }
+    for (rows[0..nr], 0..) |r, i| {
+        u.key(700 + i);
+        field(u, r.label, "{d:.3}", .{r.ptr.*});
+        const sl = w.slider(u, M.init().fillMaxWidth(), (r.ptr.* - r.lo) / (r.hi - r.lo), .{ .thumb = 12 });
+        if (sl.dragged) |fr| r.ptr.* = r.lo + fr * (r.hi - r.lo);
+        const live = u.remember(?f32, null);
+        if (sl.dragged) |fr| live.* = r.lo + fr * (r.hi - r.lo);
+        if (sl.interaction.released) if (live.*) |v| {
+            r.ptr.* = v;
+            live.* = null;
+            apply = true;
+        };
+    }
+    // Colours: the fill (closed shapes) and the outline / line.
+    const palette = [_][4]f32{ .{ 1, 1, 1, 1 }, .{ 0.05, 0.05, 0.06, 1 }, .{ 0.98, 0.56, 0.12, 1 }, .{ 0.40, 0.75, 1, 1 }, .{ 0.45, 0.85, 0.45, 1 }, .{ 0.95, 0.40, 0.55, 1 }, .{ 0.95, 0.85, 0.30, 1 }, .{ 0, 0, 0, 0 } };
+    inline for (.{ "fill", "stroke" }, 0..) |which, wi| {
+        const show = !(std.mem.eql(u8, which, "fill") and !closed);
+        if (show) {
+            _ = u.text(.{}, if (wi == 0) "Fill" else if (closed) "Outline colour" else "Colour", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+            const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 5, .cross = .center });
+            for (palette, 0..) |col, ci| {
+                u.key(800 + wi * 16 + ci);
+                const cur = @field(sh, which);
+                const sw = u.box(M.init().size(22, 22).rounded(11).clickable().background(if (col[3] == 0) .{ 1, 1, 1, 0.08 } else col), .{ .content_align = .{ .center, .center } });
+                if (col[3] == 0) _ = u.icon(.{}, icons.slash, 13, u.theme.colors.on_surface_dim); // none
+                if (std.meta.eql(cur, col)) _ = u.icon(.{}, icons.check, 13, if (col[0] + col[1] + col[2] > 1.5) .{ 0.05, 0.05, 0.05, 1 } else .{ 1, 1, 1, 1 });
+                sw.end();
+                if (sw.interaction.clicked) {
+                    @field(n, which) = col;
+                    if (comptime std.mem.eql(u8, which, "stroke")) if (n.stroke_w == 0 and col[3] > 0) {
+                        n.stroke_w = 0.006;
+                    };
+                    apply = true;
+                }
+            }
+            row.end();
+        }
+    }
+    if (apply and !std.meta.eql(n, sh)) a.act(.{ .edit = .{ .set_shape = .{ .clip = id, .style = n } } });
 }
 
 /// The marker the playhead is on: its name, its colour, removing it.
@@ -954,6 +1019,12 @@ fn panel(u: *Ui, a: *App) void {
         if (w.textButton(u, "Video", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
         if (w.textButton(u, "Audio", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
         if (w.textButton(u, "Title", .{ .icon = icons.type, .tooltip = "Add a title at the playhead (T)" }).clicked) a.act(.{ .edit = .{ .add_text = "Title" } });
+        // Shapes (vectors: sharp at any size), at the playhead.
+        const so: w.IconButtonOptions = .{ .size = 30, .icon_size = 16 };
+        if (w.iconButton(u, icons.square, tip(so, "Add a rectangle (R)")).clicked) a.act(.{ .edit = .{ .add_shape = .rect } });
+        if (w.iconButton(u, icons.circle, tip(so, "Add an ellipse")).clicked) a.act(.{ .edit = .{ .add_shape = .ellipse } });
+        if (w.iconButton(u, icons.minus, tip(so, "Add a line")).clicked) a.act(.{ .edit = .{ .add_shape = .line } });
+        if (w.iconButton(u, icons.@"move-right", tip(so, "Add an arrow")).clicked) a.act(.{ .edit = .{ .add_shape = .arrow } });
         if (s.exportProgress()) |f| {
             u.textf(M.init().margin(.xy(8, 0)), .{ .face = .label, .color = u.theme.colors.primary }, "Exporting {d:.0}%", .{f * 100});
             u.animating = true; // keep the percentage moving
@@ -1163,6 +1234,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
         't' => if (rep) null else .{ .edit = .{ .add_text = "Title" } },
         'K' => if (rep) null else .{ .edit = .{ .toggle_key = null } }, // Shift+K
         'm' => if (rep) null else .{ .edit = .toggle_marker }, // a marker here (or off)
+        'r' => if (rep) null else .{ .edit = .{ .add_shape = .rect } }, // a rectangle here
         'C' => if (rep) null else .toggle_camera_view, // Shift+C: camera mode
         'M' => .{ .edit = .{ .jump_marker = 1 } }, // Shift+M: next marker
         '[' => .{ .edit = .{ .jump_key = -1 } },
@@ -1243,7 +1315,7 @@ fn exportDialog(u: *Ui, a: *App) void {
     {
         const r = w.formRow(u, "Mode");
         defer r.end();
-        if (w.choice(u, &.{ "Smart", "Full render" }, @intFromEnum(st.mode))) |i| st.mode = @enumFromInt(i);
+        if (w.choice(u, &.{ "Smart", "Full render" }, @backingInt(st.mode))) |i| st.mode = @fromBackingInt(@intCast(i));
     }
     _ = u.text(.{}, if (st.mode == .smart)
         "Untouched footage is copied as is (lossless, fast); only edited stretches — effects, titles, transitions, layers — are re-encoded. MKV."
@@ -1253,7 +1325,7 @@ fn exportDialog(u: *Ui, a: *App) void {
         {
             const r = w.formRow(u, "Codec");
             defer r.end();
-            if (w.choice(u, &.{ "H.264", "HEVC" }, @intFromEnum(st.codec))) |i| st.codec = @enumFromInt(i);
+            if (w.choice(u, &.{ "H.264", "HEVC" }, @backingInt(st.codec))) |i| st.codec = @fromBackingInt(@intCast(i));
         }
         {
             const r = w.formRow(u, "Size");

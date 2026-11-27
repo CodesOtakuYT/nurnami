@@ -12,6 +12,7 @@ const rtm = @import("runtime");
 const media = rtm.media;
 const gpu = rtm.gpu;
 const TextLayers = @import("TextLayers.zig");
+const VectorLayers = @import("VectorLayers.zig");
 const Scene = @import("Scene.zig");
 const Export = @import("Export.zig");
 const timeline = @import("timeline");
@@ -93,6 +94,10 @@ pub const Op = union(enum) {
     cancel_export,
     /// A title (5 s) at the playhead, on top of every picture.
     add_text: []const u8,
+    /// A shape (5 s) at the playhead, on top of every picture.
+    add_shape: Project.ShapeKind,
+    /// A shape clip's look.
+    set_shape: struct { clip: Project.ClipId, style: Project.ShapeStyle },
     /// A text clip's words and look.
     set_text: struct { clip: Project.ClipId, words: []const u8, style: Project.TextStyle },
     /// Select a clip (null: none).
@@ -144,6 +149,8 @@ lanes: std.ArrayList(Lane) = .empty,
 dissolves: std.ArrayList(Dissolve) = .empty,
 /// Text clips' pictures.
 texts: TextLayers,
+/// Shapes, drawn as vectors for the output each frame (VectorLayers).
+vectors: VectorLayers,
 rt: *rtm.Runtime,
 device: *rtm.Device,
 /// The export running, and where it writes (owned).
@@ -195,7 +202,7 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     }
     p.clearHistory(); // the starting point isn't undoable
     if (canvas) |cv| p.settings.canvas = cv; // the first picture's size
-    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = p.settings.canvas, .opts = o, .texts = undefined, .rt = o.parent.rt, .device = o.parent.device };
+    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = p.settings.canvas, .opts = o, .texts = undefined, .vectors = VectorLayers.init(gpa), .rt = o.parent.rt, .device = o.parent.device };
     s.texts = try TextLayers.init(gpa, o.font, s.canvas);
     try s.startPlayer(undefined);
     try s.startSources();
@@ -222,7 +229,7 @@ pub fn deep(s: *const ProjectSession) bool {
 /// Per source: its picture size, thumbnails and waveform (titles: none).
 fn startSources(s: *ProjectSession) !void {
     for (s.project.sources.items) |src| {
-        const file = src.text == null;
+        const file = !src.drawn();
         const info: ?media.tracks.Info = if (file) media.tracks.probe(s.gpa, src.path) catch null else null;
         try s.sizes.append(s.gpa, if (info) |i| i.size else s.canvas);
         try s.deeps.append(s.gpa, if (info) |i| i.deep else false);
@@ -553,6 +560,11 @@ fn isText(s: *const ProjectSession, src: Project.SourceId) bool {
     return s.project.sources.items[src].text != null;
 }
 
+/// Drawn by the editor (a title, a shape), not decoded from a file.
+fn isDrawn(s: *const ProjectSession, src: Project.SourceId) bool {
+    return s.project.sources.items[src].drawn();
+}
+
 /// The compositor asks: lane `lane`'s own picture at `t` — a title's, if one is there.
 fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
@@ -562,6 +574,7 @@ fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
     const tr = &s.project.tracks.items[s.lanes.items[lane].track];
     const i = tr.clipAt(tl) orelse return null;
     const src = tr.clips.items[i].source;
+    if (s.project.sources.items[src].shape != null) return s.vectors.image(lane);
     if (!s.isText(src)) return null;
     return s.texts.image(src);
 }
@@ -572,6 +585,16 @@ fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
     for (s.project.tracks.items) |*t| if (t.kind == .video) for (t.clips.items) |c| if (s.isText(c.source)) {
         try s.texts.ensure(p.ctx, p.heap, p.rec, p.cmd, &s.project, c.source);
     };
+    // Shapes on screen now: drawn for this output (as vectors).
+    const sc = s.scene();
+    const total = s.player.duration();
+    const t = if (total > 0) @mod(p.t, total) else p.t;
+    for (s.lanes.items, 0..) |ln, i| {
+        if (ln.aux) continue;
+        const on = sc.clipOn(i, t) orelse continue;
+        const shape = s.project.sources.items[on.clip.source].shape orelse continue;
+        try s.vectors.draw(p.ctx, p.heap, p.rec, p.cmd, i, shape, sc.xfAt(on.clip, t), p.view, p.size);
+    }
 }
 
 /// Export progress (0..1) while one runs.
@@ -622,7 +645,7 @@ pub fn freshPath(s: *const ProjectSession, comptime fmt: []const u8, arg: []cons
 pub fn freshPathExt(s: *const ProjectSession, comptime fmt: []const u8, arg: []const u8, ext: []const u8) ![]u8 {
     const gpa = s.gpa;
     const first = for (s.project.sources.items) |x| {
-        if (x.text == null) break x.path;
+        if (!x.drawn()) break x.path;
     } else ".";
     const dir = std.fs.path.dirname(first) orelse ".";
     var n: u32 = 1;
@@ -644,7 +667,7 @@ fn startExport(s: *ProjectSession, settings: Export.Settings) !void {
     const total = s.project.duration();
     if (total <= 0) return s.sayf(.refused, "Nothing to export", .{});
     const first = for (s.project.sources.items) |x| {
-        if (x.text == null) break x.path;
+        if (!x.drawn()) break x.path;
     } else return s.sayf(.refused, "Nothing to export", .{});
     const out = try s.freshPathExt("{s}-edit", std.fs.path.stem(first), if (settings.mode == .smart) "mkv" else "mp4");
     errdefer gpa.free(out);
@@ -706,11 +729,24 @@ fn textSource(s: *ProjectSession, words: []const u8, style: Project.TextStyle) !
     return id;
 }
 
+fn shapeSource(s: *ProjectSession, style: Project.ShapeStyle) !Project.SourceId {
+    const before = s.project.sources.items.len;
+    const id = try s.project.addShape(style);
+    if (id >= before) {
+        try s.thumbs.append(s.gpa, null);
+        try s.sizes.append(s.gpa, s.canvas);
+        try s.deeps.append(s.gpa, false);
+        try s.waves.append(s.gpa, null);
+    }
+    return id;
+}
+
 /// The player goes with its layers (the caller's window); thumbnails here.
 pub fn deinit(s: *ProjectSession) void {
     if (s.last_export) |l| s.gpa.free(l.path);
     if (s.exporting) |e| e.destroy(); // stops it
     if (s.export_path) |p| s.gpa.free(p);
+    s.vectors.deinit(s.ctx, s.heap);
     s.texts.deinit(s.ctx, s.heap);
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
     s.thumbs.deinit(s.gpa);
@@ -762,7 +798,7 @@ const Built = struct {
 /// past its out, b before its in); 0: none.
 fn dissolveHalf(s: *const ProjectSession, a: Project.Clip, b: Project.Clip) i64 {
     if (a.xf.dissolve <= 0 or b.at != a.end()) return 0;
-    if (s.isText(a.source) or s.isText(b.source)) return 0; // titles fade instead
+    if (s.isDrawn(a.source) or s.isDrawn(b.source)) return 0; // titles and shapes fade instead
     const want: i64 = @intFromFloat(a.xf.dissolve * 0.5e9);
     const after = s.project.sources.items[a.source].duration - a.out;
     const half = @min(want, @min(after, b.in));
@@ -816,7 +852,7 @@ fn build(s: *ProjectSession) !Built {
             // Audio crossfade: the outgoing part fades out over the dissolve.
             // A title isn't decoded: its lane plays nothing there (the
             // compositor shows its picture, imageAt).
-            if (s.isText(c.source)) {
+            if (s.isDrawn(c.source)) {
                 try main.append(gpa, .{ .source = gap, .in = 0, .out = c.len() });
                 cursor = c.end();
                 continue;
@@ -1174,6 +1210,37 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.setSelection(&.{p.tracks.items[track].clips.items[p.tracks.items[track].clipAt(head).?].id});
             try s.sync(head);
             s.sayf(.moved, "Added a title", .{});
+        },
+        .add_shape => |kind| {
+            var style: Project.ShapeStyle = .{ .kind = kind };
+            if (kind == .line or kind == .arrow) {
+                style.h = 0.05;
+                style.stroke_w = 0.008;
+            }
+            if (kind == .ellipse) style.w = 0.2 * @as(f32, @floatFromInt(s.canvas[1])) / @as(f32, @floatFromInt(s.canvas[0])); // round
+            const src = try s.shapeSource(style);
+            const len: i64 = 5 * std.time.ns_per_s;
+            var top: ?usize = null;
+            for (p.tracks.items, 0..) |*t, i| if (t.kind == .video) {
+                top = i;
+            };
+            const ti = if (top) |i| (for (p.tracks.items[i].clips.items) |c| {
+                if (head < c.end() and c.at < head + len) break null;
+            } else i) else null;
+            const track = ti orelse blk: {
+                try p.apply(.{ .add_track = .video });
+                break :blk p.tracks.items.len - 1;
+            };
+            p.apply(.{ .place = .{ .track = track, .source = src, .in = 0, .out = len, .at = head } }) catch |e| return s.refused(e);
+            s.setSelection(&.{p.tracks.items[track].clips.items[p.tracks.items[track].clipAt(head).?].id});
+            try s.sync(head);
+            s.sayf(.moved, "Added a {s}", .{@tagName(kind)});
+        },
+        .set_shape => |x| {
+            if (!x.style.valid()) return s.sayf(.refused, "Not a shape that can be drawn", .{});
+            const src = try s.shapeSource(x.style);
+            p.apply(.{ .set_text = .{ .clip = x.clip, .source = src } }) catch |e| return s.refused(e);
+            s.player.invalidate();
         },
         .set_text => |x| {
             const src = try s.textSource(x.words, x.style);
@@ -1584,6 +1651,13 @@ pub fn clipCorners(s: *const ProjectSession, source: Project.SourceId, xf: Proje
 pub fn clipBox(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4]f32 {
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
     // A title: its words' box (drawn at canvas scale, centred).
+    // A shape: its own size (and stroke), centred.
+    if (s.project.sources.items[source].shape) |sh| {
+        const sw = sh.stroke_w * cs[1];
+        const w = (sh.w * cs[0] + sw) * xf.scale;
+        const h = (if (sh.kind == .line or sh.kind == .arrow) @max(sh.h * cs[1] * 0.2, sw * 4) else sh.h * cs[1] + sw) * xf.scale;
+        return .{ (cs[0] - w) / 2 + xf.x * cs[0], (cs[1] - h) / 2 + xf.y * cs[1], w, h };
+    }
     if (s.isText(source)) {
         const e = s.texts.extent(source) orelse cs;
         const w = e[0] * xf.scale;

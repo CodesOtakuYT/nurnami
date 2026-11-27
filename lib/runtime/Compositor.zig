@@ -40,7 +40,9 @@ pub const Transforms = struct {
     camera: ?*const fn (ctx: *anyopaque, t: i64) media.Composite.Camera = null,
 };
 
-pub const Prepare = struct { ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy };
+/// What the host draws for, before compositing: the media time composited, the
+/// view the output sees the canvas through, the output's size.
+pub const Prepare = struct { ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy, t: i64 = 0, view: media.Composite.View, size: [2]u32 };
 
 rt: *rt_mod.Runtime,
 device: *rt_mod.Device,
@@ -248,8 +250,11 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
     gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
     d.device.heap.bind(d.cmd);
     if (c.consistent() or c.dirty) {
+        const cam0: media.Composite.Camera = if (c.transforms.camera) |f| (if (c.lanes.items.len > 0) (if (c.lanes.items[0].last_drawn) |t| f(c.transforms.ctx, t) else .{}) else .{}) else .{};
+        const view0: media.Composite.View = .{ .canvas = c.canvas, .centre = c.view_centre, .zoom = c.view_zoom, .outside = 0.35, .camera = cam0 };
         if (c.transforms.prepare) |prep| {
-            try prep(c.transforms.ctx, .{ .ctx = gctx, .heap = &d.device.heap, .rec = &d.device.rec, .cmd = d.cmd });
+            const t0: i64 = if (c.lanes.items.len > 0) c.lanes.items[0].last_drawn orelse 0 else 0;
+            try prep(c.transforms.ctx, .{ .ctx = gctx, .heap = &d.device.heap, .rec = &d.device.rec, .cmd = d.cmd, .t = t0, .view = view0, .size = size });
             d.device.heap.bind(d.cmd);
         }
         var layers: [media.Composite.max_layers]media.Composite.Layer = undefined;
@@ -261,8 +266,7 @@ fn recordFn(ctx: *anyopaque, d: rt_mod.Draw) !rt_mod.Waits {
         };
         // (The held image's previous reader — the last draw's copy — comes first.)
         gpu.barrier(d.cmd, gpu.Scope.compute_sample, gpu.Scope.compute_write);
-        const cam: media.Composite.Camera = if (c.transforms.camera) |f| (if (c.lanes.items.len > 0) (if (c.lanes.items[0].last_drawn) |t| f(c.transforms.ctx, t) else .{}) else .{}) else .{};
-        c.composite.record(gctx, d.cmd, &d.device.heap, layers[0..n], held.storage, size, .{ .canvas = c.canvas, .centre = c.view_centre, .zoom = c.view_zoom, .outside = 0.35, .camera = cam });
+        c.composite.record(gctx, d.cmd, &d.device.heap, layers[0..n], held.storage, size, view0);
         gpu.barrier(d.cmd, gpu.Scope.compute_write, gpu.Scope.compute_sample);
         c.dirty = false;
     }

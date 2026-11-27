@@ -27,6 +27,7 @@ const SavedSource = struct {
     has_video: bool,
     has_audio: bool,
     text: ?Project.TextStyle = null,
+    shape: ?Project.ShapeStyle = null,
 };
 const Saved = struct {
     nurnami_project: u32 = format_version,
@@ -62,7 +63,7 @@ pub fn save(gpa: std.mem.Allocator, p: *const Project, path: []const u8) ![]u8 {
     const sources = try a.alloc(SavedSource, p.sources.items.len);
     for (sources, p.sources.items) |*o, s| o.* = .{
         .path = s.path,
-        .relative = if (s.text == null) relativeTo(a, dir, s.path) catch null else null,
+        .relative = if (!s.drawn()) relativeTo(a, dir, s.path) catch null else null,
         .duration = s.duration,
         .has_video = s.has_video,
         .has_audio = s.has_audio,
@@ -121,7 +122,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, path: []const u8, locate:
     for (saved.sources, 0..) |s, i| {
         var where: []const u8 = s.path;
         var buf: [4096]u8 = undefined;
-        if (s.text == null and !locate.exists(locate.ctx, s.path)) {
+        if (s.text == null and s.shape == null and !locate.exists(locate.ctx, s.path)) {
             const found = blk: {
                 if (s.relative) |r| {
                     const q = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, r }) catch break :blk null;
@@ -133,7 +134,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, path: []const u8, locate:
             };
             if (found) |q| where = q else try missing.append(gpa, @intCast(i));
         }
-        try p.sources.append(gpa, .{ .path = try gpa.dupe(u8, where), .duration = s.duration, .has_video = s.has_video, .has_audio = s.has_audio, .text = s.text });
+        try p.sources.append(gpa, .{ .path = try gpa.dupe(u8, where), .duration = s.duration, .has_video = s.has_video, .has_audio = s.has_audio, .text = s.text, .shape = s.shape });
     }
     for (saved.tracks) |t| {
         var tr: Project.Track = .{ .kind = t.kind, .muted = t.muted, .gain = t.gain };

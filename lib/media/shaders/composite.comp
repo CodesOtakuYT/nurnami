@@ -17,7 +17,7 @@ layout(descriptor_heap) uniform texture2D frames[];
 layout(descriptor_heap) uniform sampler samplers[];
 layout(descriptor_heap) uniform writeonly image2D images[];
 struct Layer { uint tex; float x; float y; float scale; float cos_r; float sin_r; float opacity; float brightness; float contrast; float saturation; float temperature;
-    float blur; float fx; float fy; float fw; float fh; float feather; float round; float dim; float fblur; };
+    float blur; float fx; float fy; float fw; float fh; float feather; float round; float dim; float fblur; uint baked; };
 layout(buffer_reference, scalar) readonly buffer Layers { Layer l[]; };
 layout(push_constant, scalar) uniform Push {
     uint64_t layers; uvec2 size; uvec2 canvas; vec2 centre; float zoom; float outside; vec4 cam; vec2 cam_rot; uint dst; uint smp; uint count;
@@ -54,10 +54,18 @@ void main() {
     Layers ls = Layers(p.layers);
     for (uint i = 0u; i < p.count; i++) {
         Layer l = ls.l[i];
-        // Where `at` comes from in the layer: undo offset, rotation, scale.
-        vec2 q = scene - c - vec2(l.x, l.y) * cs;
-        q = vec2(l.cos_r * q.x + l.sin_r * q.y, -l.sin_r * q.x + l.cos_r * q.y) / l.scale + c;
-        vec2 uv = q / cs;
+        // Where `at` comes from in the layer: undo offset, rotation, scale —
+        // or, drawn for this output already (a vector drawing), this pixel.
+        vec2 uv;
+        float lscale = l.scale;
+        if (l.baked != 0u) {
+            uv = (vec2(id) + 0.5) / vec2(p.size);
+            lscale = 1.0;
+        } else {
+            vec2 q = scene - c - vec2(l.x, l.y) * cs;
+            q = vec2(l.cos_r * q.x + l.sin_r * q.y, -l.sin_r * q.x + l.cos_r * q.y) / l.scale + c;
+            uv = q / cs;
+        }
         // Outside the focus region (scene space): 0 inside, 1 outside.
         float out_f = 0.0;
         if (l.fw > 0.0) {
@@ -68,7 +76,7 @@ void main() {
             out_f = smoothstep(1.0, 1.0 + fe, e);
         }
         float radius = l.blur + out_f * l.fblur; // canvas heights
-        vec2 r = vec2(radius * cs.y / cs.x, radius) / max(l.scale, 0.001);
+        vec2 r = vec2(radius * cs.y / cs.x, radius) / max(lscale, 0.001);
         if (radius <= 0.0 && (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))) continue;
         vec4 s = tap(l.tex, p.smp, uv, r);
         s *= 1.0 - out_f * l.dim;

@@ -57,7 +57,16 @@ pub fn laneTransform(s: Scene, lane: usize, t: i64) media.Composite.Transform {
     if (xf.fade_out > 0) op *= std.math.clamp(left / xf.fade_out, 0, 1);
     var out: media.Composite.Transform = .{ .opacity = op };
     inline for (@typeInfo(media.Composite.Transform).@"struct".field_names) |name| {
-        if (comptime !std.mem.eql(u8, name, "opacity")) @field(out, name) = @field(xf, name);
+        if (comptime !std.mem.eql(u8, name, "opacity") and !std.mem.eql(u8, name, "baked")) @field(out, name) = @field(xf, name);
+    }
+    // A vector picture is drawn where it shows (its transform, the camera, the
+    // view applied in vector space): composited pixel for pixel, its look kept.
+    if (s.project.sources.items[c.source].shape != null) {
+        out.baked = true;
+        out.x = 0;
+        out.y = 0;
+        out.scale = 1;
+        out.rotation = 0;
     }
     return out;
 }

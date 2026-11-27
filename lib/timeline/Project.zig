@@ -25,6 +25,34 @@ pub const Source = struct {
     has_video: bool,
     has_audio: bool,
     text: ?TextStyle = null,
+    shape: ?ShapeStyle = null,
+
+    /// A picture drawn by the editor (a title, a shape), not a file.
+    pub fn drawn(s: Source) bool {
+        return s.text != null or s.shape != null;
+    }
+};
+
+pub const ShapeKind = enum { rect, ellipse, line, arrow };
+
+/// A vector shape: its kind, its size (fractions of the canvas: width of the
+/// canvas width, height of the canvas height; a line or an arrow goes across
+/// its width), fill and stroke (sRGB, straight alpha; stroke width a fraction
+/// of the canvas height; 0: none), corner radius (a rectangle's, a fraction of
+/// its shorter side, 0 … 0.5). Drawn centred in the canvas: its place, look
+/// and motion are the clip's transform and keys.
+pub const ShapeStyle = struct {
+    kind: ShapeKind = .rect,
+    w: f32 = 0.3,
+    h: f32 = 0.2,
+    fill: [4]f32 = .{ 0.98, 0.56, 0.12, 1 },
+    stroke: [4]f32 = .{ 1, 1, 1, 1 },
+    stroke_w: f32 = 0,
+    radius: f32 = 0,
+
+    pub fn valid(s: ShapeStyle) bool {
+        return s.w > 0 and s.w <= 4 and s.h > 0 and s.h <= 4 and s.stroke_w >= 0 and s.stroke_w <= 0.5 and s.radius >= 0 and s.radius <= 0.5;
+    }
 };
 
 /// How a text clip's words look: size (a fraction of the canvas height), colour
@@ -550,7 +578,7 @@ test "clone: the present state, settings included" {
 
 /// Register a file (shared by path). Not an edit: sources outlive their clips.
 pub fn addSource(p: *Project, s: struct { path: []const u8, duration: i64, has_video: bool, has_audio: bool }) !SourceId {
-    for (p.sources.items, 0..) |x, i| if (x.text == null and std.mem.eql(u8, x.path, s.path)) return @intCast(i);
+    for (p.sources.items, 0..) |x, i| if (!x.drawn() and std.mem.eql(u8, x.path, s.path)) return @intCast(i);
     try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, s.path), .duration = s.duration, .has_video = s.has_video, .has_audio = s.has_audio });
     return @intCast(p.sources.items.len - 1);
 }
@@ -559,6 +587,13 @@ pub fn addSource(p: *Project, s: struct { path: []const u8, duration: i64, has_v
 pub fn addText(p: *Project, words: []const u8, style: TextStyle) !SourceId {
     for (p.sources.items, 0..) |x, i| if (x.text) |st| if (std.meta.eql(st, style) and std.mem.eql(u8, x.path, words)) return @intCast(i);
     try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, words), .duration = text_duration, .has_video = true, .has_audio = false, .text = style });
+    return @intCast(p.sources.items.len - 1);
+}
+
+/// A shape source (an existing one when it's the same shape).
+pub fn addShape(p: *Project, style: ShapeStyle) !SourceId {
+    for (p.sources.items, 0..) |x, i| if (x.shape) |st| if (std.meta.eql(st, style)) return @intCast(i);
+    try p.sources.append(p.gpa, .{ .path = try p.gpa.dupe(u8, @tagName(style.kind)), .duration = text_duration, .has_video = true, .has_audio = false, .shape = style });
     return @intCast(p.sources.items.len - 1);
 }
 
@@ -781,7 +816,11 @@ fn check(p: *const Project, e: Edit) Error!void {
         .set_text => |x| {
             const c = p.clip(x.clip) orelse return error.UnknownClip;
             if (x.source >= p.sources.items.len) return error.UnknownSource;
-            if (p.sources.items[c.source].text == null or p.sources.items[x.source].text == null) return error.WrongKind;
+            // A drawn picture for another of its kind (words for words, a shape
+            // for a shape).
+            const a_ = p.sources.items[c.source];
+            const b_ = p.sources.items[x.source];
+            if (!((a_.text != null and b_.text != null) or (a_.shape != null and b_.shape != null))) return error.WrongKind;
         },
     }
 }

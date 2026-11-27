@@ -261,9 +261,11 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         break :blk null;
     } else null;
     if (on_node) |d| view.drag = d;
+    // The playhead moves from the ruler only (pressed there, then dragged);
+    // presses on the tracks select and drag clips, or clear the selection.
     if (it.began and on_node == null) {
-        view.drag = .scrub;
-        if (!u.mods.shift) r.select = @as(?Project.ClipId, null);
+        view.drag = if (py < o.ruler_h) .scrub else .none;
+        if (!u.mods.shift and py >= o.ruler_h) r.select = @as(?Project.ClipId, null);
         if (rowAt(hs, o.ruler_h, py)) |ri| {
             const tr = &p.tracks.items[order[ri]];
             if (tr.clipAt(t_ptr)) |ci| {
@@ -276,8 +278,6 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                     view.drag = .none;
                 } else {
                     r.select = if (s.isSelected(c.id) and s.sel.items.len > 1) null else c.id;
-                    // The playhead goes where the clip was pressed.
-                    r.land = std.math.clamp(t_ptr, 0, dur - 1);
                 }
                 if (!u.mods.shift) {
                     const x0 = xOf(view, c.at);
@@ -286,6 +286,33 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                 }
             }
         }
+    }
+    // Hover: what a press would do here — the cursor says it, the timeline
+    // shows it (a clip's outline, a trim edge, a fade node).
+    var hover: ?Draw.Hover = null;
+    if (it.hovered and view.drag == .none and py >= o.ruler_h) if (rowAt(hs, o.ruler_h, py)) |ri| {
+        var row_top = o.ruler_h;
+        for (hs[0..ri]) |h| row_top += h;
+        for (p.tracks.items[order[ri]].clips.items) |c| {
+            const x0 = xOf(view, c.at);
+            const x1 = xOf(view, c.end());
+            if (px < x0 - 7 or px > x1 + 7) continue;
+            const nx = fadeNodes(view, c, s.shownTransform(c));
+            const zone: Draw.Hover.Zone = if (@abs(py - (row_top + node_y)) <= 8 and (@abs(px - nx[0]) <= 7 or @abs(px - nx[1]) <= 7))
+                (if (@abs(px - nx[0]) <= 7) .fade_in else .fade_out)
+            else if (px < x0 or px > x1) continue else if (px - x0 < o.edge_px) .trim_in else if (x1 - px < o.edge_px) .trim_out else .body;
+            hover = .{ .x0 = x0, .x1 = x1, .y = row_top, .h = hs[ri], .zone = zone, .node = if (zone == .fade_out) nx[1] else nx[0] };
+            break;
+        }
+    };
+    if (hover) |hv| u.setCursor(switch (hv.zone) {
+        .body => .grab,
+        else => .ew_resize,
+    }) else if (it.hovered and view.drag == .none and py < o.ruler_h) u.setCursor(.pointer);
+    switch (view.drag) {
+        .move => u.setCursor(.grabbing),
+        .trim_in, .trim_out, .fade => u.setCursor(.ew_resize),
+        else => {},
     }
     // The ghost: where the dragged clip would be.
     var ghost: ?struct { row: usize, at: i64, len: i64 } = null;
@@ -459,6 +486,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         },
         .lanes = lanes.items,
         .nodes = nodes.items,
+        .hover = hover,
         .ghost = ghost_draw,
         .ruler_h = o.ruler_h,
         .head_x = xOf(view, if (r.scrub) |t| t else head),
@@ -566,6 +594,15 @@ const Draw = struct {
     const Line = struct { a: [2]f32, b: [2]f32, key: bool = false };
     const Mark = struct { x: f32, color: [4]f32 };
     const Node = struct { x: f32, y: f32 };
+    const Hover = struct {
+        x0: f32,
+        x1: f32,
+        y: f32,
+        h: f32,
+        zone: Zone,
+        node: f32,
+        const Zone = enum { body, trim_in, trim_out, fade_in, fade_out };
+    };
 
 
     clips: []const Clip = &.{},
@@ -577,6 +614,8 @@ const Draw = struct {
     markers: []const Mark = &.{},
     /// Fade nodes (clips' top corners).
     nodes: []const Node = &.{},
+    /// What's under the pointer (shown lighter).
+    hover: ?Hover = null,
     lanes: []const Lane = &.{},
     ghost: ?struct { x0: f32, x1: f32, y: f32, h: f32 } = null,
     ruler_h: f32 = 0,
@@ -632,11 +671,25 @@ const Draw = struct {
             p.rect(.{ .x = mx, .y = r.y + 2, .w = 8, .h = 7 }, mk.color, 1);
         }
         for (d.lines) |l| p.line(r.x + l.a[0], r.y + l.a[1], r.x + l.b[0], r.y + l.b[1], if (l.key) 2.5 else 2, if (l.key) .{ 0.98, 0.75, 0.2, 1 } else .{ 1, 1, 1, 0.85 });
+        if (d.hover) |hv| {
+            const hr: Ui.Rect = .{ .x = r.x + hv.x0, .y = r.y + hv.y + 2, .w = @max(2, hv.x1 - hv.x0), .h = hv.h - 5 };
+            switch (hv.zone) {
+                // The clip: a light outline.
+                .body => p.rect(.{ .x = hr.x - 1, .y = hr.y - 1, .w = hr.w + 2, .h = hr.h + 2 }, .{ 1, 1, 1, 0.35 }, 7),
+                // A trim edge: a bright bar where it'd be dragged.
+                .trim_in => p.rect(.{ .x = hr.x - 1, .y = hr.y, .w = 4, .h = hr.h }, .{ 1, 1, 1, 0.9 }, 2),
+                .trim_out => p.rect(.{ .x = hr.x + hr.w - 3, .y = hr.y, .w = 4, .h = hr.h }, .{ 1, 1, 1, 0.9 }, 2),
+                // A fade node: a ring around it.
+                .fade_in, .fade_out => p.rect(.{ .x = r.x + hv.node - 8, .y = r.y + hv.y + node_y - 8, .w = 16, .h = 16 }, .{ 1, 1, 1, 0.35 }, 8),
+            }
+        }
         for (d.nodes) |nd| {
             p.rect(.{ .x = r.x + nd.x - 5, .y = r.y + nd.y - 5, .w = 10, .h = 10 }, .{ 0, 0, 0, 0.6 }, 5);
             p.rect(.{ .x = r.x + nd.x - 4, .y = r.y + nd.y - 4, .w = 8, .h = 8 }, .{ 1, 1, 1, 0.95 }, 4);
         }
         if (d.ghost) |g| {
+            // The track it lands on, lit.
+            p.rect(.{ .x = r.x, .y = r.y + g.y, .w = r.w, .h = g.h - 1 }, .{ 1, 1, 1, 0.035 }, 0);
             const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 2, .w = @max(2, g.x1 - g.x0), .h = g.h - 5 };
             p.rect(.{ .x = gr.x - 2, .y = gr.y - 2, .w = gr.w + 4, .h = gr.h + 4 }, .{ 1, 1, 1, 0.9 }, 6);
             p.rect(gr, .{ 1, 1, 1, 0.25 }, 5);

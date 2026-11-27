@@ -15,6 +15,10 @@ pub const max_layers = 64;
 const ring = 8;
 
 pub const Transform = struct {
+    /// The layer is already drawn where it shows in this output (a vector
+    /// drawing made for it: its transform, the camera and the view applied
+    /// when it was drawn): taken pixel for pixel; its look still applies.
+    baked: bool = false,
     /// Centre offset, canvas fractions.
     x: f32 = 0,
     y: f32 = 0,
@@ -68,7 +72,7 @@ pub const View = struct {
 
 pub const Camera = struct { x: f32 = 0, y: f32 = 0, zoom: f32 = 1, roll: f32 = 0 };
 
-const L = extern struct { tex: u32, x: f32, y: f32, scale: f32, cos_r: f32, sin_r: f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32, blur: f32, fx: f32, fy: f32, fw: f32, fh: f32, feather: f32, round: f32, dim: f32, fblur: f32 };
+const L = extern struct { tex: u32, x: f32, y: f32, scale: f32, cos_r: f32, sin_r: f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32, blur: f32, fx: f32, fy: f32, fw: f32, fh: f32, feather: f32, round: f32, dim: f32, fblur: f32, baked: u32 };
 
 shader: gpu.Shader.Ref,
 /// Layer records, `ring` slots of max_layers (mapped; the GPU reads a slot by
@@ -97,7 +101,7 @@ pub fn record(c: *Composite, ctx: *const gpu.Context, cmd: vk.CommandBufferProxy
     const recs: [*]L = @ptrCast(@alignCast(buf.mapped.ptr));
     for (layers, 0..) |l, i| {
         const r = l.xf.rotation * std.math.pi / 180;
-        recs[slot * max_layers + i] = .{ .tex = l.image.slot(), .x = l.xf.x, .y = l.xf.y, .scale = @max(0.001, l.xf.scale), .cos_r = @cos(r), .sin_r = @sin(r), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature, .blur = l.xf.blur, .fx = l.xf.focus_x, .fy = l.xf.focus_y, .fw = l.xf.focus_w, .fh = l.xf.focus_h, .feather = @max(0.001, l.xf.focus_feather), .round = l.xf.focus_round, .dim = l.xf.focus_dim, .fblur = l.xf.focus_blur };
+        recs[slot * max_layers + i] = .{ .tex = l.image.slot(), .x = l.xf.x, .y = l.xf.y, .scale = @max(0.001, l.xf.scale), .cos_r = @cos(r), .sin_r = @sin(r), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature, .blur = l.xf.blur, .fx = l.xf.focus_x, .fy = l.xf.focus_y, .fw = l.xf.focus_w, .fh = l.xf.focus_h, .feather = @max(0.001, l.xf.focus_feather), .round = l.xf.focus_round, .dim = l.xf.focus_dim, .fblur = l.xf.focus_blur, .baked = @intFromBool(l.xf.baked) };
     }
     gpu.Shader.bindCompute(cmd, c.shader);
     const cr = view.camera.roll * std.math.pi / 180;

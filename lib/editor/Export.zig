@@ -23,6 +23,7 @@ const c = @import("c");
 const Project = @import("timeline").Project;
 const Scene = @import("Scene.zig");
 const TextLayers = @import("TextLayers.zig");
+const VectorLayers = @import("VectorLayers.zig");
 const smart = @import("smart.zig");
 
 pub const State = enum(u8) { running, done, failed, cancelled };
@@ -184,6 +185,7 @@ const Renderer = struct {
     lanes: []Lane,
     comp: media.Composite,
     texts: TextLayers,
+    vectors: VectorLayers,
     scene: Scene,
     waits: [media.Composite.max_layers + 1]vk.SemaphoreSubmitInfo = undefined,
 
@@ -192,7 +194,7 @@ const Renderer = struct {
         const j = &e.job;
         const dev = e.device;
         const paths: []const []const u8 = @ptrCast(j.paths);
-        r.* = .{ .e = e, .rec = rec, .lanes = try gpa.alloc(Lane, j.video.len), .comp = undefined, .texts = undefined, .scene = .{ .project = &j.project, .lanes = j.lanes, .dissolves = j.dissolves } };
+        r.* = .{ .e = e, .rec = rec, .lanes = try gpa.alloc(Lane, j.video.len), .comp = undefined, .texts = undefined, .vectors = VectorLayers.init(gpa), .scene = .{ .project = &j.project, .lanes = j.lanes, .dissolves = j.dissolves } };
         errdefer gpa.free(r.lanes);
         var made: usize = 0;
         errdefer for (r.lanes[0..made]) |*l| l.src.destroy();
@@ -214,6 +216,7 @@ const Renderer = struct {
         }
         r.e.gpa.free(r.lanes);
         r.texts.deinit(&dev.ctx, &dev.heap);
+        r.vectors.deinit(&dev.ctx, &dev.heap);
         r.comp.deinit(&dev.ctx);
     }
 
@@ -244,7 +247,15 @@ const Renderer = struct {
         for (r.lanes, 0..) |*l, i| {
             const x = l.cur orelse continue;
             if (n == layers.len) break;
-            const own: ?gpu.Heap.Index = if (r.scene.clipOn(i, t)) |on| (if (j.project.sources.items[on.clip.source].text != null and !j.lanes[i].aux) r.texts.image(on.clip.source) else null) else null;
+            // A shape: drawn now for this frame, as vectors at the output's size.
+            if (r.scene.clipOn(i, t)) |on| if (j.project.sources.items[on.clip.source].shape) |shape| if (!j.lanes[i].aux) {
+                var vv = media.Composite.View.identity(j.canvas);
+                vv.zoom = @min(@as(f32, @floatFromInt(size[0])) / @as(f32, @floatFromInt(j.canvas[0])), @as(f32, @floatFromInt(size[1])) / @as(f32, @floatFromInt(j.canvas[1])));
+                vv.camera = r.scene.camera(t);
+                try r.vectors.draw(&dev.ctx, &dev.heap, r.rec, cmd, i, shape, r.scene.xfAt(on.clip, t), vv, size);
+                dev.heap.bind(cmd);
+            };
+            const own: ?gpu.Heap.Index = if (r.scene.clipOn(i, t)) |on| (if (j.project.sources.items[on.clip.source].shape != null and !j.lanes[i].aux) r.vectors.image(i) else if (j.project.sources.items[on.clip.source].text != null and !j.lanes[i].aux) r.texts.image(on.clip.source) else null) else null;
             layers[n] = .{ .image = own orelse l.src.pool[x.slot].sampled, .xf = r.scene.laneTransform(i, t) };
             n += 1;
             r.waits[nw] = .{ .semaphore = l.src.timeline().semaphore, .value = x.value, .stage_mask = .{ .compute_shader = true }, .device_index = 0 };
@@ -414,7 +425,7 @@ fn renderSmart(e: *Export) !void {
     // Which files' video can be copied, as far as format goes.
     const streams = try gpa.alloc(?smart.Stream, j.project.sources.items.len);
     defer gpa.free(streams);
-    for (streams, j.project.sources.items) |*s, src| s.* = if (src.text != null) null else streamOf(gpa, src.path);
+    for (streams, j.project.sources.items) |*s, src| s.* = if (src.drawn()) null else streamOf(gpa, src.path);
     const scene: Scene = .{ .project = &j.project, .lanes = j.lanes, .dissolves = j.dissolves };
     const plan = try smart.plan(gpa, scene, j.duration, streams);
     e.plan = plan; // freed with the export
