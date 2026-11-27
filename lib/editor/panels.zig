@@ -140,21 +140,19 @@ fn bin(u: *Ui, a: *App) void {
     }
 }
 
-/// A timecode: m:ss.mmm.
+/// A timecode: m:ss.mmm (lib/ui's one clock format).
 pub const Time = struct {
     ns: i64,
     pub fn format(t: Time, wr: *std.Io.Writer) std.Io.Writer.Error!void {
-        const ms: u64 = @intCast(@max(0, @divTrunc(t.ns, std.time.ns_per_ms)));
-        try wr.print("{d}:{d:0>2}.{d:0>3}", .{ ms / 60000, (ms / 1000) % 60, ms % 1000 });
+        try lui.format.Clock.format(.{ .ns = t.ns, .fine = true }, wr);
     }
 };
 
-/// A short clock: m:ss.
+/// A short clock: m:ss, to the nearest second.
 const Clock = struct {
     ns: i64,
     pub fn format(c: Clock, wr: *std.Io.Writer) std.Io.Writer.Error!void {
-        const sec: u64 = @intCast(@max(0, @divTrunc(c.ns + std.time.ns_per_s / 2, std.time.ns_per_s)));
-        try wr.print("{d}:{d:0>2}", .{ sec / 60, sec % 60 });
+        try lui.format.Clock.format(.{ .ns = c.ns, .round = true }, wr);
     }
 };
 

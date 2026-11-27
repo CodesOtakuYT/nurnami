@@ -638,14 +638,7 @@ fn snapToMarker(p: *const Project, view: *const View, t: i64) i64 {
 }
 
 /// A ruler label: m:ss, or m:ss.mmm when ticks are under a second apart.
-const Clock = struct {
-    ns: i64,
-    fine: bool,
-    pub fn format(c: Clock, wr: *std.Io.Writer) std.Io.Writer.Error!void {
-        const ms: u64 = @intCast(@max(0, @divTrunc(c.ns, std.time.ns_per_ms)));
-        if (c.fine) try wr.print("{d}:{d:0>2}.{d:0>3}", .{ ms / 60000, (ms / 1000) % 60, ms % 1000 }) else try wr.print("{d}:{d:0>2}", .{ ms / 60000, (ms / 1000) % 60 });
-    }
-};
+const Clock = lui.format.Clock;
 
 /// A ruler tick spacing giving ~90 px between ticks (1 frame … minutes).
 fn tickFor(nspp: f64) i64 {
