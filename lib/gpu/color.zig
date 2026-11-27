@@ -158,6 +158,11 @@ pub fn srgbEncode(v: f32) f32 {
 }
 
 /// A premultiplied, sRGB-encoded RGBA color (API colors) → premultiplied linear.
+/// Straight alpha → premultiplied (any encoding).
+pub fn premultiply(c: [4]f32) [4]f32 {
+    return .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] };
+}
+
 pub fn srgbToLinear(c: [4]f32) [4]f32 {
     const a = c[3];
     if (a <= 0) return .{ 0, 0, 0, 0 };

@@ -17,25 +17,7 @@ pub const Size = union(enum) {
     fill: f32,
 };
 
-pub const Edges = struct {
-    left: f32 = 0,
-    top: f32 = 0,
-    right: f32 = 0,
-    bottom: f32 = 0,
-
-    pub fn all(v: f32) Edges {
-        return .{ .left = v, .top = v, .right = v, .bottom = v };
-    }
-    pub fn xy(x: f32, y: f32) Edges {
-        return .{ .left = x, .top = y, .right = x, .bottom = y };
-    }
-    pub fn horizontal(e: Edges) f32 {
-        return e.left + e.right;
-    }
-    pub fn vertical(e: Edges) f32 {
-        return e.top + e.bottom;
-    }
-};
+pub const Edges = @import("geom").Edges;
 
 pub const Fill = union(enum) {
     none,

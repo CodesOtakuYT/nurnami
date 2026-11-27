@@ -27,20 +27,13 @@ const Ui = @This();
 const std = @import("std");
 const gpu = @import("gpu");
 const txt = @import("text");
+const geom = @import("geom");
 pub const Modifier = @import("Modifier.zig");
 pub const Theme = @import("Theme.zig");
 
-pub const Rect = struct {
-    x: f32 = 0,
-    y: f32 = 0,
-    w: f32 = 0,
-    h: f32 = 0,
-    pub fn contains(r: Rect, px: f32, py: f32) bool {
-        return px >= r.x and px < r.x + r.w and py >= r.y and py < r.y + r.h;
-    }
-};
+pub const Rect = geom.Rect;
 
-pub const Align = enum { start, center, end };
+pub const Align = geom.Align;
 pub const Arrangement = enum { start, center, end, space_between, space_evenly };
 
 pub const Interaction = struct {
@@ -370,7 +363,7 @@ pub fn end(u: *Ui) void {
     _ = u.measure(0, .{ .max_w = u.size[0], .max_h = u.size[1] });
     u.place(0, 0, 0);
     u.targets.clearRetainingCapacity();
-    u.collectTargets(0, .{ 0, 0 }, everywhere);
+    u.collectTargets(0, .{ 0, 0 }, Rect.everywhere);
     // Garbage-collect remembered state not touched this frame.
     var it = u.slots.iterator();
     var dead: std.ArrayList(u64) = .empty;
@@ -399,23 +392,15 @@ fn collectTargets(u: *Ui, i: u32, origin: [2]f32, clip: Rect) void {
     const r: Rect = .{ .x = n.rect.x + o[0], .y = n.rect.y + o[1], .w = n.rect.w, .h = n.rect.h };
     // Hit only where visible: clipped by every clipping ancestor.
     if (n.m.interactive) {
-        const v = intersect(r, clip);
+        const v = r.intersect(clip);
         if (v.w > 0 and v.h > 0) u.targets.append(u.gpa, .{ .id = n.id, .rect = v, .cursor = n.m.cursor, .focusable = n.m.focusable, .text_input = n.m.text_input }) catch @panic("oom");
     }
-    const inner_clip = if (n.m.clip) intersect(clip, r) else clip;
+    const inner_clip = if (n.m.clip) clip.intersect(r) else clip;
     var c = n.first;
     while (c != none) : (c = u.nodes.items[c].next) u.collectTargets(c, o, inner_clip);
 }
 
-fn intersect(a: Rect, b: Rect) Rect {
-    const x0 = @max(a.x, b.x);
-    const y0 = @max(a.y, b.y);
-    const x1 = @min(a.x + a.w, b.x + b.w);
-    const y1 = @min(a.y + a.h, b.y + b.h);
-    return .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) };
-}
 
-const everywhere: Rect = .{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 };
 
 fn freeShaped(u: *Ui) void {
     for (u.nodes.items) |*n| {
@@ -660,7 +645,7 @@ pub fn animate(u: *Ui, target: f32, ms: f32) f32 {
     const a = u.remember(A, .{ .from = target, .to = target, .start = u.now, .value = target });
     if (a.to != target) a.* = .{ .from = a.value, .to = target, .start = u.now, .value = a.value };
     const t = std.math.clamp(@as(f32, @floatFromInt(u.now - a.start)) / (ms * std.time.ns_per_ms), 0, 1);
-    const e = 1 - std.math.pow(f32, 1 - t, 3);
+    const e = geom.Easing.out_cubic.apply(t);
     a.value = a.from + (a.to - a.from) * e;
     if (t < 1) u.animating = true;
     return a.value;
@@ -876,7 +861,7 @@ fn place(u: *Ui, i: u32, x: f32, y: f32) void {
                 }
                 const ow = c.size[0] + c.m.outer.horizontal();
                 const oh = c.size[1] + c.m.outer.vertical();
-                u.place(ch, inner.x + alignOffset(n.content_align[0], inner.w - ow), inner.y + alignOffset(n.content_align[1], inner.h - oh));
+                u.place(ch, inner.x + geom.alignOffset(n.content_align[0], inner.w - ow), inner.y + geom.alignOffset(n.content_align[1], inner.h - oh));
             }
         },
         .row, .column => u.placeLinear(i, inner, n.kind == .row),
@@ -884,13 +869,6 @@ fn place(u: *Ui, i: u32, x: f32, y: f32) void {
     }
 }
 
-fn alignOffset(a: Align, free: f32) f32 {
-    return switch (a) {
-        .start => 0,
-        .center => free / 2,
-        .end => free,
-    };
-}
 
 fn placeLinear(u: *Ui, i: u32, inner: Rect, horizontal: bool) void {
     const n = u.nodes.items[i];
@@ -926,10 +904,10 @@ fn placeLinear(u: *Ui, i: u32, inner: Rect, horizontal: bool) void {
         const ow = c.size[0] + c.m.outer.horizontal();
         const oh = c.size[1] + c.m.outer.vertical();
         if (horizontal) {
-            u.place(ch, inner.x + pos, inner.y + alignOffset(n.cross, inner.h - oh));
+            u.place(ch, inner.x + pos, inner.y + geom.alignOffset(n.cross, inner.h - oh));
             pos += ow + gap;
         } else {
-            u.place(ch, inner.x + alignOffset(n.cross, inner.w - ow), inner.y + pos);
+            u.place(ch, inner.x + geom.alignOffset(n.cross, inner.w - ow), inner.y + pos);
             pos += oh + gap;
         }
     }
@@ -957,14 +935,14 @@ pub const Painter = struct {
 
     /// Straight sRGB color.
     pub fn rect(p: Painter, r: Rect, color: [4]f32, radius: f32) void {
-        const c = p.fade(premul(color));
+        const c = p.fade(gpu.color.premultiply(color));
         const rad = @min(radius, @min(r.w, r.h) / 2);
         p.quads.rect(r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale, c, rad * p.scale) catch {};
     }
 
     /// A segment `width` units wide, round caps, antialiased (straight sRGB color).
     pub fn line(p: Painter, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: [4]f32) void {
-        p.quads.line(x0 * p.scale, y0 * p.scale, x1 * p.scale, y1 * p.scale, width * p.scale, p.fade(premul(color))) catch {};
+        p.quads.line(x0 * p.scale, y0 * p.scale, x1 * p.scale, y1 * p.scale, width * p.scale, p.fade(gpu.color.premultiply(color))) catch {};
     }
 
     /// Connected segments through `pts` (round joins from the caps).
@@ -974,13 +952,10 @@ pub const Painter = struct {
     }
 
     pub fn gradient(p: Painter, r: Rect, top: [4]f32, bottom: [4]f32) void {
-        p.quads.gradient(r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale, p.fade(premul(top)), p.fade(premul(bottom))) catch {};
+        p.quads.gradient(r.x * p.scale, r.y * p.scale, r.w * p.scale, r.h * p.scale, p.fade(gpu.color.premultiply(top)), p.fade(gpu.color.premultiply(bottom))) catch {};
     }
 };
 
-fn premul(c: [4]f32) [4]f32 {
-    return .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] };
-}
 
 /// Emit the frame into `quads` (glyphs through `atlas`); the caller draws the batch.
 pub fn draw(u: *Ui, quads: *gpu.Quads, atlas: *txt.Atlas) void {
@@ -1026,7 +1001,7 @@ fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
         .canvas => if (n.canvas) |c| c.draw(c.ctx, p, inner),
         else => {},
     }
-    const prev = if (n.m.clip) p.quads.pushClip(.{ r.x * u.scale, r.y * u.scale, r.w * u.scale, r.h * u.scale }, @min(n.m.radius, @min(r.w, r.h) / 2) * u.scale) else null;
+    const prev = if (n.m.clip) p.quads.pushClip(r.scale(u.scale), @min(n.m.radius, @min(r.w, r.h) / 2) * u.scale) else null;
     var ch = n.first;
     while (ch != none) : (ch = u.nodes.items[ch].next) u.drawNode(ch, p, o);
     if (n.scroll) |st| drawScrollbar(p, r, st.*, u.theme.colors.on_surface);
@@ -1057,7 +1032,7 @@ fn drawText(u: *Ui, n: *Node, p: Painter, inner: Rect) void {
     };
     if (n.layout) |l| {
         for (l.lines) |line| {
-            const lx = inner.x * k + alignOffset(n.style.align_lines, inner.w * k - line.width);
+            const lx = inner.x * k + geom.alignOffset(n.style.align_lines, inner.w * k - line.width);
             for (line.runs) |pl| Emit.run(p, f, pl.run, @round(lx + pl.x), @round(inner.y * k + line.baseline), color, outline, k);
         }
     } else if (n.run) |r| {

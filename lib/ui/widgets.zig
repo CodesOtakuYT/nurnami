@@ -3,6 +3,7 @@
 const std = @import("std");
 const Ui = @import("Ui.zig");
 const Modifier = Ui.Modifier;
+const geom = @import("geom");
 
 fn withAlpha(c: [4]f32, a: f32) [4]f32 {
     return .{ c[0], c[1], c[2], c[3] * a };
@@ -196,9 +197,7 @@ pub fn switchToggle(u: *Ui, on: bool) ?bool {
     const s = u.box(Modifier.init().size(40, 22).rounded(11).clickable(), .{ .content_align = .{ .start, .center } });
     defer s.end();
     const t = u.animate(if (on) 1 else 0, 140);
-    const off_c = u.theme.colors.track;
-    const on_c = u.theme.colors.primary;
-    s.background(.{ off_c[0] + (on_c[0] - off_c[0]) * t, off_c[1] + (on_c[1] - off_c[1]) * t, off_c[2] + (on_c[2] - off_c[2]) * t, off_c[3] + (on_c[3] - off_c[3]) * t });
+    s.background(geom.lerpN(4, u.theme.colors.track, u.theme.colors.primary, t));
     u.spacer(Modifier.init().size(16, 16).circle().background(.{ 1, 1, 1, 1 }).shadow(2).offsetBy(3 + 18 * t, 0));
     return if (s.interaction.clicked) !on else null;
 }

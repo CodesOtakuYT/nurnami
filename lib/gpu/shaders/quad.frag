@@ -3,6 +3,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "sdf.glsl"
 // Modes: 0 solid, 1 image (premultiplied texture × color), 2 coverage (color × r),
 // 3 gradient (color → color_end top to bottom, smoothstep-eased, dithered),
 // 4 line (capsule distance: round caps, 1 px antialiased edge).
@@ -26,29 +28,19 @@ layout(push_constant, scalar) uniform Push { uint64_t quads; vec2 target_size; v
 float clipCoverage() {
     vec2 pos = gl_FragCoord.xy - p.origin;
     vec2 half_c = clip.zw * 0.5;
-    float r = min(clip_radius, min(half_c.x, half_c.y));
-    vec2 d = abs(pos - (clip.xy + half_c)) - (half_c - r);
-    float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
-    return clamp(0.5 - dist, 0.0, 1.0);
+    return coverage(sdRoundBox(pos - (clip.xy + half_c), half_c, clip_radius));
 }
 layout(location = 0) out vec4 out_color;
 void main() {
     vec4 c = color;
     if (tex.z == 4u) {
-        // Distance to the segment [0, len] along x, minus the half-width.
-        float t = clamp(local.x, 0.0, half_size.x);
-        float dist = length(local - vec2(t, 0.0)) - radius;
-        out_color = c * clamp(0.5 - dist, 0.0, 1.0) * clipCoverage();
+        out_color = c * coverage(sdSegmentX(local, half_size.x, radius)) * clipCoverage();
         return;
     }
     if (tex.z == 5u) {
         // Shadow: distance to the box (quad shrunk by the blur), soft over ±blur.
         float blur = max(uv.x, 0.5);
-        vec2 hs = half_size - blur;
-        float r = min(radius, min(hs.x, hs.y));
-        vec2 d = abs(local) - (hs - r);
-        float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
-        out_color = c * (1.0 - smoothstep(-blur, blur, dist)) * clipCoverage();
+        out_color = c * (1.0 - smoothstep(-blur, blur, sdRoundBox(local, half_size - blur, radius))) * clipCoverage();
         return;
     }
     if (tex.z == 3u) {
@@ -59,10 +51,6 @@ void main() {
         c += (n - 0.5) / 255.0 * c.a;
     } else if (tex.z == 1u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv);
     else if (tex.z == 2u) c *= texture(sampler2D(textures[nonuniformEXT(tex.x)], samplers[nonuniformEXT(tex.y)]), uv).r;
-    if (radius > 0.0 && tex.z != 4u && tex.z != 5u) {
-        vec2 d = abs(local) - (half_size - radius);
-        float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
-        c *= clamp(0.5 - dist, 0.0, 1.0);
-    }
+    if (radius > 0.0 && tex.z != 4u && tex.z != 5u) c *= coverage(sdRoundBox(local, half_size, radius));
     out_color = c * clipCoverage();
 }

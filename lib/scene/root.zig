@@ -16,30 +16,21 @@ pub const flex = @import("flex");
 const vk = gpu.vk;
 
 /// Logical (compositor-unit) rectangle.
-pub const Rect = struct {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub const Rect = @import("geom").Rect;
 
-    pub fn contains(r: Rect, px: f32, py: f32) bool {
-        return px >= r.x and py >= r.y and px < r.x + r.w and py < r.y + r.h;
-    }
-
-    /// Pixel rect at `scale120`, clamped to `extent`.
-    pub fn toPixels(r: Rect, scale120: u32, extent: vk.Extent2D) vk.Rect2D {
-        const s = @as(f32, @floatFromInt(scale120)) / 120.0;
-        const x0: i32 = @intFromFloat(@round(r.x * s));
-        const y0: i32 = @intFromFloat(@round(r.y * s));
-        const x1: i32 = @intFromFloat(@round((r.x + r.w) * s));
-        const y1: i32 = @intFromFloat(@round((r.y + r.h) * s));
-        const cx0 = std.math.clamp(x0, 0, @as(i32, @intCast(extent.width)));
-        const cy0 = std.math.clamp(y0, 0, @as(i32, @intCast(extent.height)));
-        const cx1 = std.math.clamp(x1, cx0, @as(i32, @intCast(extent.width)));
-        const cy1 = std.math.clamp(y1, cy0, @as(i32, @intCast(extent.height)));
-        return .{ .offset = .{ .x = cx0, .y = cy0 }, .extent = .{ .width = @intCast(cx1 - cx0), .height = @intCast(cy1 - cy0) } };
-    }
-};
+/// The pixel rect of logical `r` at `scale120`, clamped to `extent`.
+pub fn toPixels(r: Rect, scale120: u32, extent: vk.Extent2D) vk.Rect2D {
+    const s = @as(f32, @floatFromInt(scale120)) / 120.0;
+    const x0: i32 = @intFromFloat(@round(r.x * s));
+    const y0: i32 = @intFromFloat(@round(r.y * s));
+    const x1: i32 = @intFromFloat(@round((r.x + r.w) * s));
+    const y1: i32 = @intFromFloat(@round((r.y + r.h) * s));
+    const cx0 = std.math.clamp(x0, 0, @as(i32, @intCast(extent.width)));
+    const cy0 = std.math.clamp(y0, 0, @as(i32, @intCast(extent.height)));
+    const cx1 = std.math.clamp(x1, cx0, @as(i32, @intCast(extent.width)));
+    const cy1 = std.math.clamp(y1, cy0, @as(i32, @intCast(extent.height)));
+    return .{ .offset = .{ .x = cx0, .y = cy0 }, .extent = .{ .width = @intCast(cx1 - cx0), .height = @intCast(cy1 - cy0) } };
+}
 
 /// What a view draws into: its pixel area inside the current render pass.
 pub const ViewTarget = struct {
@@ -129,7 +120,7 @@ pub fn compose(f: Frame, views: []const View) void {
 }
 
 fn viewTarget(f: Frame, v: View) ViewTarget {
-    return .{ .ctx = f.ctx, .heap = f.heap, .rec = f.rec, .extent = f.target.extent, .area = v.rect.toPixels(f.scale120, f.target.extent), .scale120 = f.scale120 };
+    return .{ .ctx = f.ctx, .heap = f.heap, .rec = f.rec, .extent = f.target.extent, .area = toPixels(v.rect, f.scale120, f.target.extent), .scale120 = f.scale120 };
 }
 
 /// Shapes inside a view in view-local logical units, emitted into a `gpu.Quads`
@@ -300,7 +291,7 @@ test "hit testing picks the topmost view; pixels are view-local and scaled" {
     try std.testing.expectEqual(@as(?usize, 1), hit(&views, 60, 60));
     try std.testing.expectEqual(@as(?usize, null), hit(&views, 160, 10));
     try std.testing.expectEqual([2]f32{ 15, 30 }, toViewPixels(views[1], 180, 60, 70));
-    const px = views[1].rect.toPixels(180, .{ .width = 200, .height = 200 });
+    const px = toPixels(views[1].rect, 180, .{ .width = 200, .height = 200 });
     try std.testing.expectEqual(@as(i32, 75), px.offset.x);
     try std.testing.expectEqual(@as(u32, 125), px.extent.width); // clamped at 200
 }

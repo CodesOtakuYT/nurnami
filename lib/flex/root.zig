@@ -17,19 +17,7 @@ pub const Dim = union(enum) {
     percent: f32,
 };
 
-pub const Edges = struct {
-    left: f32 = 0,
-    top: f32 = 0,
-    right: f32 = 0,
-    bottom: f32 = 0,
-
-    pub fn all(v: f32) Edges {
-        return .{ .left = v, .top = v, .right = v, .bottom = v };
-    }
-    pub fn xy(x: f32, y: f32) Edges {
-        return .{ .left = x, .top = y, .right = x, .bottom = y };
-    }
-};
+pub const Edges = @import("geom").Edges;
 
 pub const Direction = enum { row, column, row_reverse, column_reverse };
 pub const Justify = enum { start, center, end, space_between, space_around, space_evenly };
@@ -61,7 +49,7 @@ pub const Style = struct {
     hidden: bool = false,
 };
 
-pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
+pub const Rect = @import("geom").Rect;
 
 pub const Node = struct {
     ref: c.YGNodeRef,

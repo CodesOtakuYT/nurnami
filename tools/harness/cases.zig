@@ -277,7 +277,7 @@ fn quadsCase(h: *H) !gpu.ImageId {
     try q.shadow(150, 62, 30, 20, 4, 6, .{ 0, 0, 0, 0.9 });
     try q.rect(150, 58, 30, 20, .{ 1, 1, 1, 1 }, 4);
     // Clip: a full-target rect drawn through a rounded 50×26 window.
-    const prev = q.pushClip(.{ 60, 92, 50, 26 }, 8);
+    const prev = q.pushClip(.{ .x = 60, .y = 92, .w = 50, .h = 26 }, 8);
     try q.rect(0, 0, 200, 120, .{ 0.8, 0.2, 0.8, 1 }, 0);
     q.popClip(prev);
 

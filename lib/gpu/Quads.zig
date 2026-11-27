@@ -15,6 +15,7 @@ const Heap = @import("Heap.zig");
 const Shader = @import("Shader.zig");
 const Recorder = @import("Recorder.zig");
 const color = @import("color.zig");
+const geom = @import("geom");
 
 /// solid: `color`; image: texture × color; coverage: color × texture.r;
 /// gradient: `color` at the top edge easing to `color_end` at the bottom (smooth,
@@ -77,14 +78,11 @@ pub fn add(self: *Quads, q: Quad) !void {
 
 /// Clip everything added from now on to `rect` (pixels), intersected with the
 /// current clip, with rounded corners; returns the previous clip for `popClip`.
-pub fn pushClip(self: *Quads, r: [4]f32, radius: f32) Clip {
+pub fn pushClip(self: *Quads, r: geom.Rect, radius: f32) Clip {
     const prev = self.clip;
     const a = prev.rect;
-    const x0 = @max(a[0], r[0]);
-    const y0 = @max(a[1], r[1]);
-    const x1 = @min(a[0] + a[2], r[0] + r[2]);
-    const y1 = @min(a[1] + a[3], r[1] + r[3]);
-    self.clip = .{ .rect = .{ x0, y0, @max(0, x1 - x0), @max(0, y1 - y0) }, .radius = radius };
+    const cur: geom.Rect = .{ .x = a[0], .y = a[1], .w = a[2], .h = a[3] };
+    self.clip = .{ .rect = cur.intersect(r).array(), .radius = radius };
     return prev;
 }
 

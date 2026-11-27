@@ -33,12 +33,14 @@ const libs = [_]Lib{
     // L0 — OS
     .{ .name = "sys", .deps = &.{} },
     .{ .name = "formats", .deps = &.{"vulkan"}, .c_headers = &.{"/usr/include/spa-0.2"} },
-    .{ .name = "flex", .deps = &.{}, .vendored = &.{"yoga"} },
+    // Geometry + interpolation/easing: one Rect/Edges for every library.
+    .{ .name = "geom", .deps = &.{} },
+    .{ .name = "flex", .deps = &.{"geom"}, .vendored = &.{"yoga"} },
     .{ .name = "dbus", .deps = &.{"sys"}, .c_libs = &.{"libsystemd"} },
     .{ .name = "portal", .deps = &.{ "sys", "dbus" } },
     .{ .name = "container", .deps = &.{"sys"}, .c_libs = &.{ "libavformat", "libavcodec", "libavutil", "libswresample", "libavfilter", "libswscale" } },
     // L1 — device/platform libraries, independent of each other
-    .{ .name = "gpu", .deps = &.{ "sys", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{ "test_gradient.comp", "quad.vert", "quad.frag", "yuv_to_rgba.comp", "rgb_to_yuv.comp" } },
+    .{ .name = "gpu", .deps = &.{ "sys", "geom", "vulkan" }, .link = &.{"vulkan"}, .shaders = &.{ "test_gradient.comp", "quad.vert", "quad.frag", "yuv_to_rgba.comp", "rgb_to_yuv.comp" } },
     .{
         .name = "wl",
         .deps = &.{"sys"},
@@ -68,12 +70,12 @@ const libs = [_]Lib{
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" } },
     // Declarative UI (Compose-style): layout, state, interaction, widgets.
-    .{ .name = "ui", .deps = &.{ "gpu", "text" } },
+    .{ .name = "ui", .deps = &.{ "gpu", "text", "geom" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{"mix.comp"} },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
     // L3 — scene: surface tree over gpu images, presenter-agnostic (headless or wayland)
-    .{ .name = "scene", .deps = &.{ "flex", "gpu" } },
+    .{ .name = "scene", .deps = &.{ "flex", "gpu", "geom" } },
     // L4 — runtime: orchestrates everything
     .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex" } },
 };
@@ -301,6 +303,7 @@ pub fn shaderModule(b: *std.Build, dir: []const u8, files: []const []const u8, o
         // Shared GLSL (color math) for every shader; tracked so edits rebuild.
         cmd.addPrefixedDirectoryArg("-I", b.path("lib/gpu/shaders"));
         cmd.addFileInput(b.path("lib/gpu/shaders/color.glsl"));
+        cmd.addFileInput(b.path("lib/gpu/shaders/sdf.glsl"));
         cmd.addArg(if (optimize == .debug) "-g" else "-O");
         cmd.addArg("-o");
         const spv_name = b.fmt("{s}.spv", .{f});
