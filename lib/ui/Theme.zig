@@ -28,7 +28,7 @@ pub fn dark(text_font: []const u8) Theme {
         .colors = .{
             .primary = .{ 0.98, 0.56, 0.12, 1 },
             .on_primary = .{ 0.08, 0.05, 0.02, 1 },
-            .surface = .{ 0.075, 0.08, 0.09, 0.94 },
+            .surface = .{ 0.035, 0.037, 0.042, 0.97 },
             .on_surface = .{ 1, 1, 1, 1 },
             .on_surface_dim = .{ 0.72, 0.72, 0.76, 1 },
             .state = .{ 1, 1, 1, 0.12 },

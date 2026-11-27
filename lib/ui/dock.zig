@@ -230,7 +230,7 @@ pub fn Dock(comptime Panel: type) type {
                     const col = u.column(M.init().fillMaxSize(), .{});
                     defer col.end();
                     {
-                        const tabs = u.row(M.init().fillMaxWidth().height(28).background(.{ 0, 0, 0, 0.25 }).padding(.xy(4, 3)), .{ .spacing = 3, .cross = .center });
+                        const tabs = u.row(M.init().fillMaxWidth().height(28).background(.{ 0, 0, 0, 0.45 }).padding(.xy(4, 3)), .{ .spacing = 3, .cross = .center });
                         defer tabs.end();
                         for (n.tabs[0..n.ntabs], 0..) |p, k| {
                             u.key(k + 1);

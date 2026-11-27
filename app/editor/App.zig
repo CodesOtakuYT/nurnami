@@ -127,7 +127,7 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
     const row = d.split(false, 0.15, d.leaf(&.{.media}), d.split(false, 0.45, d.leaf(&.{.source}), d.split(false, 0.72, d.leaf(&.{.preview}), d.leaf(&.{.inspector}))));
     d.setRoot(d.split(true, 0.64, row, d.leaf(&.{.timeline})));
     a.overlay_layout = flex.Node.init(.{});
-    a.win = try rtm.Window.create(rt, "nurnami-edit", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.06, 0.06, 0.07, 1 } } });
+    a.win = try rtm.Window.create(rt, "nurnami-edit", .{ .width = 1600, .height = 900, .content = .{ .solid = .{ 0.012, 0.012, 0.016, 1 } } });
     a.win.root.layout = a.win_layout;
     const overlay_node = flex.Node.init(.{ .absolute = true, .inset = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } });
     a.win_layout.add(overlay_node);

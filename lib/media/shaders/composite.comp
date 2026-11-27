@@ -50,7 +50,7 @@ void main() {
     // `scene` (it looks at its offset, zoomed, rolled).
     vec2 d0 = (at - c) / p.cam.z;
     vec2 scene = c + p.cam.xy * cs + vec2(p.cam_rot.x * d0.x - p.cam_rot.y * d0.y, p.cam_rot.y * d0.x + p.cam_rot.x * d0.y);
-    vec4 acc = inside ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.012, 0.012, 0.016, 1.0);
+    vec4 acc = inside ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(0.0012, 0.0012, 0.0016, 1.0);
     Layers ls = Layers(p.layers);
     for (uint i = 0u; i < p.count; i++) {
         Layer l = ls.l[i];

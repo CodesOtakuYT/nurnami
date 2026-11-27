@@ -36,7 +36,7 @@ pub const View = struct {
 pub fn scrollbar(u: *Ui, s: *const ProjectSession, view: *View, header_w: f32) void {
     const row = u.row(M.init().fillMaxWidth().height(12).padding(.{ .left = header_w, .right = 4, .top = 2, .bottom = 2 }), .{});
     defer row.end();
-    const bar = u.box(M.init().weighted(1).fillMaxHeight().rounded(4).background(.{ 1, 1, 1, 0.04 }).clickable(), .{});
+    const bar = u.box(M.init().weighted(1).fillMaxHeight().rounded(4).background(.{ 1, 1, 1, 0.008 }).clickable(), .{});
     defer bar.end();
     const dur: f64 = @floatFromInt(@max(s.project.duration(), std.time.ns_per_s));
     const bw = bar.interaction.rect.w;
@@ -57,7 +57,7 @@ pub fn scrollbar(u: *Ui, s: *const ProjectSession, view: *View, header_w: f32) v
         view.start = @intFromFloat(nf * dur);
     }
     const hot = it.hovered or it.pressed;
-    u.spacer(M.init().width(fw * bw).fillMaxHeight().rounded(4).background(.{ 1, 1, 1, if (hot) 0.35 else 0.2 }).offsetBy(f0 * bw, 0).floatingOver());
+    u.spacer(M.init().width(fw * bw).fillMaxHeight().rounded(4).background(.{ 1, 1, 1, if (hot) 0.12 else 0.05 }).offsetBy(f0 * bw, 0).floatingOver());
 }
 
 pub const Drag = union(enum) {
@@ -132,7 +132,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
         for (order, hs) |ti, h| {
             u.key(ti + 1);
             const t = p.tracks.items[ti];
-            const cell = u.row(M.init().height(h).fillMaxWidth().padding(.{ .left = 8, .right = 4 }).background(.{ 1, 1, 1, 0.03 }).margin(.{ .bottom = 1 }), .{ .spacing = 6, .cross = .center });
+            const cell = u.row(M.init().height(h).fillMaxWidth().padding(.{ .left = 8, .right = 4 }).background(.{ 1, 1, 1, 0.006 }).margin(.{ .bottom = 1 }), .{ .spacing = 6, .cross = .center });
             defer cell.end();
             // V1 is the bottom video track; A1 the first audio track.
             var k: usize = 0;
@@ -499,7 +499,7 @@ const Draw = struct {
     fn draw(ctx: *const anyopaque, p: Ui.Painter, r: Ui.Rect) void {
         const d: *const Draw = @ptrCast(@alignCast(ctx));
         // Ruler: ticks.
-        p.rect(.{ .x = r.x, .y = r.y, .w = r.w, .h = d.ruler_h }, .{ 1, 1, 1, 0.04 }, 0);
+        p.rect(.{ .x = r.x, .y = r.y, .w = r.w, .h = d.ruler_h }, .{ 1, 1, 1, 0.008 }, 0);
         var t = d.start - @mod(d.start, d.tick_ns);
         while (true) : (t += d.tick_ns) {
             const x = r.x + @as(f32, @floatCast(@as(f64, @floatFromInt(t - d.start)) / d.nspp));
@@ -513,7 +513,7 @@ const Draw = struct {
                 }
             }
         }
-        for (d.lanes, 0..) |l, i| p.rect(.{ .x = r.x, .y = r.y + l.y, .w = r.w, .h = l.h - 1 }, if (l.muted) .{ 1, 1, 1, 0.01 } else if (i % 2 == 0) .{ 1, 1, 1, 0.035 } else .{ 1, 1, 1, 0.05 }, 0);
+        for (d.lanes, 0..) |l, i| p.rect(.{ .x = r.x, .y = r.y + l.y, .w = r.w, .h = l.h - 1 }, if (l.muted) .{ 1, 1, 1, 0.001 } else if (i % 2 == 0) .{ 1, 1, 1, 0.004 } else .{ 1, 1, 1, 0.007 }, 0);
         for (d.clips) |c| {
             const cr: Ui.Rect = .{ .x = r.x + c.x0 + 1, .y = r.y + c.y + 3, .w = @max(2, c.x1 - c.x0 - 2), .h = c.h - 7 };
             // A border (the selection's colour when selected), then the body.

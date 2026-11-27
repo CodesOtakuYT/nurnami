@@ -127,7 +127,7 @@ fn bin(u: *Ui, a: *App) void {
         if (src.text != null or src.camera) continue; // titles and the camera live on the timeline
         u.key(i + 1);
         const on = if (a.bin_selected) |b| b == i else false;
-        const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 6)).rounded(8).background(if (on) .{ 1, 1, 1, 0.09 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 10, .cross = .center });
+        const item = u.row(M.init().fillMaxWidth().padding(.xy(6, 6)).rounded(8).background(if (on) .{ 1, 1, 1, 0.03 } else .{ 0, 0, 0, 0 }).clickable(), .{ .spacing = 10, .cross = .center });
         // The thumbnail at the file's middle, its length as a badge.
         const Thumb = struct {
             tex: ?u32,
@@ -195,7 +195,7 @@ const Clock = struct {
 
 /// A thin vertical divider between toolbar groups.
 fn sep(u: *Ui) void {
-    u.spacer(M.init().size(1, 22).margin(.xy(6, 0)).background(.{ 1, 1, 1, 0.12 }));
+    u.spacer(M.init().size(1, 22).margin(.xy(6, 0)).background(.{ 1, 1, 1, 0.05 }));
 }
 
 // ── program monitor: handles over the picture, transport below ───────────────────────────────────────────────────────
@@ -649,7 +649,7 @@ fn keysCard(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip) void 
         defer row.end();
         inline for (.{ P.Ease.spline, P.Ease.linear, P.Ease.hold }, .{ "Spline", "Linear", "Hold" }) |e, label| {
             const on = c.keys.items[i].ease == e;
-            const chip = w.chip(u, label, if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.08 }, if (on) u.theme.colors.on_primary else u.theme.colors.on_surface, M.init().clickable());
+            const chip = w.chip(u, label, if (on) u.theme.colors.primary else .{ 1, 1, 1, 0.03 }, if (on) u.theme.colors.on_primary else u.theme.colors.on_surface, M.init().clickable());
             if (chip.clicked and !on) a.act(.{ .edit = .{ .key_ease = .{ .clip = id, .index = i, .ease = e } } });
         }
     };
@@ -774,7 +774,7 @@ fn timing(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip) void {
 
 /// An inspector card with a title; end() it.
 fn section(u: *Ui, title: []const u8) Ui.Scope {
-    const card = u.column(M.init().fillMaxWidth().background(.{ 1, 1, 1, 0.035 }).rounded(10).padding(.xy(12, 10)), .{ .spacing = 6 });
+    const card = u.column(M.init().fillMaxWidth().background(.{ 1, 1, 1, 0.007 }).rounded(10).padding(.xy(12, 10)), .{ .spacing = 6 });
     _ = u.text(M.init().margin(.{ .bottom = 2 }), title, .{ .face = .label, .color = u.theme.colors.primary });
     return card;
 }
