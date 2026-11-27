@@ -164,6 +164,52 @@ pub fn iconChip(u: *Ui, m: Modifier, icon: Ui.Icon, label: []const u8, bg: [4]f3
     return s.interaction;
 }
 
+/// One ink sample: element-local position as a fraction of its size (0…1 inside),
+/// pressure 0…1 (1 for a mouse).
+pub const InkPoint = struct { at: [2]f32, pressure: f32 };
+
+pub const InkResult = struct {
+    /// A stroke started this frame (pen touched / button pressed on the element).
+    began: bool = false,
+    /// This frame's new samples of the stroke in progress, in order.
+    points: []const InkPoint = &.{},
+    /// The stroke ended this frame (after `points`).
+    ended: bool = false,
+    /// The stroke is drawn with the pen's eraser end.
+    eraser: bool = false,
+    /// The element's laid-out rect (logical), for drawing the stroke in progress.
+    rect: Ui.Rect = .{},
+    hovered: bool = false,
+};
+
+/// A surface to draw on with a pen (pressure from the tablet, every sample of the
+/// frame) or the mouse (one sample per frame at pressure 1). Owns no strokes: the
+/// caller accumulates `points` between `began` and `ended`.
+pub fn ink(u: *Ui, m: Modifier) InkResult {
+    const s = u.box(m.clickable().cursor(.crosshair), .{});
+    defer s.end();
+    const it = s.interaction;
+    var r: InkResult = .{ .began = it.began, .ended = it.released, .rect = it.rect, .hovered = it.hovered };
+    if (!(it.pressed or it.began or it.released) or it.rect.w <= 0 or it.rect.h <= 0) return r;
+    const fa = u.frameAllocator();
+    var pts: std.ArrayList(InkPoint) = .empty;
+    const toLocal = struct {
+        fn f(rect: Ui.Rect, p: [2]f32) [2]f32 {
+            return .{ (p[0] - rect.x) / rect.w, (p[1] - rect.y) / rect.h };
+        }
+    }.f;
+    const samples = u.penSamples();
+    if (samples.len > 0) {
+        for (samples) |p| if (p.down) pts.append(fa, .{ .at = toLocal(it.rect, p.pos), .pressure = p.pressure }) catch @panic("oom");
+        r.eraser = samples[samples.len - 1].eraser;
+    } else if (it.pressed or it.began) {
+        const p: [2]f32 = .{ it.rect.x + it.pointer[0], it.rect.y + it.pointer[1] };
+        pts.append(fa, .{ .at = toLocal(it.rect, p), .pressure = 1 }) catch @panic("oom");
+    }
+    r.points = pts.items;
+    return r;
+}
+
 pub const MenuItem = struct { label: []const u8, selected: bool = false };
 
 /// A titled list of choices (checked = selected); returns the index clicked.

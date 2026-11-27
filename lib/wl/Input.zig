@@ -11,6 +11,7 @@ const std = @import("std");
 const c = @import("c");
 const listener = @import("listener.zig");
 const DataDevice = @import("DataDevice.zig");
+const Tablet = @import("Tablet.zig");
 const sys = @import("sys");
 
 pub const Event = union(enum) {
@@ -23,6 +24,8 @@ pub const Event = union(enum) {
     /// Files dropped on `surface` (owned: the consumer frees each path and the slice
     /// with the seat's allocator).
     drop: struct { surface: *c.struct_wl_surface, paths: [][:0]u8 },
+    /// A tablet tool's state after one of its frames (Tablet.Pen).
+    pen: Tablet.Pen,
 };
 
 gpa: std.mem.Allocator,
@@ -50,6 +53,8 @@ cursor_shape: u32 = 0,
 held: ?struct { code: u32, next_ns: i64 } = null,
 /// Drag-and-drop target (started once the event loop exists).
 data: ?*DataDevice = null,
+/// Drawing tablets on this seat.
+tablet: ?*Tablet = null,
 
 pub fn create(gpa: std.mem.Allocator, reg: *c.struct_wl_registry, global: u32) !*Input {
     const self = try gpa.create(Input);
@@ -65,6 +70,7 @@ pub fn create(gpa: std.mem.Allocator, reg: *c.struct_wl_registry, global: u32) !
 
 pub fn destroy(self: *Input, gpa: std.mem.Allocator) void {
     if (self.data) |d| d.destroy();
+    if (self.tablet) |t| t.destroy();
     for (self.events.items) |e| if (e == .drop) freePaths(gpa, e.drop.paths);
     self.events.deinit(gpa);
     if (self.cursor_device) |d| c.wp_cursor_shape_device_v1_destroy(d);
@@ -80,6 +86,16 @@ pub fn destroy(self: *Input, gpa: std.mem.Allocator) void {
 pub fn startDataDevice(self: *Input, mgr: *c.struct_wl_data_device_manager, display: *c.struct_wl_display, loop: *sys.Loop) !void {
     if (self.data != null) return;
     self.data = try DataDevice.create(self.gpa, mgr, self.seat, display, loop, .{ .ctx = self, .drop = onDrop });
+}
+
+pub fn startTablet(self: *Input, mgr: *c.struct_zwp_tablet_manager_v2) !void {
+    if (self.tablet != null) return;
+    self.tablet = try Tablet.create(self.gpa, mgr, self.seat, .{ .ctx = self, .pen = onPen });
+}
+
+fn onPen(ctx: *anyopaque, p: Tablet.Pen) void {
+    const self: *Input = @ptrCast(@alignCast(ctx));
+    self.push(.{ .pen = p });
 }
 
 fn onDrop(ctx: *anyopaque, surface: *c.struct_wl_surface, paths: [][:0]u8) void {

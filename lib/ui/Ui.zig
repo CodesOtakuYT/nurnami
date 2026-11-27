@@ -70,6 +70,23 @@ pub const Input = union(enum) {
     button: struct { pressed: bool },
     scroll: f32,
     key: Key,
+    /// A tablet tool: it is also the pointer (moves it, presses on contact), so every
+    /// widget works with a pen; ink reads its samples (`penSamples`).
+    pen: Pen,
+};
+
+/// One tablet tool sample, logical units of the target.
+pub const Pen = struct {
+    pos: [2]f32,
+    /// 0 … 1.
+    pressure: f32,
+    tilt: [2]f32 = .{ 0, 0 },
+    down: bool,
+    /// In range; false once when the tool leaves.
+    near: bool = true,
+    eraser: bool = false,
+    /// Stylus buttons: bit 0 lower, bit 1 upper.
+    buttons: u2 = 0,
 };
 
 const Kind = enum { box, row, column, text, spacer, canvas, picture };
@@ -163,6 +180,9 @@ theme: Theme,
 lib: txt.Font.Library,
 fonts: std.AutoHashMapUnmanaged(FontKey, *txt.Font) = .empty,
 icons: std.AutoHashMapUnmanaged(IconKey, *IconEntry) = .empty,
+/// Tablet: this frame's samples and the tool's latest state.
+pen_samples: std.ArrayList(Pen) = .empty,
+pen: ?Pen = null,
 /// Logical → pixel scale of the target.
 scale: f32 = 1,
 size: [2]f32 = .{ 0, 0 },
@@ -218,6 +238,7 @@ pub fn deinit(u: *Ui) void {
         u.gpa.destroy(e.*);
     }
     u.icons.deinit(u.gpa);
+    u.pen_samples.deinit(u.gpa);
     var si = u.slots.valueIterator();
     while (si.next()) |s| u.gpa.free(s.bytes);
     u.slots.deinit(u.gpa);
@@ -266,6 +287,43 @@ pub fn begin(u: *Ui, size: [2]f32, scale: f32, now: i64) void {
     u.stack.append(u.gpa, 0) catch @panic("oom");
 }
 
+fn movePointer(u: *Ui, p: [2]f32) void {
+    u.pointer = p;
+    u.hover = u.hitTest(p);
+}
+
+fn press(u: *Ui) void {
+    u.down = true;
+    u.active = u.hover;
+    u.began = u.hover;
+    // A click focuses a text input, and takes focus from anything else.
+    u.focus = if (u.hover) |h| if (u.targetOf(h)) |t| if (t.text_input) h else null else null else null;
+}
+
+fn release(u: *Ui) void {
+    u.down = false;
+    if (u.active) |a| {
+        u.released = a;
+        if (u.hover == a) {
+            u.clicked = a;
+            if (u.last_click.id == a and u.now - u.last_click.at < 350 * std.time.ns_per_ms) {
+                u.double_clicked = a;
+                u.last_click = .{};
+            } else u.last_click = .{ .id = a, .at = u.now };
+        }
+    }
+    u.active = null;
+}
+
+/// This frame's tablet samples, in order (a stroke's full resolution: several per
+/// frame when the pen moves fast), and the tool's latest state (null: none in range).
+pub fn penSamples(u: *const Ui) []const Pen {
+    return u.pen_samples.items;
+}
+pub fn penState(u: *const Ui) ?Pen {
+    return u.pen;
+}
+
 fn processInput(u: *Ui) void {
     u.clicked = null;
     u.double_clicked = null;
@@ -275,37 +333,28 @@ fn processInput(u: *Ui) void {
     u.keys_now.clearRetainingCapacity();
     u.focus_keys.clearRetainingCapacity();
     const hover_before = u.hover;
+    u.pen_samples.clearRetainingCapacity();
     for (u.queued.items) |e| switch (e) {
-        .motion => |p| {
-            u.pointer = p;
-            u.hover = u.hitTest(p);
-        },
+        .motion => |p| u.movePointer(p),
         .leave => {
             u.pointer = null;
             u.hover = null;
         },
-        .button => |b| if (b.pressed) {
-            u.down = true;
-            u.active = u.hover;
-            u.began = u.hover;
-            // A click focuses a text input, and takes focus from anything else.
-            u.focus = if (u.hover) |h| if (u.targetOf(h)) |t| if (t.text_input) h else null else null else null;
-        } else {
-            u.down = false;
-            if (u.active) |a| {
-                u.released = a;
-                if (u.hover == a) {
-                    u.clicked = a;
-                    if (u.last_click.id == a and u.now - u.last_click.at < 350 * std.time.ns_per_ms) {
-                        u.double_clicked = a;
-                        u.last_click = .{};
-                    } else u.last_click = .{ .id = a, .at = u.now };
-                }
-            }
-            u.active = null;
-        },
+        .button => |b| if (b.pressed) u.press() else u.release(),
         .scroll => |s| u.scroll += s,
         .key => |k| u.routeKey(k),
+        .pen => |p| {
+            u.pen_samples.append(u.gpa, p) catch @panic("oom");
+            u.pen = if (p.near) p else null;
+            if (!p.near) {
+                if (u.down) u.release();
+                u.pointer = null;
+                u.hover = null;
+                continue;
+            }
+            u.movePointer(p.pos);
+            if (p.down and !u.down) u.press() else if (!p.down and u.down) u.release();
+        },
     };
     u.queued.clearRetainingCapacity();
     // Elements moved under a still pointer: re-hit against last frame's layout.

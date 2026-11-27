@@ -28,6 +28,7 @@ pub const Globals = struct {
     zwp_pointer_constraints_v1: *c.struct_zwp_pointer_constraints_v1,
     zwp_text_input_manager_v3: *c.struct_zwp_text_input_manager_v3,
     wl_data_device_manager: *c.struct_wl_data_device_manager,
+    zwp_tablet_manager_v2: *c.struct_zwp_tablet_manager_v2,
 };
 
 /// Bound version per global. Capped at what our pinned XML knows and what we use.
@@ -50,6 +51,7 @@ const versions = .{
     .zwp_relative_pointer_manager_v1 = 1,
     .zwp_pointer_constraints_v1 = 1,
     .zwp_text_input_manager_v3 = 1,
+    .zwp_tablet_manager_v2 = 1,
 };
 
 display: *c.struct_wl_display,
@@ -122,7 +124,13 @@ pub fn roundtrip(self: *Display) void {
 /// Hook the display fd into the io_uring loop. Call `flush` right before each `loop.run`.
 pub fn attach(self: *Display, loop: *sys.Loop) void {
     self.loop = loop;
-    for (self.seats.items) |s| s.startDataDevice(self.globals.wl_data_device_manager, self.display, loop) catch @panic("oom");
+    for (self.seats.items) |s| self.startSeat(s, loop);
+}
+
+/// A seat's devices that need the globals and the loop: drag-and-drop, tablets.
+fn startSeat(self: *Display, s: *Input, loop: *sys.Loop) void {
+    s.startDataDevice(self.globals.wl_data_device_manager, self.display, loop) catch @panic("oom");
+    s.startTablet(self.globals.zwp_tablet_manager_v2) catch @panic("oom");
 }
 
 /// Dispatch queued events, take the read intent, flush requests, ensure the fd poll is armed.
@@ -170,7 +178,7 @@ fn onGlobal(data: ?*anyopaque, reg: ?*c.struct_wl_registry, name: u32, iface: [*
         const i = Input.create(self.gpa, reg.?, name) catch @panic("oom");
         self.seats.append(self.gpa, i) catch @panic("oom");
         // Hotplugged after startup: its drag-and-drop device starts now.
-        if (self.loop) |loop| i.startDataDevice(self.globals.wl_data_device_manager, self.display, loop) catch @panic("oom");
+        if (self.loop) |loop| self.startSeat(i, loop);
         return;
     }
     inline for (global_names, 0..) |field, i| {

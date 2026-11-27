@@ -59,6 +59,24 @@ pub const Event = union(enum) {
     pointer_leave: void,
     keyboard_enter: void,
     keyboard_leave: void,
+    /// A tablet tool (pen / eraser): positions as for pointer_motion; pressure 0…1,
+    /// tilt in degrees, touching (`down`), in range (`near`, false once on leaving).
+    pen: Pen,
+};
+
+pub const Pen = struct {
+    x: f32,
+    y: f32,
+    tx: f32 = 0,
+    ty: f32 = 0,
+    pressure: f32,
+    tilt: [2]f32 = .{ 0, 0 },
+    distance: f32 = 0,
+    down: bool,
+    near: bool,
+    eraser: bool,
+    /// Stylus buttons: bit 0 lower, bit 1 upper.
+    buttons: u2 = 0,
 };
 
 pub const Handler = struct {
@@ -197,6 +215,9 @@ pub const Router = struct {
     grab: ?usize = null,
     /// Buttons currently down (the grab ends when it reaches 0).
     held: u32 = 0,
+    /// The view a tablet tool is over (or touching: held there until it lifts).
+    pen_view: ?usize = null,
+    pen_down: bool = false,
 
     /// `pos` is logical within the target. Returns nothing; delivers to handlers.
     pub fn motion(r: *Router, views: []const View, scale120: u32, x: f32, y: f32) void {
@@ -253,6 +274,36 @@ pub const Router = struct {
             r.focus = i;
         }
         deliver(views[i], .{ .pointer_button = .{ .button = b, .pressed = pressed } });
+    }
+
+    /// A tablet tool's frame at logical `p.x`/`p.y` in the target: to the view under
+    /// it — or, while touching, the view it went down on (a stroke never jumps
+    /// views). A view the tool leaves gets a final `near = false` event.
+    pub fn pen(r: *Router, views: []const View, scale120: u32, p: Pen) void {
+        r.clamp(views);
+        if (r.pen_view) |v| if (v >= views.len) {
+            r.pen_view = null;
+        };
+        const target: ?usize = if (r.pen_down and r.pen_view != null) r.pen_view else if (p.near) hit(views, p.x, p.y) else r.pen_view;
+        if (r.pen_view) |old| if (target != old) {
+            var gone = p;
+            gone.near = false;
+            gone.down = false;
+            deliver(views[old], .{ .pen = local(views[old], scale120, gone) });
+        };
+        r.pen_view = if (p.near) target else null;
+        r.pen_down = p.down and p.near;
+        if (target) |i| deliver(views[i], .{ .pen = local(views[i], scale120, p) });
+    }
+
+    fn local(v: View, scale120: u32, p: Pen) Pen {
+        var q = p;
+        const px = toViewPixels(v, scale120, p.x, p.y);
+        q.x = px[0];
+        q.y = px[1];
+        q.tx = p.x;
+        q.ty = p.y;
+        return q;
     }
 
     pub fn axis(r: *Router, views: []const View, a: u32, value: f32) void {
@@ -326,4 +377,44 @@ test "implicit grab: the pressed view gets motion and release anywhere" {
     try std.testing.expectEqual(@as(f32, 300), a.got[1].pointer_motion.ty);
     try std.testing.expect(!a.got[2].pointer_button.pressed);
     try std.testing.expectEqual(@as(?usize, null), r.grab);
+}
+
+test "pen: a touching stroke stays on its view; lifting lets it move on (with a leave)" {
+    const Rec = struct {
+        events: [16]Event = undefined,
+        n: usize = 0,
+        fn input(ctx: *anyopaque, e: Event) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.events[r.n] = e;
+            r.n += 1;
+        }
+        fn render(_: *anyopaque, _: vk.CommandBufferProxy, _: ViewTarget) void {}
+    };
+    var a: Rec = .{};
+    var b: Rec = .{};
+    const views = [_]View{
+        .{ .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .handler = .{ .ctx = &a, .render = Rec.render, .input = Rec.input } },
+        .{ .rect = .{ .x = 100, .y = 0, .w = 100, .h = 100 }, .handler = .{ .ctx = &b, .render = Rec.render, .input = Rec.input } },
+    };
+    var r: Router = .{};
+    const p: Pen = .{ .x = 50, .y = 50, .pressure = 0.5, .down = true, .near = true, .eraser = false };
+    r.pen(&views, 120, p);
+    var q = p;
+    q.x = 150; // dragged over the second view while touching
+    r.pen(&views, 120, q);
+    try std.testing.expectEqual(@as(usize, 2), a.n);
+    try std.testing.expectEqual(@as(usize, 0), b.n);
+    try std.testing.expectEqual(@as(f32, 150), a.events[1].pen.x); // view-local, beyond it
+    q.down = false; // lifted: the stroke's view sees it end
+    r.pen(&views, 120, q);
+    try std.testing.expectEqual(@as(usize, 3), a.n);
+    try std.testing.expect(!a.events[2].pen.down and a.events[2].pen.near);
+    try std.testing.expectEqual(@as(usize, 0), b.n);
+    r.pen(&views, 120, q); // hovering over the second view: the first gets a leave
+    try std.testing.expect(!a.events[3].pen.near);
+    try std.testing.expectEqual(@as(usize, 1), b.n);
+    try std.testing.expectEqual(@as(f32, 50), b.events[0].pen.x);
+    q.near = false; // out of range
+    r.pen(&views, 120, q);
+    try std.testing.expect(!b.events[1].pen.near);
 }
