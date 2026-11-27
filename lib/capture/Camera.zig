@@ -4,7 +4,7 @@
 //! Webcams give packed YUY2 in plain memory (no dma-bufs), so each newest frame
 //! is copied once into a mapped GPU buffer slot (a ring: the GPU may still read
 //! the previous ones) and the PipeWire buffer goes straight back; a compute
-//! shader (`record`) turns it into linear-light RGB, fitted into the consumer's
+//! shader (`record`) turns it into R'G'B' (sRGB-encoded, as decoded video is), fitted into the consumer's
 //! image. Only the newest frame matters: older ones are dropped unread.
 //!
 //! Negotiation: offer YUY2 at sizes up to 1920×1080 (default 1280×720) and up to
@@ -76,7 +76,7 @@ pub fn deinit(self: *Camera) void {
 }
 
 /// Record converting the newest frame into storage image `dst` (`dst_size`,
-/// linear-light premultiplied RGBA): fitted, centred, transparent around; the
+/// sRGB-encoded RGBA, as decoded video frames are): fitted, centred, transparent around; the
 /// picture mirrored if `mirror` (as a selfie view). Heap bound. False: no frame yet.
 pub fn record(self: *const Camera, cmd: vk.CommandBufferProxy, dst: gpu.Heap.Index, dst_size: [2]u32, mirror: bool) bool {
     if (self.seq == 0) return false;
@@ -210,8 +210,8 @@ test "camera: YUY2 converted on the GPU — limited-range grey and colour, fitte
     var px: [W * H][4]f16 = undefined;
     try img.readback(ctx, std.mem.sliceAsBytes(&px));
     std.debug.print("camera: a {d:.2} left {d:.3} {d:.3} {d:.3}, right {d:.3} {d:.3} {d:.3}\n", .{ @as(f32, px[1][3]), @as(f32, px[1][0]), @as(f32, px[1][1]), @as(f32, px[1][2]), @as(f32, px[6][0]), @as(f32, px[6][1]), @as(f32, px[6][2]) });
-    // Right (mirrored from the left): grey 0.5 sRGB = 0.214 linear in all channels.
-    for (0..3) |ch| try std.testing.expectApproxEqAbs(@as(f32, 0.214), @as(f32, px[6][ch]), 0.02);
+    // Right (mirrored from the left): grey, 0.5 encoded in all channels.
+    for (0..3) |ch| try std.testing.expectApproxEqAbs(@as(f32, 0.5), @as(f32, px[6][ch]), 0.01);
     // Left: red.
     try std.testing.expect(px[1][0] > 0.8 and px[1][1] < 0.05 and px[1][2] < 0.05);
     try std.testing.expectEqual(@as(f32, 1), @as(f32, px[1][3]));

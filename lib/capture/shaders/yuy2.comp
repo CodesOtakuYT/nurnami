@@ -5,17 +5,14 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 // A camera's packed YUY2 frame (Y0 U Y1 V per pixel pair; BT.601, limited
-// range, sRGB transfer) into linear-light premultiplied RGBA, fitted (contain)
+// range, sRGB transfer) into R'G'B'A — still sRGB-encoded, as decoded video
+// lanes are (the composite works in the lanes' encoding) —, fitted (contain)
 // and centred in the output, transparent around; optionally mirrored. Nearest
 // pixel pairs, chroma shared by each pair.
 layout(local_size_x = 16, local_size_y = 8) in;
 layout(descriptor_heap) uniform writeonly image2D images[];
 layout(buffer_reference, scalar) readonly buffer Words { uint w[]; };
 layout(push_constant, scalar) uniform Push { uint64_t src; uvec2 src_size; uint stride; uint dst; uvec2 dst_size; uint mirror; } p;
-
-float decode(float v) { // sRGB → linear
-    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
-}
 
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
@@ -42,5 +39,5 @@ void main() {
                     yy - 0.344136 * (255.0 / 224.0) * U - 0.714136 * (255.0 / 224.0) * V,
                     yy + 1.772 * (255.0 / 224.0) * U) / 255.0;
     rgb = clamp(rgb, 0.0, 1.0);
-    imageStore(images[p.dst], ivec2(id), vec4(decode(rgb.r), decode(rgb.g), decode(rgb.b), 1.0));
+    imageStore(images[p.dst], ivec2(id), vec4(rgb, 1.0));
 }
