@@ -47,6 +47,9 @@ pub fn Dock(comptime Panel: type) type {
         root: u8 = none,
         /// A tab being dragged: which panel, from which leaf, the pointer (window).
         drag: ?struct { panel: Panel, from: u8, at: [2]f32, moved: bool } = null,
+        /// A tab dropped this frame: moved once the tree is drawn (moving it
+        /// mid-draw frees nodes the drawing is still in).
+        dropped: ?struct { panel: Panel, leaf: u8, zone: Zone } = null,
 
         // ── building ──
 
@@ -173,6 +176,10 @@ pub fn Dock(comptime Panel: type) type {
         pub fn ui(d: *Self, u: *Ui, m: M, host: Host) void {
             const root = u.box(m.fillMaxSize(), .{});
             if (d.root != none) d.node(u, d.root, host);
+            if (d.dropped) |dz| {
+                d.dropped = null;
+                d.move(dz.panel, dz.leaf, dz.zone);
+            }
             // A tab being dragged: the drop zone under the pointer, highlighted.
             if (d.drag) |dr| if (dr.moved) if (d.dropAt(dr.at)) |t| {
                 const Hl = struct {
@@ -238,9 +245,8 @@ pub fn Dock(comptime Panel: type) type {
                             if (t.released) if (d.drag) |dr| {
                                 d.drag = null;
                                 if (dr.moved) {
-                                    if (d.dropAt(dr.at)) |dz| d.move(dr.panel, dz.leaf, dz.zone);
+                                    if (d.dropAt(dr.at)) |dz| d.dropped = .{ .panel = dr.panel, .leaf = dz.leaf, .zone = dz.zone };
                                 } else d.nodes[i].active = @intCast(k);
-                                return; // the tree may have changed: draw it next frame
                             };
                         }
                     }
@@ -303,4 +309,48 @@ test "dock: move a panel to another's edge, to its tabs; empty leaves collapse" 
     var used: usize = 0;
     for (d.nodes) |n| used += @intFromBool(n.kind != .free);
     try std.testing.expectEqual(@as(usize, 5), used); // 3 leaves, 2 splits
+}
+
+test "dock: random moves keep the tree whole" {
+    const P = enum { media, source, preview, inspector, timeline };
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    for (0..200) |_| {
+        var d: Dock(P) = .{};
+        const top = d.split(false, 0.2, d.leaf(&.{.media}), d.split(false, 0.5, d.leaf(&.{.source}), d.split(false, 0.6, d.leaf(&.{.preview}), d.leaf(&.{.inspector}))));
+        d.setRoot(d.split(true, 0.66, top, d.leaf(&.{.timeline})));
+        for (0..60) |_| {
+            const p = r.enumValue(P);
+            const q = r.enumValue(P);
+            d.move(p, d.leafOf(q).?, r.enumValue(@TypeOf(d).Zone));
+            // Every panel somewhere; every reachable node's links valid.
+            for (std.enums.values(P)) |x| try std.testing.expect(d.leafOf(x) != null);
+            var stack: [64]u8 = undefined;
+            var n: usize = 1;
+            stack[0] = d.root;
+            var seen: usize = 0;
+            while (n > 0) {
+                n -= 1;
+                const i = stack[n];
+                try std.testing.expect(i < 32);
+                seen += 1;
+                const node = d.nodes[i];
+                switch (node.kind) {
+                    .split => {
+                        try std.testing.expect(node.a < 32 and node.b < 32);
+                        try std.testing.expectEqual(i, d.nodes[node.a].parent);
+                        try std.testing.expectEqual(i, d.nodes[node.b].parent);
+                        stack[n] = node.a;
+                        stack[n + 1] = node.b;
+                        n += 2;
+                    },
+                    .leaf => try std.testing.expect(node.ntabs > 0 and node.active < node.ntabs),
+                    .free => return error.FreeNodeInTree,
+                }
+            }
+            var live: usize = 0;
+            for (d.nodes) |x| live += @intFromBool(x.kind != .free);
+            try std.testing.expectEqual(live, seen); // no leaks
+        }
+    }
 }

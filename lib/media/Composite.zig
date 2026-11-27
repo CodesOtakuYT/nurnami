@@ -28,6 +28,20 @@ pub const Transform = struct {
     contrast: f32 = 1,
     saturation: f32 = 1,
     temperature: f32 = 0,
+    /// Blur radius, a fraction of the canvas height (0: sharp).
+    blur: f32 = 0,
+    /// A focus region (canvas fractions about the centre; off while its width is
+    /// 0): inside stays as is; outside is blurred by `focus_blur` and darkened
+    /// by `focus_dim`, over a soft edge `focus_feather` wide; `focus_round` 0 is
+    /// a rectangle, 1 an ellipse.
+    focus_x: f32 = 0,
+    focus_y: f32 = 0,
+    focus_w: f32 = 0,
+    focus_h: f32 = 0,
+    focus_feather: f32 = 0.05,
+    focus_round: f32 = 1,
+    focus_dim: f32 = 0.6,
+    focus_blur: f32 = 0.01,
 };
 
 pub const Layer = struct {
@@ -49,7 +63,7 @@ pub const View = struct {
     }
 };
 
-const L = extern struct { tex: u32, x: f32, y: f32, scale: f32, cos_r: f32, sin_r: f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32 };
+const L = extern struct { tex: u32, x: f32, y: f32, scale: f32, cos_r: f32, sin_r: f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32, blur: f32, fx: f32, fy: f32, fw: f32, fh: f32, feather: f32, round: f32, dim: f32, fblur: f32 };
 
 shader: gpu.Shader.Ref,
 /// Layer records, `ring` slots of max_layers (mapped; the GPU reads a slot by
@@ -78,7 +92,7 @@ pub fn record(c: *Composite, ctx: *const gpu.Context, cmd: vk.CommandBufferProxy
     const recs: [*]L = @ptrCast(@alignCast(buf.mapped.ptr));
     for (layers, 0..) |l, i| {
         const r = l.xf.rotation * std.math.pi / 180;
-        recs[slot * max_layers + i] = .{ .tex = l.image.slot(), .x = l.xf.x, .y = l.xf.y, .scale = @max(0.001, l.xf.scale), .cos_r = @cos(r), .sin_r = @sin(r), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature };
+        recs[slot * max_layers + i] = .{ .tex = l.image.slot(), .x = l.xf.x, .y = l.xf.y, .scale = @max(0.001, l.xf.scale), .cos_r = @cos(r), .sin_r = @sin(r), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature, .blur = l.xf.blur, .fx = l.xf.focus_x, .fy = l.xf.focus_y, .fw = l.xf.focus_w, .fh = l.xf.focus_h, .feather = @max(0.001, l.xf.focus_feather), .round = l.xf.focus_round, .dim = l.xf.focus_dim, .fblur = l.xf.focus_blur };
     }
     gpu.Shader.bindCompute(cmd, c.shader);
     gpu.Heap.push(cmd, &extern struct { layers: u64, size: [2]u32, canvas: [2]u32, centre: [2]f32, zoom: f32, outside: f32, dst: u32, smp: u32, count: u32 }{
@@ -246,4 +260,61 @@ test "composite: a view — zoomed out, the canvas sits in a backdrop, outside d
     try std.testing.expectApproxEqAbs(@as(f32, 0), at(&px, 12), 0.01); // canvas, nothing there (black)
     try std.testing.expectApproxEqAbs(@as(f32, 1), at(&px, 20), 0.01); // the layer, in the canvas
     try std.testing.expect(at(&px, 28) > 0.35 and at(&px, 28) < 0.45); // the layer outside it, dimmed
+}
+
+test "composite: blur spreads an edge; a focus region darkens outside it" {
+    const gpa = std.testing.allocator;
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var comp = try init(ctx);
+    defer comp.deinit(ctx);
+    const W = 64;
+    const H = 64;
+    const Img = struct { id: gpu.ImageId, img: *gpu.Image, sampled: gpu.Heap.Index, storage: gpu.Heap.Index };
+    var imgs: [2]Img = undefined;
+    for (&imgs) |*m| {
+        m.id = try ctx.resources.createImage(ctx, "test: blur", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = W, .height = H }, .usage = .{ .storage = true, .sampled = true }, .tiling = .host });
+        m.img = ctx.resources.get(.image, m.id);
+        m.sampled = try heap.image(ctx, .sampled, m.img.handle, m.img.format);
+        m.storage = try heap.image(ctx, .storage, m.img.handle, m.img.format);
+    }
+    defer for (imgs) |m| {
+        heap.release(m.sampled);
+        heap.release(m.storage);
+        ctx.resources.destroy(ctx, .image, m.id);
+    };
+    // Left half white, right half black (opaque).
+    var px: [W * H][4]f16 = undefined;
+    for (&px, 0..) |*q, i| {
+        const v: f16 = if (i % W < W / 2) 1 else 0;
+        q.* = .{ v, v, v, 1 };
+    }
+    try imgs[0].img.upload(ctx, std.mem.sliceAsBytes(&px));
+    const run = struct {
+        fn f(c: *Composite, cx: *const gpu.Context, r: *gpu.Recorder, h: *gpu.Heap, im: []Img, xf: Transform, out: *[W * H][4]f16) !void {
+            const cmd = try r.begin(cx);
+            h.bind(cmd);
+            c.record(cx, cmd, h, &.{.{ .image = im[0].sampled, .xf = xf }}, im[1].storage, .{ W, H }, View.identity(.{ W, H }));
+            try r.wait(cx, try r.submit(cx, &.{}, &.{}));
+            try im[1].img.readback(cx, std.mem.sliceAsBytes(out));
+        }
+    }.f;
+    try run(&comp, ctx, &rec, &heap, &imgs, .{ .blur = 0.1 }, &px);
+    const row = 32 * W;
+    std.debug.print("blur: x=24 {d:.3}, x=31 {d:.3}, x=32 {d:.3}, x=40 {d:.3}\n", .{ px[row + 24][0], px[row + 31][0], px[row + 32][0], px[row + 40][0] });
+    try std.testing.expect(px[row + 31][0] > 0.35 and px[row + 31][0] < 0.65); // the edge, spread
+    try std.testing.expect(px[row + 32][0] > 0.35 and px[row + 32][0] < 0.65);
+    try std.testing.expect(px[row + 24][0] > px[row + 31][0]);
+    try std.testing.expect(px[row + 40][0] < px[row + 32][0]);
+    // A sharp-edged ellipse round the centre, outside darkened fully (no blur).
+    try run(&comp, ctx, &rec, &heap, &imgs, .{ .focus_w = 0.5, .focus_h = 0.5, .focus_feather = 0.001, .focus_dim = 1, .focus_blur = 0 }, &px);
+    std.debug.print("focus: inside x=28 {d:.3}, outside x=4 {d:.3}\n", .{ px[row + 28][0], px[row + 4][0] });
+    try std.testing.expectApproxEqAbs(@as(f32, 1), px[row + 28][0], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), px[row + 4][0], 0.01);
 }

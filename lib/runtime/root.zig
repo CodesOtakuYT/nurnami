@@ -299,7 +299,7 @@ pub const Runtime = struct {
                 if (b.pressed and s.keyboard != null) rt.setKeyboardLayer(s, l);
                 l.routerFor(s.input).button(l.views.items, b.button, b.pressed, .{ .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt });
             },
-            .pointer_axis => |a| if (s.pointer) |l| l.routerFor(s.input).axis(l.views.items, a.axis, a.value),
+            .pointer_axis => |a| if (s.pointer) |l| l.routerFor(s.input).axis(l.views.items, a.axis, a.value, .{ .ctrl = a.mods.ctrl, .shift = a.mods.shift, .alt = a.mods.alt }),
             .key => |k| if (s.keyboard) |l| l.routerFor(s.input).key(l.views.items, .{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .pressed = k.pressed, .repeat = k.repeat, .mods = .{ .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } } }),
             .pointer_relative => {},
             .pen => |p| if (rt.layerFor(p.surface)) |l| {

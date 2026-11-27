@@ -269,7 +269,7 @@ fn transformAt(ctx: *anyopaque, lane: usize, t: i64) media.Composite.Transform {
     const left = @as(f32, @floatFromInt(c.end() - tl)) / 1e9;
     if (xf.fade_in > 0) op *= std.math.clamp(sec / xf.fade_in, 0, 1);
     if (xf.fade_out > 0) op *= std.math.clamp(left / xf.fade_out, 0, 1);
-    return .{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation, .opacity = op, .brightness = xf.brightness, .contrast = xf.contrast, .saturation = xf.saturation, .temperature = xf.temperature };
+    return .{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation, .opacity = op, .brightness = xf.brightness, .contrast = xf.contrast, .saturation = xf.saturation, .temperature = xf.temperature, .blur = xf.blur, .focus_x = xf.focus_x, .focus_y = xf.focus_y, .focus_w = xf.focus_w, .focus_h = xf.focus_h, .focus_feather = xf.focus_feather, .focus_round = xf.focus_round, .focus_dim = xf.focus_dim, .focus_blur = xf.focus_blur };
 }
 
 /// The player goes with its layers (the caller's window); thumbnails here.

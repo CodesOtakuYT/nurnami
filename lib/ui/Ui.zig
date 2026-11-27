@@ -981,12 +981,17 @@ fn measureLinear(u: *Ui, i: u32, c: Constraints, horizontal: bool) [2]f32 {
 }
 
 /// A floating child: at the content origin, or centered on it (float_centered).
+/// Kept inside the window (with its offset): a tooltip at an edge slides in.
 fn placeFloating(u: *Ui, ch: u32, inner: Rect) void {
     const c = u.nodes.items[ch];
-    if (!c.m.float_centered) return u.place(ch, inner.x, inner.y);
     const ow = c.size[0] + c.m.outer.horizontal();
     const oh = c.size[1] + c.m.outer.vertical();
-    u.place(ch, inner.x + (inner.w - ow) / 2, inner.y + (inner.h - oh) / 2);
+    var x = if (c.m.float_centered) inner.x + (inner.w - ow) / 2 else inner.x;
+    var y = if (c.m.float_centered) inner.y + (inner.h - oh) / 2 else inner.y;
+    const m = 4; // margin from the window's edge
+    if (u.size[0] > ow + 2 * m) x = std.math.clamp(x + c.m.offset[0], m, u.size[0] - ow - m) - c.m.offset[0];
+    if (u.size[1] > oh + 2 * m) y = std.math.clamp(y + c.m.offset[1], m, u.size[1] - oh - m) - c.m.offset[1];
+    u.place(ch, x, y);
 }
 
 /// Children that take space (not floating).
@@ -1499,4 +1504,26 @@ test "remember: a different type at the same position starts fresh (no stale byt
     u.begin(.{ 100, 100 }, 1, 2);
     try testing.expectEqual(@as(f32, 1), u.remember(S, .{ .a = 9, .b = 9 }).a);
     u.end();
+}
+
+test "a floating child near the window's edge is kept inside it" {
+    var u = testUi();
+    defer u.deinit();
+    for (0..2) |_| {
+        u.begin(.{ 200, 200 }, 1, 0);
+        {
+            const line = u.row(Modifier.init().fillMaxWidth(), .{});
+            defer line.end();
+            u.spacer(Modifier.init().weighted(1));
+            const b = u.box(Modifier.init().size(20, 20), .{}); // at the top right corner
+            u.spacer(Modifier.init().size(100, 20).floatingCentered().offsetBy(0, -34));
+            b.end();
+        }
+        u.end();
+    }
+    const tip = u.nodes.items[u.nodes.items.len - 1];
+    const x = tip.rect.x + tip.m.offset[0];
+    const y = tip.rect.y + tip.m.offset[1];
+    try testing.expect(x >= 4 and x + 100 <= 196);
+    try testing.expect(y >= 4);
 }

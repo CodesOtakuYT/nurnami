@@ -24,7 +24,41 @@ pub const View = struct {
     ns_per_px: f64 = 1e7,
     fit: bool = true,
     drag: Drag = .none,
+    /// The lanes' width last frame (logical units), for the scrollbar.
+    width: f32 = 0,
+    /// The scrollbar's grab: the pointer's offset into the thumb.
+    grab: ?f32 = null,
 };
+
+/// A horizontal scrollbar for `view` (under the lanes, `header_w` in from the
+/// left): the thumb is the visible span of the project; drag it, or press the
+/// track to jump there.
+pub fn scrollbar(u: *Ui, s: *const ProjectSession, view: *View, header_w: f32) void {
+    const row = u.row(M.init().fillMaxWidth().height(12).padding(.{ .left = header_w, .right = 4, .top = 2, .bottom = 2 }), .{});
+    defer row.end();
+    const bar = u.box(M.init().weighted(1).fillMaxHeight().rounded(4).background(.{ 1, 1, 1, 0.04 }).clickable(), .{});
+    defer bar.end();
+    const dur: f64 = @floatFromInt(@max(s.project.duration(), std.time.ns_per_s));
+    const bw = bar.interaction.rect.w;
+    if (bw < 1 or view.width < 1) return;
+    const span = @as(f64, view.width) * view.ns_per_px;
+    const f0: f32 = @floatCast(std.math.clamp(@as(f64, @floatFromInt(view.start)) / dur, 0, 1));
+    const fw: f32 = @floatCast(std.math.clamp(span / dur, 0.02, 1));
+    const it = bar.interaction;
+    if (it.began) {
+        const x = it.pointer[0];
+        // On the thumb: grab it there; elsewhere: centre it on the pointer.
+        view.grab = if (x >= f0 * bw and x <= (f0 + fw) * bw) x - f0 * bw else fw * bw / 2;
+    }
+    if (!it.pressed) view.grab = null;
+    if (view.grab) |g| {
+        view.fit = false;
+        const nf = std.math.clamp((it.pointer[0] - g) / bw, 0, 1 - fw);
+        view.start = @intFromFloat(nf * dur);
+    }
+    const hot = it.hovered or it.pressed;
+    u.spacer(M.init().width(fw * bw).fillMaxHeight().rounded(4).background(.{ 1, 1, 1, if (hot) 0.35 else 0.2 }).offsetBy(f0 * bw, 0).floatingOver());
+}
 
 pub const Drag = union(enum) {
     none,
@@ -117,6 +151,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     const it = box.interaction;
     // Last frame's layout (0 on the very first: nothing to fit to yet).
     const width = @max(1, it.rect.w);
+    view.width = it.rect.w;
     const dur = @max(p.duration(), std.time.ns_per_s);
     if (view.fit and it.rect.w > 1) {
         view.ns_per_px = @as(f64, @floatFromInt(dur)) * 1.02 / width;

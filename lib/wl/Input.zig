@@ -18,7 +18,7 @@ pub const Event = union(enum) {
     key: struct { keysym: u32, codepoint: u21, pressed: bool, repeat: bool = false, mods: Mods = .{} },
     pointer_motion: struct { surface: *c.struct_wl_surface, x: f32, y: f32 },
     pointer_button: struct { button: u32, pressed: bool, mods: Mods = .{} },
-    pointer_axis: struct { axis: u32, value: f32 },
+    pointer_axis: struct { axis: u32, value: f32, mods: Mods = .{} },
     pointer_relative: struct { dx: f32, dy: f32 },
     focus: struct { surface: *c.struct_wl_surface, keyboard: bool, entered: bool },
     /// Files dropped on `surface` (owned: the consumer frees each path and the slice
@@ -268,7 +268,9 @@ const pointer_l = listener.fill(c.struct_wl_pointer_listener, struct {
         self.push(.{ .pointer_button = .{ .button = b, .pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED, .mods = if (self.state) |st| modsOf(st) else .{} } });
     }
     pub fn axis(data: ?*anyopaque, _: ?*c.struct_wl_pointer, _: u32, a: u32, v: c.wl_fixed_t) callconv(.c) void {
-        from(data).push(.{ .pointer_axis = .{ .axis = a, .value = fixed(v) } });
+        const self = from(data);
+        // The keyboard's modifiers with it (shift-wheel scrolls sideways).
+        self.push(.{ .pointer_axis = .{ .axis = a, .value = fixed(v), .mods = if (self.state) |st| modsOf(st) else .{} } });
     }
 });
 

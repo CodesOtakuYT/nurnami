@@ -16,11 +16,28 @@ layout(local_size_x = 16, local_size_y = 8) in;
 layout(descriptor_heap) uniform texture2D frames[];
 layout(descriptor_heap) uniform sampler samplers[];
 layout(descriptor_heap) uniform writeonly image2D images[];
-struct Layer { uint tex; float x; float y; float scale; float cos_r; float sin_r; float opacity; float brightness; float contrast; float saturation; float temperature; };
+struct Layer { uint tex; float x; float y; float scale; float cos_r; float sin_r; float opacity; float brightness; float contrast; float saturation; float temperature;
+    float blur; float fx; float fy; float fw; float fh; float feather; float round; float dim; float fblur; };
 layout(buffer_reference, scalar) readonly buffer Layers { Layer l[]; };
 layout(push_constant, scalar) uniform Push {
     uint64_t layers; uvec2 size; uvec2 canvas; vec2 centre; float zoom; float outside; uint dst; uint smp; uint count;
 } p;
+// The layer at uv, blurred over a disc of radius r (uv units): a Vogel spiral of
+// taps (premultiplied, so edges blur into transparency).
+vec4 tap(uint tex, uint smp, vec2 uv, vec2 r) {
+    if (r.x <= 0.0) return (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) ? vec4(0.0) : texture(sampler2D(frames[tex], samplers[smp]), uv);
+    const int N = 48;
+    vec4 sum = vec4(0.0);
+    for (int k = 0; k < N; k++) {
+        float rr = sqrt((float(k) + 0.5) / float(N));
+        float th = float(k) * 2.39996323;
+        vec2 q = uv + r * rr * vec2(cos(th), sin(th));
+        // Past the layer's edge is transparent (the sampler clamps).
+        if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0)))) sum += texture(sampler2D(frames[tex], samplers[smp]), q);
+    }
+    return sum / float(N);
+}
+
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(id, p.size))) return;
@@ -37,8 +54,20 @@ void main() {
         vec2 q = at - c - vec2(l.x, l.y) * cs;
         q = vec2(l.cos_r * q.x + l.sin_r * q.y, -l.sin_r * q.x + l.cos_r * q.y) / l.scale + c;
         vec2 uv = q / cs;
-        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) continue;
-        vec4 s = texture(sampler2D(frames[l.tex], samplers[p.smp]), uv);
+        // Outside the focus region (canvas space): 0 inside, 1 outside.
+        float out_f = 0.0;
+        if (l.fw > 0.0) {
+            vec2 d = abs((at - c) / cs - vec2(l.fx, l.fy)) / (0.5 * vec2(l.fw, l.fh));
+            // Normalised distance: 1 on the edge (rectangle: max; ellipse: length).
+            float e = mix(max(d.x, d.y), length(d), l.round);
+            float fe = l.feather / max(0.001, 0.5 * min(l.fw, l.fh));
+            out_f = smoothstep(1.0, 1.0 + fe, e);
+        }
+        float radius = l.blur + out_f * l.fblur; // canvas heights
+        vec2 r = vec2(radius * cs.y / cs.x, radius) / max(l.scale, 0.001);
+        if (radius <= 0.0 && (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))) continue;
+        vec4 s = tap(l.tex, p.smp, uv, r);
+        s *= 1.0 - out_f * l.dim;
         if (s.a > 0.0) {
             vec3 col = s.rgb / s.a;
             col *= exp2(l.brightness);

@@ -54,7 +54,7 @@ pub const Event = union(enum) {
     /// `x`/`y` view-local pixels; `tx`/`ty` logical units in the whole target (layer).
     pointer_motion: struct { x: f32, y: f32, tx: f32 = 0, ty: f32 = 0 },
     pointer_button: struct { button: u32, pressed: bool, mods: Mods = .{} },
-    pointer_axis: struct { axis: u32, value: f32 },
+    pointer_axis: struct { axis: u32, value: f32, mods: Mods = .{} },
     pointer_enter: void,
     pointer_leave: void,
     keyboard_enter: void,
@@ -315,9 +315,9 @@ pub const Router = struct {
         return q;
     }
 
-    pub fn axis(r: *Router, views: []const View, a: u32, value: f32) void {
+    pub fn axis(r: *Router, views: []const View, a: u32, value: f32, mods: Mods) void {
         r.clamp(views);
-        if (r.hover) |i| deliver(views[i], .{ .pointer_axis = .{ .axis = a, .value = value } });
+        if (r.hover) |i| deliver(views[i], .{ .pointer_axis = .{ .axis = a, .value = value, .mods = mods } });
     }
 
     /// Keys and keyboard enter/leave go to the focused view; with none focused yet,

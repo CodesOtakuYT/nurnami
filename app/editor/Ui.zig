@@ -48,7 +48,8 @@ pub fn input(ctx: *anyopaque, e: scene.Event) void {
         .pointer_motion => |m| a.ui.feed(.{ .motion = .{ m.tx, m.ty } }),
         .pointer_leave => a.ui.feed(.leave),
         .pointer_button => |b| if (b.button == 272) a.ui.feed(.{ .button = .{ .pressed = b.pressed, .ctrl = b.mods.ctrl, .shift = b.mods.shift, .alt = b.mods.alt } }),
-        .pointer_axis => |ax| a.ui.feed(if (ax.axis == 0) .{ .scroll = ax.value } else .{ .scroll_x = ax.value }),
+        // Shift turns the wheel sideways (the timeline pans).
+        .pointer_axis => |ax| a.ui.feed(if (ax.axis == 0 and !ax.mods.shift) .{ .scroll = ax.value } else .{ .scroll_x = ax.value }),
         .key => |k| if (k.pressed) a.ui.feed(.{ .key = .{ .keysym = k.keysym, .codepoint = k.codepoint, .repeat = k.repeat, .ctrl = k.mods.ctrl, .shift = k.mods.shift, .alt = k.mods.alt } }),
         else => {},
     }
@@ -467,7 +468,9 @@ fn inspector(u: *Ui, a: *App) void {
                 .{ .label = "Contrast", .field = "contrast", .lo = 0, .hi = 2, .fmt = "{d:.2}" },
                 .{ .label = "Saturation", .field = "saturation", .lo = 0, .hi = 2, .fmt = "{d:.2}" },
                 .{ .label = "Temperature", .field = "temperature", .lo = -1, .hi = 1, .fmt = "{d:.2}" },
+                .{ .label = "Blur", .field = "blur", .lo = 0, .hi = 0.05, .fmt = "{d:.3}" },
             }, true);
+            focusCard(u, a, id, c);
             timing(u, a, id, c);
             return;
         },
@@ -512,6 +515,29 @@ fn sliders(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip, title:
         inline for (list) |f| @field(r, f.field) = @field(@import("timeline").Project.Transform{}, f.field);
         a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = r } } });
     };
+}
+
+/// A focus region: inside stays sharp, outside is blurred and darkened.
+fn focusCard(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip) void {
+    if (a.session.shownTransform(c).focus_w > 0) return sliders(u, a, id, c, "Focus region", 400, &.{
+        .{ .label = "Centre X", .field = "focus_x", .lo = -0.5, .hi = 0.5, .fmt = "{d:.2}" },
+        .{ .label = "Centre Y", .field = "focus_y", .lo = -0.5, .hi = 0.5, .fmt = "{d:.2}" },
+        .{ .label = "Width", .field = "focus_w", .lo = 0.001, .hi = 1.5, .fmt = "{d:.2}" },
+        .{ .label = "Height", .field = "focus_h", .lo = 0.001, .hi = 1.5, .fmt = "{d:.2}" },
+        .{ .label = "Roundness", .field = "focus_round", .lo = 0, .hi = 1, .fmt = "{d:.2}" },
+        .{ .label = "Soft edge", .field = "focus_feather", .lo = 0, .hi = 0.3, .fmt = "{d:.2}" },
+        .{ .label = "Darken outside", .field = "focus_dim", .lo = 0, .hi = 1, .fmt = "{d:.2}" },
+        .{ .label = "Blur outside", .field = "focus_blur", .lo = 0, .hi = 0.05, .fmt = "{d:.3}" },
+    }, true);
+    const card = section(u, "Focus region");
+    defer card.end();
+    _ = u.text(.{}, "Keep one area sharp and bright; blur and darken the rest", .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    if (w.textButton(u, "Add focus region", .{ .icon = icons.plus }).clicked) {
+        var n = c.xf;
+        n.focus_w = 0.4;
+        n.focus_h = 0.4;
+        a.act(.{ .edit = .{ .transform = .{ .clip = id, .xf = n } } });
+    }
 }
 
 /// Fades in / out and the dissolve into the next clip (they apply to linked
@@ -604,7 +630,9 @@ fn panel(u: *Ui, a: *App) void {
         if (w.textButton(u, "Video", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
         if (w.textButton(u, "Audio", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
     }
-    const r = editor.tracks.tracks(u, s, &a.view, M.init(), .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } });
+    const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } };
+    const r = editor.tracks.tracks(u, s, &a.view, M.init(), topts);
+    editor.tracks.scrollbar(u, s, &a.view, topts.header_w);
     if (r.select) |sel| a.act(.{ .edit = .{ .select = sel } });
     if (r.scrub) |t| {
         a.ui_state.drag = @as(f32, @floatFromInt(t)) / @as(f32, @floatFromInt(@max(1, p.duration())));

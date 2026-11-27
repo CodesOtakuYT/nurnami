@@ -43,11 +43,27 @@ pub const Transform = struct {
     fade_in: f32 = 0,
     fade_out: f32 = 0,
     dissolve: f32 = 0,
+    /// Blur radius, a fraction of the canvas height (0: sharp).
+    blur: f32 = 0,
+    /// A focus region (canvas fractions about the centre; off while its width is
+    /// 0): inside stays as is; outside is blurred by `focus_blur` and darkened
+    /// by `focus_dim`, over a soft edge `focus_feather` wide; `focus_round` 0 is
+    /// a rectangle, 1 an ellipse.
+    focus_x: f32 = 0,
+    focus_y: f32 = 0,
+    focus_w: f32 = 0,
+    focus_h: f32 = 0,
+    focus_feather: f32 = 0.05,
+    focus_round: f32 = 1,
+    focus_dim: f32 = 0.6,
+    focus_blur: f32 = 0.01,
 
     pub fn valid(t: Transform) bool {
         return t.scale > 0.01 and t.scale <= 8 and t.opacity >= 0 and t.opacity <= 1 and @abs(t.x) <= 4 and @abs(t.y) <= 4 and @abs(t.rotation) <= 3600 and
             @abs(t.brightness) <= 4 and t.contrast >= 0 and t.contrast <= 4 and t.saturation >= 0 and t.saturation <= 4 and @abs(t.temperature) <= 1 and
-            t.fade_in >= 0 and t.fade_out >= 0 and t.dissolve >= 0 and t.fade_in <= 600 and t.fade_out <= 600 and t.dissolve <= 30;
+            t.fade_in >= 0 and t.fade_out >= 0 and t.dissolve >= 0 and t.fade_in <= 600 and t.fade_out <= 600 and t.dissolve <= 30 and
+            t.blur >= 0 and t.blur <= 0.2 and t.focus_blur >= 0 and t.focus_blur <= 0.2 and t.focus_w >= 0 and t.focus_h >= 0 and
+            t.focus_feather >= 0 and t.focus_dim >= 0 and t.focus_dim <= 1 and t.focus_round >= 0 and t.focus_round <= 1;
     }
 };
 

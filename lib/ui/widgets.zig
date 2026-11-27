@@ -476,11 +476,13 @@ test "a tooltip over a small button gets its full text width, centered" {
     var tip: Ui.Rect = undefined;
     for (0..2) |_| {
         u.begin(.{ 400, 200 }, 1, 0);
-        const b = u.box(Modifier.init().size(40, 40).offsetBy(100, 100), .{ .content_align = .{ .center, .center } });
+        const holder = u.box(Modifier.init().padding(.xy(150, 100)), .{});
+        const b = u.box(Modifier.init().size(40, 40), .{ .content_align = .{ .center, .center } });
         const t = u.box(Modifier.init().height(26).padding(.xy(10, 0)).floatingCentered(), .{});
         _ = u.text(.{}, "Play / pause (Space)", .{});
         t.end();
         b.end();
+        holder.end();
         u.end();
         anchor = u.rectOf(b);
         tip = u.rectOf(t);
