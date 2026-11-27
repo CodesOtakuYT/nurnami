@@ -773,6 +773,10 @@ fn panel(u: *Ui, a: *App) void {
         if (w.textButton(u, "Video", .{ .icon = icons.plus, .tooltip = "Add a video track on top" }).clicked) a.act(.{ .edit = .{ .add_track = .video } });
         if (w.textButton(u, "Audio", .{ .icon = icons.plus, .tooltip = "Add an audio track" }).clicked) a.act(.{ .edit = .{ .add_track = .audio } });
         if (w.textButton(u, "Title", .{ .icon = icons.type, .tooltip = "Add a title at the playhead (T)" }).clicked) a.act(.{ .edit = .{ .add_text = "Title" } });
+        if (s.exportProgress()) |f| {
+            u.textf(M.init().margin(.xy(8, 0)), .{ .face = .label, .color = u.theme.colors.primary }, "Exporting {d:.0}%", .{f * 100});
+            u.animating = true; // keep the percentage moving
+        } else if (w.textButton(u, "Export", .{ .icon = icons.@"file-video", .tooltip = "Render the project to an MP4 next to its first file (Ctrl+E)" }).clicked) a.act(.{ .edit = .export_project });
         if (w.textButton(u, "Camera", .{ .icon = icons.webcam, .tooltip = "Add the live camera at the playhead (PipeWire)" }).clicked) a.act(.{ .edit = .add_camera });
     }
     const topts: editor.tracks.Options = .{ .icons = .{ .video = icons.film, .audio = icons.@"audio-lines", .shown = icons.eye, .hidden = icons.@"eye-off", .sound = icons.@"volume-2", .muted = icons.@"volume-x" } };
@@ -911,6 +915,7 @@ pub fn keymap(k: Ui.Key) ?App.Action {
     const rep = k.repeat;
     if (k.ctrl) return switch (k.keysym) {
         'c', 'C' => if (rep) null else .{ .edit = .copy },
+        'e', 'E' => if (rep) null else .{ .edit = .export_project },
         'x', 'X' => if (rep) null else .{ .edit = .cut },
         'v', 'V' => if (rep) null else .{ .edit = .paste },
         'd', 'D' => if (rep) null else .{ .edit = .duplicate },

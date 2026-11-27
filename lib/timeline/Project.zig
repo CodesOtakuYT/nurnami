@@ -337,6 +337,30 @@ pub fn deinit(p: *Project) void {
     p.redo_stack.deinit(p.gpa);
 }
 
+/// A copy of its present state (no history): for work on another thread.
+pub fn clone(p: *const Project, gpa: std.mem.Allocator) !Project {
+    var q = Project.init(gpa);
+    errdefer q.deinit();
+    for (p.sources.items) |x| {
+        var y = x;
+        y.path = try gpa.dupe(u8, x.path);
+        q.sources.append(gpa, y) catch |e| {
+            gpa.free(y.path);
+            return e;
+        };
+    }
+    for (p.tracks.items) |t| {
+        var c = try t.clone(gpa);
+        q.tracks.append(gpa, c) catch |e| {
+            c.clips.deinit(gpa);
+            return e;
+        };
+    }
+    q.next_id = p.next_id;
+    q.camera = p.camera;
+    return q;
+}
+
 /// Register a file (shared by path). Not an edit: sources outlive their clips.
 pub fn addSource(p: *Project, s: struct { path: []const u8, duration: i64, has_video: bool, has_audio: bool }) !SourceId {
     for (p.sources.items, 0..) |x, i| if (x.text == null and !x.camera and std.mem.eql(u8, x.path, s.path)) return @intCast(i);
@@ -803,4 +827,17 @@ test "keys: kept on the footage through trims, undone with edits" {
     try p.undo();
     try p.undo();
     try testing.expectEqual(@as(u8, 0), p.clip(id).?.keys.n);
+}
+
+test "clone: the same project, apart" {
+    var p = Project.init(testing.allocator);
+    defer p.deinit();
+    try p.apply(.{ .add_track = .video });
+    const src = try p.addSource(.{ .path = "a.mkv", .duration = 10 * s_, .has_video = true, .has_audio = false });
+    try p.apply(.{ .place = .{ .track = 0, .source = src, .in = 0, .out = 4 * s_, .at = 0 } });
+    var q = try p.clone(testing.allocator);
+    defer q.deinit();
+    try p.apply(.{ .remove = .{ .clip = p.tracks.items[0].clips.items[0].id } });
+    try testing.expectEqual(@as(usize, 1), q.tracks.items[0].clips.items.len);
+    try testing.expectEqualStrings("a.mkv", q.sources.items[0].path);
 }

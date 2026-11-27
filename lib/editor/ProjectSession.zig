@@ -12,6 +12,8 @@ const rtm = @import("runtime");
 const media = rtm.media;
 const gpu = rtm.gpu;
 const TextLayers = @import("TextLayers.zig");
+const Scene = @import("Scene.zig");
+const Export = @import("Export.zig");
 const capture = @import("capture");
 const Project = @import("timeline").Project;
 const Session = @import("Session.zig");
@@ -71,6 +73,8 @@ pub const Op = union(enum) {
     key_ease: struct { clip: Project.ClipId, index: usize, ease: Project.Ease },
     /// The playhead to the selected clip's previous / next keyframe.
     jump_key: i32,
+    /// The project rendered to a file (next to its first file: <name>-edit-N.mp4).
+    export_project,
     /// The live camera (10 s) at the playhead, on top of every picture.
     add_camera,
     /// A title (5 s) at the playhead, on top of every picture.
@@ -126,6 +130,10 @@ camera: ?*capture.Camera = null,
 cam_img: ?struct { id: gpu.ImageId, storage: gpu.Heap.Index, sampled: gpu.Heap.Index } = null,
 cam_seq: u64 = 0,
 rt: *rtm.Runtime,
+device: *rtm.Device,
+/// The export running, and where it writes (owned).
+exporting: ?*Export = null,
+export_path: ?[]u8 = null,
 /// A transform being dragged: shown live (composited each vsync), not an edit
 /// until `apply(.transform)`.
 live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
@@ -166,7 +174,7 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
         at += info.duration;
     }
     p.clearHistory(); // the starting point isn't undoable
-    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = canvas orelse .{ 1920, 1080 }, .sizes = sizes, .texts = undefined, .rt = o.parent.rt };
+    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = canvas orelse .{ 1920, 1080 }, .sizes = sizes, .texts = undefined, .rt = o.parent.rt, .device = o.parent.device };
     s.texts = try TextLayers.init(gpa, o.font, s.canvas);
     const b = try s.build();
     defer b.deinit(gpa);
@@ -182,8 +190,8 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     return s;
 }
 
-pub const Lane = struct { track: usize, aux: bool };
-pub const Dissolve = struct { track: usize, a: Project.ClipId, b: Project.ClipId, cut: i64, half: i64 };
+pub const Lane = Scene.Lane;
+pub const Dissolve = Scene.Dissolve;
 
 pub const WaveImage = struct {
     id: gpu.ImageId,
@@ -277,8 +285,7 @@ pub fn shownTransform(s: *const ProjectSession, c: Project.Clip) Project.Transfo
 /// A clip's transform at timeline time `t`: the one being dragged, else its own
 /// (animated by its keyframes).
 pub fn xfAt(s: *const ProjectSession, c: Project.Clip, t: i64) Project.Transform {
-    if (s.live) |l| if (l.clip == c.id) return l.xf;
-    return c.transformAt(t);
+    return s.scene().xfAt(c, t);
 }
 
 /// Keys within half a frame (60 fps) are the same key.
@@ -293,47 +300,34 @@ pub fn keyHere(s: *const ProjectSession, c: Project.Clip) ?usize {
 /// it shows there, with its fades (and a dissolve's ramp) in the opacity.
 fn transformAt(ctx: *anyopaque, lane: usize, t: i64) media.Composite.Transform {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
+    return s.scene().laneTransform(lane, s.wrap(t));
+}
+
+/// Media time → timeline time (the player loops).
+fn wrap(s: *const ProjectSession, t: i64) i64 {
     const total = s.player.duration();
-    const tl = if (total > 0) @mod(t, total) else t;
-    if (lane >= s.lanes.items.len) return .{};
-    const ln = s.lanes.items[lane];
-    const tr = &s.project.tracks.items[ln.track];
-    // Which clip, and the dissolve ramp if in one.
-    var clip: ?Project.Clip = null;
-    var ramp: f32 = 1;
-    for (s.dissolves.items) |d| if (d.track == ln.track and tl >= d.cut - d.half and tl < d.cut + d.half) {
-        if (ln.aux) {
-            clip = s.project.clip(d.b);
-            ramp = @as(f32, @floatFromInt(tl - (d.cut - d.half))) / @as(f32, @floatFromInt(2 * d.half));
-        } else clip = s.project.clip(d.a); // the outgoing clip runs on under it
-        break;
+    return if (total > 0) @mod(t, total) else t;
+}
+
+/// The project as the lanes show it now (live drags included).
+pub fn scene(s: *const ProjectSession) Scene {
+    return .{
+        .project = &s.project,
+        .lanes = s.lanes.items,
+        .dissolves = s.dissolves.items,
+        .live = if (s.live) |l| .{ .clip = l.clip, .xf = l.xf } else null,
+        .live_camera = s.live_camera,
     };
-    if (clip == null) {
-        if (ln.aux) return .{ .opacity = 0 };
-        const i = tr.clipAt(tl) orelse return .{};
-        clip = tr.clips.items[i];
-    }
-    const c = clip.?;
-    const xf = s.xfAt(c, tl);
-    var op = xf.opacity * ramp;
-    const sec = @as(f32, @floatFromInt(tl - c.at)) / 1e9;
-    const left = @as(f32, @floatFromInt(c.end() - tl)) / 1e9;
-    if (xf.fade_in > 0) op *= std.math.clamp(sec / xf.fade_in, 0, 1);
-    if (xf.fade_out > 0) op *= std.math.clamp(left / xf.fade_out, 0, 1);
-    return .{ .x = xf.x, .y = xf.y, .scale = xf.scale, .rotation = xf.rotation, .opacity = op, .brightness = xf.brightness, .contrast = xf.contrast, .saturation = xf.saturation, .temperature = xf.temperature, .blur = xf.blur, .focus_x = xf.focus_x, .focus_y = xf.focus_y, .focus_w = xf.focus_w, .focus_h = xf.focus_h, .focus_feather = xf.focus_feather, .focus_round = xf.focus_round, .focus_dim = xf.focus_dim, .focus_blur = xf.focus_blur };
 }
 
 /// The camera at timeline time `t` (the one being dragged, if it is).
 pub fn cameraXf(s: *const ProjectSession, t: i64) Project.Transform {
-    if (s.live_camera) |l| return l;
-    return s.project.camera.at(t);
+    return s.scene().cameraXf(t);
 }
 
 fn cameraAt(ctx: *anyopaque, t: i64) media.Composite.Camera {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
-    const total = s.player.duration();
-    const xf = s.cameraXf(if (total > 0) @mod(t, total) else t);
-    return .{ .x = xf.x, .y = xf.y, .zoom = xf.scale, .roll = xf.rotation };
+    return s.scene().camera(s.wrap(t));
 }
 
 /// A canvas point as the camera shows it: where scene point `q` lands in the frame.
@@ -444,6 +438,89 @@ fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
     };
 }
 
+/// Export progress (0..1) while one runs.
+pub fn exportProgress(s: *const ProjectSession) ?f32 {
+    return if (s.exporting) |e| e.progress() else null;
+}
+
+/// Per frame: a finished export reports (and goes).
+pub fn poll(s: *ProjectSession) void {
+    const e = s.exporting orelse return;
+    const st = e.state.load(.acquire);
+    if (st == .running) return;
+    const name = std.fs.path.basename(s.export_path.?);
+    switch (st) {
+        .done => s.sayf(.exported, "Exported {s}", .{name}),
+        .failed => s.sayf(.failed, "Export failed: {t}", .{e.err.?}),
+        .cancelled => s.sayf(.nothing, "Export stopped", .{}),
+        .running => unreachable,
+    }
+    e.destroy();
+    s.exporting = null;
+}
+
+/// The project as it is now, rendered on another thread.
+fn startExport(s: *ProjectSession) !void {
+    if (s.exporting != null) return s.sayf(.refused, "Already exporting", .{});
+    const gpa = s.gpa;
+    const total = s.project.duration();
+    if (total <= 0) return s.sayf(.refused, "Nothing to export", .{});
+    if (s.hasCameraClip()) s.sayf(.nothing, "The live camera isn't exported (it shows nothing)", .{});
+    // Next to the first file, a name not taken yet.
+    const first = for (s.project.sources.items) |x| {
+        if (x.text == null and !x.camera) break x.path;
+    } else return s.sayf(.refused, "Nothing to export", .{});
+    const dir = std.fs.path.dirname(first) orelse ".";
+    const stem = std.fs.path.stem(first);
+    var n: u32 = 1;
+    const out = while (true) : (n += 1) {
+        const p = try std.fmt.allocPrint(gpa, "{s}/{s}-edit-{d}.mp4", .{ dir, stem, n });
+        const pz = try gpa.dupeSentinel(u8, p, 0);
+        defer gpa.free(pz);
+        const linux = std.os.linux;
+        if (linux.errno(linux.faccessat(linux.AT.FDCWD, pz, linux.F_OK, 0)) != .SUCCESS) break p; // free
+        gpa.free(p);
+    };
+    errdefer gpa.free(out);
+    const b = try s.build(); // also fills lanes/dissolves as exported
+    var b_owned = true;
+    defer if (b_owned) b.deinit(gpa);
+    var project = try s.project.clone(gpa);
+    errdefer project.deinit();
+    const lanes = try gpa.dupe(Lane, s.lanes.items);
+    errdefer gpa.free(lanes);
+    const dissolves = try gpa.dupe(Dissolve, s.dissolves.items);
+    errdefer gpa.free(dissolves);
+    const files = try gpa.alloc([]u8, s.project.sources.items.len);
+    var made: usize = 0;
+    errdefer {
+        for (files[0..made]) |p| gpa.free(p);
+        gpa.free(files);
+    }
+    for (files, s.project.sources.items) |*p, x| {
+        p.* = try gpa.dupe(u8, x.path);
+        made += 1;
+    }
+    const job_out = try gpa.dupe(u8, out);
+    errdefer gpa.free(job_out);
+    s.exporting = try Export.start(gpa, s.device, .{
+        .project = project,
+        .lanes = lanes,
+        .dissolves = dissolves,
+        .paths = files,
+        .video = b.video,
+        .audio = b.audio,
+        .canvas = s.canvas,
+        .duration = total,
+        .out = job_out,
+        .font = s.texts.font_bytes,
+    });
+    b_owned = false;
+    if (s.export_path) |p| gpa.free(p);
+    s.export_path = out;
+    s.sayf(.exporting, "Exporting {s}…", .{std.fs.path.basename(out)});
+}
+
 /// The camera source, with the per-source lists the session keeps.
 fn cameraSource(s: *ProjectSession) !Project.SourceId {
     const before = s.project.sources.items.len;
@@ -470,6 +547,8 @@ fn textSource(s: *ProjectSession, words: []const u8, style: Project.TextStyle) !
 
 /// The player goes with its layers (the caller's window); thumbnails here.
 pub fn deinit(s: *ProjectSession) void {
+    if (s.exporting) |e| e.destroy(); // stops it
+    if (s.export_path) |p| s.gpa.free(p);
     s.texts.deinit(s.ctx, s.heap);
     s.stopCamera();
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
@@ -878,6 +957,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try s.sync(head);
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
+        .export_project => try s.startExport(),
         .add_camera, .add_text => {
             const camera = op == .add_camera;
             const src = if (camera) try s.cameraSource() else try s.textSource(op.add_text, .{});

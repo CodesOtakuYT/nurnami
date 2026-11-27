@@ -304,6 +304,7 @@ fn placeCell(a: *App, cell: flex.Node, p: Panel, last: *[4]f32) void {
 /// Per frame, before the runtime ticks: the monitors follow their panels; files
 /// dropped on the window go into the bin.
 pub fn update(a: *App) !void {
+    a.session.poll();
     if (a.source_pending) |i| {
         a.source_pending = null;
         a.openSource(i) catch |e| a.toastf(icons.@"circle-alert", "Can't open it: {t}", .{e});

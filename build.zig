@@ -89,7 +89,7 @@ const libs = [_]Lib{
     // L4 — runtime: orchestrates everything
     .{ .name = "runtime", .deps = &.{ "sys", "gpu", "wl", "present", "audio", "text", "media", "scene", "flex", "vector", "annotate", "fft" } },
     // L5 — editing on the runtime: sessions (cut + player + export) and the strip widget
-    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture" } },
+    .{ .name = "editor", .deps = &.{ "runtime", "ui", "timeline", "capture", "container" }, .c_from = "container" },
 };
 
 pub fn build(b: *std.Build) void {
