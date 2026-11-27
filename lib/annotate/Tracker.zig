@@ -5,11 +5,8 @@
 //! the small vector grid per frame. The result is the stroke's Track (its points
 //! per frame); Annotations.setTrack attaches it.
 //!
-//! Stops at the stroke's end, the end of the video, or `max_ns` of tracking —
-//! and where the target is lost, which ends the stroke there (Track.lost_at): a
-//! scene cut (few grid cells whose forward and backward vectors agree — as
-//! codotaka2's reliability gate; frames of different shots share no content),
-//! points tearing apart, or most of them pushed out of the frame.
+//! Stops at the stroke's end, the end of the video, a scene cut (the vectors stop
+//! holding: points tearing apart), or `max_ns` of tracking.
 const Tracker = @This();
 const std = @import("std");
 const gpu = @import("gpu");
@@ -41,7 +38,6 @@ stop: std.atomic.Value(bool) = .init(false),
 lock: @import("sys").SpinLock = .{},
 frames: std.ArrayList(i64) = .empty,
 at: std.ArrayList([2]f32) = .empty,
-lost_at: ?i64 = null,
 /// Frames tracked (`frames.items.len`, readable without the lock).
 count: std.atomic.Value(usize) = .init(0),
 result: anyerror!root.Track = error.NotFinished,
@@ -129,8 +125,6 @@ fn work(j: *Tracker) !root.Track {
     defer if (interp) |*it| it.deinit();
     var grid: []([2]i16) = &.{};
     defer gpa.free(grid);
-    var fwd: []([2]i16) = &.{};
-    defer gpa.free(fwd);
 
     var k: u32 = 0;
     // The stroke was drawn on the frame shown at t0 (a half frame early: spans
@@ -148,7 +142,6 @@ fn work(j: *Tracker) !root.Track {
             interp = try media.Interpolator.init(gpa, ctx, j.heap, .{ .width = f.width, .height = f.height, .slots = 2, .max_width = j.o.max_width });
             const g = interp.?.of.grid_size;
             grid = try gpa.alloc([2]i16, g[0] * g[1]);
-            fwd = try gpa.alloc([2]i16, g[0] * g[1]);
             const cmd = try rec.begin(ctx);
             for (slots) |sl| ctx.resources.get(.image, sl.?.id).initBarrier(cmd, gpu.Scope.compute_write);
             try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
@@ -167,15 +160,8 @@ fn work(j: *Tracker) !root.Track {
             // The backward output: where the previous frame's pixels are in this
             // one — move every point along it.
             try it.outputs[k].backward.image.readback(ctx, std.mem.sliceAsBytes(grid));
-            try it.outputs[k].forward.image.readback(ctx, std.mem.sliceAsBytes(fwd));
             const est = it.est;
             const g = it.of.grid_size;
-            // A cut: frames of different shots share no content, so the forward
-            // and backward vectors stop agreeing almost everywhere.
-            if (consistent(grid, fwd, g) < 0.25) {
-                j.lost_at = f.pts_ns;
-                break;
-            }
             var moved: f32 = 0;
             var spread: f32 = 0;
             const before = try gpa.dupe([2]f32, cur);
@@ -196,12 +182,7 @@ fn work(j: *Tracker) !root.Track {
                 const d1 = dist(cur[i - 1], cur[i]);
                 spread = @max(spread, @abs(d1 - d0) * @as(f32, @floatFromInt(est[0])));
             }
-            var at_edge: usize = 0;
-            for (cur) |p| at_edge += @intFromBool(p[0] <= 0.001 or p[0] >= 0.999 or p[1] <= 0.001 or p[1] >= 0.999);
-            if ((spread > 48 and spread > 4 * moved) or at_edge * 2 > cur.len) {
-                j.lost_at = f.pts_ns;
-                break;
-            }
+            if (spread > 48 and spread > 4 * moved) break;
         }
         {
             j.lock.lock();
@@ -218,7 +199,7 @@ fn work(j: *Tracker) !root.Track {
     if (j.frames.items.len == 0) return error.NothingTracked;
     const frames = try gpa.dupe(i64, j.frames.items);
     errdefer gpa.free(frames);
-    return .{ .frames = frames, .at = try gpa.dupe([2]f32, j.at.items), .lost_at = j.lost_at };
+    return .{ .frames = frames, .at = try gpa.dupe([2]f32, j.at.items) };
 }
 
 /// Bilinear flow (estimation pixels) at estimation position (x, y) from the
@@ -240,22 +221,6 @@ fn flowAt(grid: []const [2]i16, g: [2]u32, x: f32, y: f32) [2]f32 {
         out[1] += w * @as(f32, @floatFromInt(v[1])) / 32;
     };
     return out;
-}
-
-/// Fraction of grid cells whose vectors agree both ways: following a→b (`back`)
-/// then b→a (`fwd`) returns within 1.5 px (the cells' S10.5 values, grid units 4 px).
-fn consistent(back: []const [2]i16, fwd: []const [2]i16, g: [2]u32) f32 {
-    var ok: usize = 0;
-    for (0..g[1]) |y| for (0..g[0]) |x| {
-        const v = back[y * g[0] + x];
-        const vx = @as(f32, @floatFromInt(v[0])) / 32;
-        const vy = @as(f32, @floatFromInt(v[1])) / 32;
-        const px = (@as(f32, @floatFromInt(x)) + 0.5) * 4 + vx;
-        const py = (@as(f32, @floatFromInt(y)) + 0.5) * 4 + vy;
-        const w = flowAt(fwd, g, px, py);
-        ok += @intFromBool(@sqrt((vx + w[0]) * (vx + w[0]) + (vy + w[1]) * (vy + w[1])) < 1.5);
-    };
-    return @as(f32, @floatFromInt(ok)) / @as(f32, @floatFromInt(g[0] * g[1]));
 }
 
 fn dist(a: [2]f32, b: [2]f32) f32 {
@@ -308,32 +273,4 @@ test "several trackers at once" {
         const t = try r.track;
         t.deinit(gpa);
     }
-}
-
-test "tracking: the stroke ends at a scene cut" {
-    const gpa = std.testing.allocator;
-    var single: gpu.Single = undefined;
-    try single.init(gpa, .{});
-    defer single.deinit(gpa);
-    var heap = try gpu.Heap.init(&single.ctx, gpa);
-    defer heap.deinit(&single.ctx, gpa);
-    var pts = [_]root.Point{ .{ .at = .{ 0.4, 0.4 } }, .{ .at = .{ 0.5, 0.5 } } };
-    const stroke: root.Stroke = .{ .id = 3, .t0 = 0, .t1 = std.math.maxInt(i64), .brush = .{ .color = .{ 1, 0, 0, 1 }, .width = 0.01 }, .points = &pts };
-    const j = try start(gpa, &single.ctx, &heap, @import("test_media").cut60, &stroke, .{});
-    const r = j.join();
-    const track = try r.track;
-    defer track.deinit(gpa);
-    // 12 frames of the first shot tracked; lost at the 13th (the cut, 200 ms).
-    std.debug.print("tracked {d} frames, lost at {?d} ms\n", .{ track.frames.len, if (track.lost_at) |t| @divTrunc(t, std.time.ns_per_ms) else null });
-    try std.testing.expectEqual(@as(usize, 12), track.frames.len);
-    try std.testing.expectApproxEqAbs(@as(f64, 200), @as(f64, @floatFromInt(@divTrunc(track.lost_at.?, std.time.ns_per_ms))), 1);
-    // Attached: the stroke ends there.
-    var a = root.Annotations.init(gpa);
-    defer a.deinit();
-    a.begin(0, std.math.maxInt(i64), stroke.brush);
-    try a.add(&pts);
-    try a.end();
-    a.setTrack(a.last().?.id, try track.clone(gpa));
-    try std.testing.expect(a.drawnIn(150 * std.time.ns_per_ms, 150 * std.time.ns_per_ms));
-    try std.testing.expect(!a.drawnIn(205 * std.time.ns_per_ms, 400 * std.time.ns_per_ms));
 }
