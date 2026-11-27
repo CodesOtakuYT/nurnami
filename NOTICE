@@ -1,0 +1,24 @@
+nurnami
+Copyright 2026 codotaku
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This software is built with third-party components fetched at build time
+(build.zig.zon), each under its own license:
+
+  Vulkan-Headers         Apache-2.0 / MIT   (Khronos Group)
+  wayland-protocols      MIT                (freedesktop.org)
+  vulkan-zig             MIT                (Robin Voetter)
+  Inter typeface         SIL OFL 1.1        (Rasmus Andersson)
+  libdrm headers         MIT                (freedesktop.org)
+  Yoga                   MIT                (Meta Platforms)
+  Lucide icons           ISC                (Lucide contributors)
+  ThorVG                 MIT                (ThorVG project)
+  SheenBidi              Apache-2.0         (Muhammad Tayyab Akram)
+
+and links system libraries at run time, under their own licenses: FFmpeg
+(libavcodec, libavformat, libavutil, libswresample, libswscale, libavfilter
+— LGPL-2.1+ or GPL depending on how it was built), PipeWire (MIT), Wayland
+(MIT), libxkbcommon (MIT), FreeType (FTL / GPL-2.0), HarfBuzz (MIT), ICU
+(Unicode License), libunibreak (zlib), liburing (MIT / LGPL-2.1) and the
+Vulkan loader (Apache-2.0).
