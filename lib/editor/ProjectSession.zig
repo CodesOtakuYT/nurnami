@@ -75,6 +75,8 @@ pub const Op = union(enum) {
     /// now) or stop animating it (it keeps its value at the playhead). `clip`
     /// null: the camera. `field`: an index in Project.animated.
     toggle_anim: struct { clip: ?Project.ClipId, field: u8 },
+    /// A property's key at the playhead: added (its value now) or removed.
+    key_field: struct { clip: ?Project.ClipId, field: u8 },
     /// A marker at the playhead (or, on one already, removed).
     toggle_marker,
     /// The playhead to the previous / next marker.
@@ -1183,6 +1185,29 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             var cam = p.camera;
             splitChange(&cam.xf, &cam.keys, cam.at(head), xf, head);
             p.apply(.{ .set_camera = cam }) catch |e| return s.refused(e);
+            s.player.invalidate();
+        },
+        .key_field => |x| {
+            const fi: usize = x.field;
+            if (fi >= Project.animated.len) return;
+            if (x.clip) |id| {
+                const c = p.clip(id) orelse return;
+                if (head < c.at or head >= c.end()) return s.sayf(.refused, "The playhead isn't on this clip", .{});
+                var k = c.keys;
+                const st = c.in + (head - c.at);
+                if (k.fieldKey(fi, st, key_tol)) |i| {
+                    k.items[i].mask &= ~Project.Keys.bit(fi);
+                    if (k.items[i].mask == 0) k.remove(i);
+                } else if (!k.setField(fi, st, fieldOf(c.transformAt(head), fi), key_tol)) return s.sayf(.refused, "At most {d} keyframes", .{Project.Keys.max});
+                p.apply(.{ .set_keys = .{ .clip = id, .keys = k } }) catch |e| return s.refused(e);
+            } else {
+                var cam = p.camera;
+                if (cam.keys.fieldKey(fi, head, key_tol)) |i| {
+                    cam.keys.items[i].mask &= ~Project.Keys.bit(fi);
+                    if (cam.keys.items[i].mask == 0) cam.keys.remove(i);
+                } else if (!cam.keys.setField(fi, head, fieldOf(cam.at(head), fi), key_tol)) return s.sayf(.refused, "At most {d} keyframes", .{Project.Keys.max});
+                p.apply(.{ .set_camera = cam }) catch |e| return s.refused(e);
+            }
             s.player.invalidate();
         },
         .toggle_anim => |x| {

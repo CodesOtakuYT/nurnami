@@ -579,7 +579,7 @@ fn inspector(u: *Ui, a: *App) void {
                 const lo: f32 = f[2];
                 const hi: f32 = f[3];
                 const v = @field(xf, f[1]);
-                field(u, f[0], f[4], .{v});
+                animRow(u, a, id, c.keys, c.in + (std.math.clamp(s.playhead(), c.at, c.end() - 1) - c.at), f[0], f[1], f[4], v);
                 const sl = w.slider(u, M.init().fillMaxWidth(), (v - lo) / (hi - lo), .{ .thumb = 12 });
                 if (sl.dragged) |fr| {
                     @field(n, f[1]) = lo + fr * (hi - lo);
@@ -625,6 +625,30 @@ const Slider = struct { label: []const u8, field: []const u8, lo: f32, hi: f32, 
 
 /// A card of transform sliders: shown live while dragged, one edit on release;
 /// `reset` adds a button setting them back to their defaults.
+/// A property's row: its stopwatch (animate it, or not), its name, its key at
+/// the playhead (a diamond: filled when there is one; click to add / remove),
+/// its value. `clip` null: the camera. Properties that can't be animated
+/// (fades, dissolve): just the name and value.
+fn animRow(u: *Ui, a: *App, clip: ?u64, keys: @import("timeline").Project.Keys, key_t: i64, label: []const u8, comptime name: []const u8, comptime fmt: []const u8, v: f32) void {
+    const P = @import("timeline").Project;
+    const animatable = comptime for (P.animated) |x| {
+        if (std.mem.eql(u8, x, name)) break true;
+    } else false;
+    if (!animatable) return field(u, label, fmt, .{v});
+    const fi = comptime P.fieldIndex(name);
+    const on = keys.animates(fi);
+    const here = keys.fieldKey(fi, key_t, editor.ProjectSession.key_tol) != null;
+    const row = u.row(M.init().fillMaxWidth(), .{ .spacing = 4, .cross = .center });
+    defer row.end();
+    const acc = u.theme.colors.primary;
+    if (w.iconButton(u, icons.timer, .{ .size = 22, .icon_size = 14, .tint = if (on) acc else u.theme.colors.on_surface_dim, .tooltip = if (on) "Animated: click to stop (it keeps its value here)" else "Animate this (a key here with its value)" }).clicked)
+        a.act(.{ .edit = .{ .toggle_anim = .{ .clip = clip, .field = @intCast(fi) } } });
+    _ = u.text(M.init().weighted(1), label, .{ .face = .label, .color = u.theme.colors.on_surface_dim });
+    if (on) if (w.iconButton(u, if (here) icons.diamond else icons.@"diamond-plus", .{ .size = 22, .icon_size = 14, .tint = if (here) acc else u.theme.colors.on_surface_dim, .tooltip = if (here) "A key here: click to remove it" else "Add a key here" }).clicked)
+        a.act(.{ .edit = .{ .key_field = .{ .clip = clip, .field = @intCast(fi) } } });
+    u.textf(.{}, .{ .face = .label }, fmt, .{v});
+}
+
 /// The marker the playhead is on: its name, its colour, removing it.
 fn markerCard(u: *Ui, a: *App) void {
     const s = &a.session;
@@ -669,7 +693,7 @@ fn sliders(u: *Ui, a: *App, id: u64, c: @import("timeline").Project.Clip, title:
     inline for (list, 0..) |f, i| {
         u.key(key0 + i);
         const v = @field(xf, f.field);
-        field(u, f.label, f.fmt, .{v});
+        animRow(u, a, id, c.keys, c.in + (std.math.clamp(s.playhead(), c.at, c.end() - 1) - c.at), f.label, f.field, f.fmt, v);
         const sl = w.slider(u, M.init().fillMaxWidth(), (v - f.lo) / (f.hi - f.lo), .{ .thumb = 12 });
         if (sl.dragged) |fr| {
             @field(n, f.field) = f.lo + fr * (f.hi - f.lo);
@@ -707,7 +731,7 @@ fn cameraCard(u: *Ui, a: *App) void {
     inline for (list, 0..) |f, i| {
         u.key(600 + i);
         const v = @field(xf, f.field);
-        field(u, f.label, f.fmt, .{v});
+        animRow(u, a, null, s.project.camera.keys, head, f.label, f.field, f.fmt, v);
         const sl = w.slider(u, M.init().fillMaxWidth(), (v - f.lo) / (f.hi - f.lo), .{ .thumb = 12 });
         if (sl.dragged) |fr| {
             @field(n, f.field) = f.lo + fr * (f.hi - f.lo);

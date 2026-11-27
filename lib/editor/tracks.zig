@@ -66,7 +66,20 @@ pub const Drag = union(enum) {
     move: struct { clip: Project.ClipId, grab: i64 },
     trim_in: Project.ClipId,
     trim_out: Project.ClipId,
+    /// A clip's fade node (top corners): dragged in from its edge.
+    fade: struct { clip: Project.ClipId, out: bool },
 };
+
+/// Where a clip's fade nodes sit (x, relative to the lanes; y: its row's top).
+fn fadeNodes(view: *const View, c: Project.Clip, xf: Project.Transform) [2]f32 {
+    const x0: f32 = @floatCast(@as(f64, @floatFromInt(c.at - view.start)) / view.ns_per_px);
+    const x1: f32 = @floatCast(@as(f64, @floatFromInt(c.end() - view.start)) / view.ns_per_px);
+    const in_px: f32 = @floatCast(@as(f64, xf.fade_in) * 1e9 / view.ns_per_px);
+    const out_px: f32 = @floatCast(@as(f64, xf.fade_out) * 1e9 / view.ns_per_px);
+    return .{ x0 + in_px, x1 - out_px };
+}
+
+const node_y: f32 = 7; // below the row's top
 
 pub const Result = struct {
     /// Scrubbing: timeline time under the pointer.
@@ -234,7 +247,21 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
     };
 
     // ── pointer ──
-    if (it.began) {
+    // A press on a clip's fade node: drag the fade (nothing else).
+    const on_node: ?Drag = if (it.began) blk: {
+        const ri = rowAt(hs, o.ruler_h, py) orelse break :blk null;
+        var row_top = o.ruler_h;
+        for (hs[0..ri]) |h| row_top += h;
+        if (@abs(py - (row_top + node_y)) > 8) break :blk null;
+        for (p.tracks.items[order[ri]].clips.items) |c| {
+            const nx = fadeNodes(view, c, s.shownTransform(c));
+            if (@abs(px - nx[0]) <= 7) break :blk .{ .fade = .{ .clip = c.id, .out = false } };
+            if (@abs(px - nx[1]) <= 7) break :blk .{ .fade = .{ .clip = c.id, .out = true } };
+        }
+        break :blk null;
+    } else null;
+    if (on_node) |d| view.drag = d;
+    if (it.began and on_node == null) {
         view.drag = .scrub;
         if (!u.mods.shift) r.select = @as(?Project.ClipId, null);
         if (rowAt(hs, o.ruler_h, py)) |ri| {
@@ -269,6 +296,18 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             r.scrub = std.math.clamp(t_ptr, 0, dur - 1);
         } else if (it.released) {
             r.land = std.math.clamp(t_ptr, 0, dur - 1);
+        },
+        .fade => |fd| if (p.clip(fd.clip)) |c| {
+            // Seconds from the clip's edge to the pointer, within the clip (the
+            // other fade's room left).
+            var xf = s.shownTransform(c);
+            const len_s: f32 = @floatCast(@as(f64, @floatFromInt(c.len())) / 1e9);
+            const ptr_s: f32 = @floatCast(@as(f64, @floatFromInt(t_ptr - c.at)) / 1e9);
+            if (fd.out) xf.fade_out = std.math.clamp(len_s - ptr_s, 0, len_s - xf.fade_in) else xf.fade_in = std.math.clamp(ptr_s, 0, len_s - xf.fade_out);
+            if (it.pressed) s.preview(c.id, xf);
+            if (it.released) {
+                commit = .{ .transform = .{ .clip = c.id, .xf = xf } };
+            }
         },
         .move => |mv| if (p.clip(mv.clip)) |c| {
             const from_track = p.find(mv.clip).?.track;
@@ -316,6 +355,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
 
     var top: f32 = o.ruler_h;
     var lanes: std.ArrayList(Draw.Lane) = .empty;
+    var nodes: std.ArrayList(Draw.Node) = .empty;
     var ghost_draw: @FieldType(Draw, "ghost") = null;
     for (order, hs, 0..) |ti, h, ri| {
         const tr = &p.tracks.items[ti];
@@ -329,6 +369,12 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
                 .trim_in, .trim_out => |id| id == c.id,
                 else => false,
             };
+            // The fade nodes: on video and audio clips alike.
+            {
+                const nx = fadeNodes(view, c, s.shownTransform(c));
+                nodes.append(fa, .{ .x = nx[0], .y = top + node_y }) catch {};
+                nodes.append(fa, .{ .x = nx[1], .y = top + node_y }) catch {};
+            }
             clips.append(fa, .{ .x0 = x0, .x1 = x1, .y = top, .h = h, .video = tr.kind == .video, .selected = s.isSelected(c.id), .dim = dragged }) catch {};
             // Fade ramps and a dissolve into the next clip (a bow-tie across the cut).
             const xf = s.shownTransform(c);
@@ -412,6 +458,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             break :blk xs.items;
         },
         .lanes = lanes.items,
+        .nodes = nodes.items,
         .ghost = ghost_draw,
         .ruler_h = o.ruler_h,
         .head_x = xOf(view, if (r.scrub) |t| t else head),
@@ -518,6 +565,7 @@ const Draw = struct {
     const Lane = struct { y: f32, h: f32, video: bool, muted: bool };
     const Line = struct { a: [2]f32, b: [2]f32, key: bool = false };
     const Mark = struct { x: f32, color: [4]f32 };
+    const Node = struct { x: f32, y: f32 };
 
 
     clips: []const Clip = &.{},
@@ -527,6 +575,8 @@ const Draw = struct {
     camera_keys: []const f32 = &.{},
     /// The markers (x, colour): a flag on the ruler, a faint line down the tracks.
     markers: []const Mark = &.{},
+    /// Fade nodes (clips' top corners).
+    nodes: []const Node = &.{},
     lanes: []const Lane = &.{},
     ghost: ?struct { x0: f32, x1: f32, y: f32, h: f32 } = null,
     ruler_h: f32 = 0,
@@ -582,6 +632,10 @@ const Draw = struct {
             p.rect(.{ .x = mx, .y = r.y + 2, .w = 8, .h = 7 }, mk.color, 1);
         }
         for (d.lines) |l| p.line(r.x + l.a[0], r.y + l.a[1], r.x + l.b[0], r.y + l.b[1], if (l.key) 2.5 else 2, if (l.key) .{ 0.98, 0.75, 0.2, 1 } else .{ 1, 1, 1, 0.85 });
+        for (d.nodes) |nd| {
+            p.rect(.{ .x = r.x + nd.x - 5, .y = r.y + nd.y - 5, .w = 10, .h = 10 }, .{ 0, 0, 0, 0.6 }, 5);
+            p.rect(.{ .x = r.x + nd.x - 4, .y = r.y + nd.y - 4, .w = 8, .h = 8 }, .{ 1, 1, 1, 0.95 }, 4);
+        }
         if (d.ghost) |g| {
             const gr: Ui.Rect = .{ .x = r.x + g.x0, .y = r.y + g.y + 2, .w = @max(2, g.x1 - g.x0), .h = g.h - 5 };
             p.rect(.{ .x = gr.x - 2, .y = gr.y - 2, .w = gr.w + 4, .h = gr.h + 4 }, .{ 1, 1, 1, 0.9 }, 6);
