@@ -38,13 +38,16 @@ pub const State = struct {
 
 // ── host (scene view) ─────────────────────────────────────────────────────
 
-pub fn prepare(ctx: *anyopaque, _: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
+pub fn prepare(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
     const a: *App = @ptrCast(@alignCast(ctx));
     const k = @as(f32, @floatFromInt(vt.scale120)) / 120.0;
     const size = .{ @as(f32, @floatFromInt(vt.area.extent.width)) / k, @as(f32, @floatFromInt(vt.area.extent.height)) / k };
     a.ui.begin(size, k, sys.time.monotonicNs());
     content(&a.ui, a);
     a.ui.end();
+    // Vector pictures (spinner, icons) at their laid-out sizes, before drawing.
+    a.dev.heap.bind(cmd);
+    a.ui.renderPictures(&a.vectors, &a.dev.ctx, &a.dev.heap, vt.rec, cmd);
 }
 
 pub fn render(ctx: *anyopaque, cmd: vk.CommandBufferProxy, vt: scene.ViewTarget) void {
@@ -107,6 +110,7 @@ fn content(u: *Ui, a: *App) void {
     for (u.keys()) |k| if (keymap(k.keysym, k.repeat)) |act| a.act(act);
 
     subtitles(u, a, fade);
+    loading(u, a);
     if (fade > 0.01) {
         title(u, a, fade);
         controls(u, a, fade);
@@ -252,6 +256,26 @@ fn subtitles(u: *Ui, a: *App, fade: f32) void {
     const dock = u.box(M.init().fillMaxSize().padding(.{ .bottom = 36 + 70 * fade }), .{ .content_align = .{ .center, .end } });
     defer dock.end();
     _ = u.text(M.init().fillWidth(0.8), line, .{ .size = 26, .wrap = true, .align_lines = .center, .outline = .{ 0, 0, 0, 0.85 } });
+}
+
+/// A spinner in the middle while a seek is landing (after 150 ms: quick seeks don't
+/// flash it).
+fn loading(u: *Ui, a: *App) void {
+    const since = u.remember(i64, 0);
+    const now = sys.time.monotonicNs();
+    if (a.player.state != .landing) {
+        since.* = 0;
+        _ = u.animate(0, 150);
+        return;
+    }
+    if (since.* == 0) since.* = now;
+    const t = u.animate(if (now - since.* > 150 * std.time.ns_per_ms) 1 else 0, 150);
+    if (t < 0.01) return;
+    const dock = u.box(M.init().fillMaxSize(), .{ .content_align = .{ .center, .center } });
+    defer dock.end();
+    const disc = u.box(M.init().size(72, 72).circle().background(.{ 0, 0, 0, 0.45 }).alphaOf(t), .{ .content_align = .{ .center, .center } });
+    defer disc.end();
+    _ = u.lottie(M.init().size(48, 48), &a.spinner, .{});
 }
 
 fn toast(u: *Ui, a: *App) void {

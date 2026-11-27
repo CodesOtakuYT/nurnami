@@ -83,6 +83,10 @@ pub const Shape = extern struct {
     opacity: f32,
     /// Leading segments a stroke follows (the rest close open subpaths for the fill).
     stroke_segs: u32,
+    /// Stroke trim (fractions of length; per subpath when trim_each ≠ 0).
+    trim_begin: f32,
+    trim_end: f32,
+    trim_each: u32,
 };
 const ShapeOut = extern struct { bbox: [4]f32, inv: [6]f32, stroke_half: f32 };
 pub const Curve = extern struct { shape: u32, kind: u32, p: u32, seg: u32 };
@@ -209,6 +213,9 @@ pub const Scene = struct {
             .stroke_width = sh.stroke_width,
             .opacity = sh.opacity,
             .stroke_segs = stroke_segs,
+            .trim_begin = sh.trim_begin,
+            .trim_end = sh.trim_end,
+            .trim_each = sh.trim_each,
         });
     }
 
@@ -264,7 +271,7 @@ pub const Renderer = struct {
     /// Record `scene` into the storage image at heap slot `target` (`size` pixels,
     /// rgba16f; every pixel written). The heap must be bound. Data goes through the
     /// recorder's upload ring (valid for this submission).
-    pub fn record(r: *const Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, s: *const Scene, target: gpu.Heap.Index, size: [2]u32, view: View) !void {
+    pub fn record(r: *const Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, s: *const Scene, target: gpu.Heap.Index, size: [2]u32, view: View, tint: ?[4]f32) !void {
         const Up = struct {
             fn bytes(rc: *gpu.Recorder, cx: *const gpu.Context, data: []const u8) !u64 {
                 const chunk = try rc.upload(cx, @max(16, data.len), 16);
@@ -294,6 +301,7 @@ pub const Renderer = struct {
             view_offset: [2]f32,
             target: u32,
             size: [2]u32,
+            tint: [4]f32,
         };
         const push: Push = .{
             .shapes = shapes,
@@ -309,6 +317,7 @@ pub const Renderer = struct {
             .view_offset = view.offset,
             .target = target.slot(),
             .size = size,
+            .tint = tint orelse .{ 0, 0, 0, 0 },
         };
         const n_shapes: u32 = @intCast(s.shapes.items.len);
         const n_curves: u32 = @intCast(s.curves.items.len);
@@ -322,6 +331,69 @@ pub const Renderer = struct {
         gpu.Shader.bindCompute(cmd, r.raster);
         gpu.Heap.push(cmd, &push);
         cmd.dispatch((size[0] + 15) / 16, (size[1] + 15) / 16, 1);
+    }
+};
+
+/// A document drawn into its own image, for compositing (UI elements): re-rendered
+/// only when the pixel size, the frame, or the tint changes. Sample it with
+/// `sampled` (rgba16f, linear premultiplied).
+pub const Picture = struct {
+    doc: Doc,
+    gpa: std.mem.Allocator,
+    image: ?gpu.ImageId = null,
+    storage: ?gpu.Heap.Index = null,
+    sampled: ?gpu.Heap.Index = null,
+    size: [2]u32 = .{ 0, 0 },
+    frame: f32 = -1,
+    tint: ?[4]f32 = null,
+
+    pub fn init(gpa: std.mem.Allocator, bytes: []const u8, kind: Doc.Kind) !Picture {
+        return .{ .doc = try Doc.load(bytes, kind), .gpa = gpa };
+    }
+
+    pub fn deinit(p: *Picture, ctx: *const gpu.Context, heap: *gpu.Heap) void {
+        p.release(ctx, heap);
+        p.doc.deinit();
+    }
+
+    fn release(p: *Picture, ctx: *const gpu.Context, heap: *gpu.Heap) void {
+        if (p.storage) |s| heap.release(s);
+        if (p.sampled) |s| heap.release(s);
+        if (p.image) |id| ctx.resources.destroy(ctx, .image, id);
+        p.storage = null;
+        p.sampled = null;
+        p.image = null;
+    }
+
+    /// Make the image `size` pixels showing `frame` (tinted), recording the render
+    /// into `cmd` if anything changed. Call outside a render pass, heap bound.
+    pub fn update(p: *Picture, r: *const Renderer, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, size: [2]u32, frame: f32, tint: ?[4]f32) !void {
+        if (size[0] == 0 or size[1] == 0) return;
+        const same_tint = if (p.tint == null and tint == null) true else if (p.tint != null and tint != null) std.mem.eql(f32, &p.tint.?, &tint.?) else false;
+        if (p.image != null and std.mem.eql(u32, &p.size, &size) and p.frame == frame and same_tint) return;
+        if (!std.mem.eql(u32, &p.size, &size)) {
+            // The old image may still be sampled by frames in flight: retire it.
+            if (p.image) |id| {
+                ctx.retire.after(&rec.timeline, rec.timeline.value + 1, .{ .image = id });
+                ctx.retire.after(&rec.timeline, rec.timeline.value + 1, .{ .heap_slot = .{ .heap = heap, .index = p.storage.? } });
+                ctx.retire.after(&rec.timeline, rec.timeline.value + 1, .{ .heap_slot = .{ .heap = heap, .index = p.sampled.? } });
+                p.image = null;
+            }
+            const id = try ctx.resources.createImage(ctx, "vector: picture", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = size[0], .height = size[1] }, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+            const img = ctx.resources.get(.image, id);
+            p.image = id;
+            p.storage = try heap.image(ctx, .storage, img.handle, img.format);
+            p.sampled = try heap.image(ctx, .sampled, img.handle, img.format);
+            img.initBarrier(cmd, gpu.Scope.compute_write);
+            p.size = size;
+        } else gpu.barrier(cmd, gpu.Scope.fragment_sample, gpu.Scope.compute_write); // last frame's sampling first
+        if (p.doc.frames() > 0) try p.doc.setFrame(frame);
+        var s = try p.doc.scene(p.gpa);
+        defer s.deinit();
+        try r.record(ctx, rec, cmd, &s, p.storage.?, size, Renderer.fit(p.doc.size(), size), tint);
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.fragment_sample);
+        p.frame = frame;
+        p.tint = tint;
     }
 };
 
@@ -371,7 +443,7 @@ fn expectMatchesReference(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32)
     const cmd = try rec.begin(ctx);
     img.initBarrier(cmd, gpu.Scope.compute_write);
     heap.bind(cmd);
-    try r.record(ctx, &rec, cmd, &s, slot, .{ n, n }, Renderer.fit(d.size(), .{ n, n }));
+    try r.record(ctx, &rec, cmd, &s, slot, .{ n, n }, Renderer.fit(d.size(), .{ n, n }), null);
     try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
     var half: [n * n * 4]f16 = undefined;
     try img.readback(ctx, std.mem.sliceAsBytes(&half));
@@ -432,12 +504,6 @@ fn expectMatchesReference(d: Doc, bytes: []const u8, kind: Doc.Kind, frame: f32)
     try std.testing.expectEqual(@as(usize, 0), big);
 }
 
-test "GPU render matches ThorVG's CPU reference (SVG)" {
-    const bytes = @embedFile("test_shapes_svg");
-    const d = try Doc.load(bytes, .svg);
-    defer d.deinit();
-    try expectMatchesReference(d, bytes, .svg, 0);
-}
 
 test "Lottie: frames, animation moves the shape, each frame matches the reference" {
     const bytes = @embedFile("test_slide_lottie");
@@ -454,4 +520,21 @@ test "Lottie: frames, animation moves the shape, each frame matches the referenc
         xs[i] = s.shapes.items[0].m[4]; // the layer's x translation
     }
     try std.testing.expect(xs[1] - xs[0] > 30); // slid right
+}
+
+test "Lottie spinner (trim path, round-capped stroke) matches the reference" {
+    const bytes = @embedFile("test_spinner_lottie");
+    const d = try Doc.load(bytes, .lottie);
+    defer d.deinit();
+    for ([_]f32{ 0, 20 }) |f| {
+        try d.setFrame(f);
+        try expectMatchesReference(d, bytes, .lottie, f);
+    }
+}
+
+test "GPU render matches ThorVG's CPU reference (SVG)" {
+    const bytes = @embedFile("test_shapes_svg");
+    const d = try Doc.load(bytes, .svg);
+    defer d.deinit();
+    try expectMatchesReference(d, bytes, .svg, 0);
 }

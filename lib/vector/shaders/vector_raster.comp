@@ -35,6 +35,54 @@ float distSeg(vec2 q, vec2 a, vec2 b) {
     return length(q - (a + t * ab));
 }
 
+bool trimmed(Shape s) { return s.trim_begin > 0.0001 || s.trim_end < 0.9999; }
+
+// Distance to the stroke's kept part [b, e) of a run of length `total` whose segment
+// k spans [at, at+len): the sub-segment inside, if any. Wrapping trims (b > e) keep
+// [b, total) and [0, e).
+float keptDistance(vec2 q, vec2 a, vec2 b2, float at, float len, float b, float e) {
+    float d = 1e30;
+    for (int part = 0; part < 2; part++) {
+        float lo = part == 0 ? b : 0.0, hi = part == 0 ? (e >= b ? e : 1e30) : (e < b ? e : -1.0);
+        float t0 = clamp((lo - at) / max(len, 1e-6), 0.0, 1.0), t1 = clamp((hi - at) / max(len, 1e-6), 0.0, 1.0);
+        if (t1 > t0) d = min(d, distSeg(q, mix(a, b2, t0), mix(a, b2, t1)));
+    }
+    return d;
+}
+
+// Trimmed stroke distance: arc length per subpath (a gap between segments starts a
+// new one) or over the whole path, then only the kept range is stroked.
+float trimmedDistance(Shape s, vec2 q) {
+    const uint max_runs = 16u;
+    float totals[max_runs];
+    uint runs = 0u;
+    float total = 0.0;
+    vec2 prev_end = vec2(1e30);
+    for (uint k = 0; k < s.stroke_segs; k++) {
+        vec4 sg = p.segs.s[s.seg_start + k];
+        bool brk = s.trim_each != 0u && distance(sg.xy, prev_end) > 1e-3;
+        if (k == 0u || brk) { if (k != 0u && runs < max_runs) totals[runs - 1u] = total; if (runs < max_runs) runs++; total = 0.0; }
+        total += length(sg.zw - sg.xy);
+        prev_end = sg.zw;
+    }
+    if (runs > 0u) totals[min(runs, max_runs) - 1u] = total;
+    float d = 1e30;
+    uint run = 0u;
+    float at = 0.0;
+    prev_end = vec2(1e30);
+    for (uint k = 0; k < s.stroke_segs; k++) {
+        vec4 sg = p.segs.s[s.seg_start + k];
+        bool brk = s.trim_each != 0u && distance(sg.xy, prev_end) > 1e-3;
+        if (k != 0u && brk) { run++; at = 0.0; }
+        float tot = totals[min(run, max_runs - 1u)];
+        float len = length(sg.zw - sg.xy);
+        d = min(d, keptDistance(q, sg.xy, sg.zw, at, len, s.trim_begin * tot, s.trim_end * tot));
+        at += len;
+        prev_end = sg.zw;
+    }
+    return d;
+}
+
 vec3 srgbDecode(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 
 float spreadT(float t, uint spread) {
@@ -46,7 +94,7 @@ float spreadT(float t, uint spread) {
 // Paint at shape-space point `q` (straight sRGB).
 vec4 paint(uint idx, vec2 q) {
     Paint pt = p.paints.p[idx];
-    if (pt.kind == 1u) return pt.color;
+    if (pt.kind == 1u) return p.tint.a > 0.0 ? vec4(p.tint.rgb, p.tint.a * pt.color.a) : pt.color;
     // Shape space → gradient space (inverse of the gradient's affine).
     float det = pt.m0.x * pt.m1.y - pt.m1.x * pt.m0.y;
     float id = abs(det) > 1e-12 ? 1.0 / det : 0.0;
@@ -100,9 +148,13 @@ void main() {
         }
         if (s.stroke_paint != none && o.stroke_half > 0.0) {
             float d = 1e30;
-            for (uint k = 0; k < s.stroke_segs; k++) {
-                vec4 sg = p.segs.s[s.seg_start + k];
-                d = min(d, distSeg(c, sg.xy, sg.zw));
+            if (trimmed(s)) {
+                d = trimmedDistance(s, c);
+            } else {
+                for (uint k = 0; k < s.stroke_segs; k++) {
+                    vec4 sg = p.segs.s[s.seg_start + k];
+                    d = min(d, distSeg(c, sg.xy, sg.zw));
+                }
             }
             float cov = clamp(o.stroke_half - d + 0.5, 0.0, 1.0);
             if (cov > 0.0) acc = over(acc, paint(s.stroke_paint, q), cov * s.opacity);

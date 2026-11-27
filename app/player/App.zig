@@ -19,6 +19,7 @@ const fonts = @import("test_fonts");
 const icons = @import("icons");
 const Ui = @import("Ui.zig");
 const lui = @import("ui");
+const vector = @import("vector");
 const Debug = @import("Debug.zig");
 const Resume = @import("Resume.zig");
 const log = std.log.scoped(.play);
@@ -110,6 +111,9 @@ menu: ?Menu = null,
 toast: struct { buf: [96]u8 = undefined, len: usize = 0, until: i64 = 0 } = .{},
 ui: lui.Ui,
 ui_state: Ui.State = .{},
+/// Vector graphics: the renderer and the pictures the interface shows.
+vectors: vector.Renderer,
+spinner: vector.Picture,
 quit: bool = false,
 
 // layout (owned; freed after the layers)
@@ -139,6 +143,8 @@ pub fn init(a: *App, rt: *rtm.Runtime, o: Options) !void {
         .osd = undefined,
         .resume_store = try Resume.load(gpa, o.io, o.env),
         .ui = lui.Ui.init(gpa, lui.Theme.dark(fonts.inter_regular, icons.font)),
+        .vectors = try vector.Renderer.init(&dev.ctx),
+        .spinner = try vector.Picture.init(gpa, @embedFile("assets/spinner.json"), .lottie),
         .atlas = try text.Atlas.init(gpa),
         .quads = try gpu.Quads.init(&dev.ctx, &dev.heap),
         .sub_file = o.subtitles,
@@ -173,6 +179,8 @@ pub fn deinit(a: *App) void {
     a.quads.deinit();
     a.atlas.deinit();
     a.ui.deinit();
+    a.spinner.deinit(&a.dev.ctx, &a.dev.heap);
+    a.vectors.deinit(&a.dev.ctx);
     for (a.playlist.items) |p| gpa.free(p);
     a.playlist.deinit(gpa);
 }

@@ -76,7 +76,7 @@ const libs = [_]Lib{
     // Vector graphics: SVG/Lottie documents (ThorVG's model) rendered by our GPU
     // path rasterizer.
     .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_flatten.comp", "vector_raster.comp" } },
-    .{ .name = "ui", .deps = &.{ "gpu", "text", "geom" } },
+    .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{"mix.comp"} },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },
@@ -227,6 +227,7 @@ pub fn build(b: *std.Build) void {
         m.addImport("test_media", test_media);
         m.addAnonymousImport("test_shapes_svg", .{ .root_source_file = b.path("tests/vector/shapes.svg") });
         m.addAnonymousImport("test_slide_lottie", .{ .root_source_file = b.path("tests/vector/slide.json") });
+        m.addAnonymousImport("test_spinner_lottie", .{ .root_source_file = b.path("app/player/assets/spinner.json") });
         const t = b.addTest(.{ .name = l.name, .root_module = m });
         // Suites that open windows (compositor) or play audio run only on request.
         const gui = comptime for ([_][]const u8{ "wl", "present", "audio", "runtime" }) |g| {
@@ -242,7 +243,7 @@ pub fn build(b: *std.Build) void {
     const Exe = struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8, deps: []const []const u8 };
     const exes = [_]Exe{
         .{ .name = "nurnami", .path = "app/main.zig", .step = "run", .desc = "Run the runtime", .deps = &.{"runtime"} },
-        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui" } },
+        .{ .name = "nurnami-play", .path = "app/player/main.zig", .step = "play", .desc = "Video player: zig build play -- <file>", .deps = &.{ "runtime", "ui", "vector" } },
         .{ .name = "nurnami-wall", .path = "app/wall.zig", .step = "wall", .desc = "One stream on many outputs + many streams: zig build wall -- <file>", .deps = &.{"runtime"} },
         .{ .name = "nurnami-harness", .path = "tools/harness/main.zig", .step = "harness", .desc = "Headless test harness (no Wayland)", .deps = &.{ "gpu", "media", "scene", "text", "sys" } },
         .{ .name = "nurnami-ctl", .path = "tools/ctl/main.zig", .step = "ctl", .desc = "Dev tooling built on the runtime libs", .deps = &.{ "gpu", "media", "wl", "formats", "sys" } },
@@ -307,16 +308,33 @@ fn waylandProtocols(b: *std.Build, m: *std.Build.Module, xmls: []const []const u
     return wf.getDirectory();
 }
 
+/// Every .glsl include in `dir` (relative to the build root).
+fn glslIncludes(b: *std.Build, dir: []const u8) []const []const u8 {
+    const io = b.graph.io;
+    const full = b.root.join(b.allocator, dir) catch @panic("oom");
+    var d = full.root_dir.handle.openDir(io, full.sub_path, .{ .iterate = true }) catch |e| std.debug.panic("shaders: open {s}: {t}", .{ dir, e });
+    defer d.close(io);
+    var it = d.iterate();
+    var list: std.ArrayList([]const u8) = .empty;
+    while (it.next(io) catch |e| std.debug.panic("shaders: {s}: {t}", .{ dir, e })) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".glsl")) list.append(b.allocator, b.pathJoin(&.{ dir, entry.name })) catch @panic("oom");
+    }
+    return list.items;
+}
+
 /// glslc each shader, then generate a module embedding the SPIR-V with 4-byte alignment.
 pub fn shaderModule(b: *std.Build, dir: []const u8, files: []const []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     const wf = b.addWriteFiles();
     var src: std.ArrayList(u8) = .empty;
     for (files) |f| {
         const cmd = b.addSystemCommand(&.{ "glslc", "--target-env=vulkan1.4", "-Werror" });
-        // Shared GLSL (color math) for every shader; tracked so edits rebuild.
+        // Shared GLSL for every shader (lib/gpu/shaders), plus the includes next to
+        // the shader. Every .glsl in both is a tracked input: a header change must
+        // recompile every shader that may include it (a stale struct layout in one
+        // pass reads garbage — that hung the GPU once).
         cmd.addPrefixedDirectoryArg("-I", b.path("lib/gpu/shaders"));
-        cmd.addFileInput(b.path("lib/gpu/shaders/color.glsl"));
-        cmd.addFileInput(b.path("lib/gpu/shaders/sdf.glsl"));
+        for (glslIncludes(b, "lib/gpu/shaders")) |inc| cmd.addFileInput(b.path(inc));
+        if (!std.mem.eql(u8, dir, "lib/gpu/shaders")) for (glslIncludes(b, dir)) |inc| cmd.addFileInput(b.path(inc));
         cmd.addArg(if (optimize == .debug) "-g" else "-O");
         cmd.addArg("-o");
         const spv_name = b.fmt("{s}.spv", .{f});

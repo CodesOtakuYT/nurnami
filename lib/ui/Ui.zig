@@ -28,6 +28,7 @@ const std = @import("std");
 const gpu = @import("gpu");
 const txt = @import("text");
 const geom = @import("geom");
+const vec = @import("vector");
 pub const Modifier = @import("Modifier.zig");
 pub const Theme = @import("Theme.zig");
 
@@ -71,7 +72,7 @@ pub const Input = union(enum) {
     key: Key,
 };
 
-const Kind = enum { box, row, column, text, icon, spacer, canvas };
+const Kind = enum { box, row, column, text, icon, spacer, canvas, picture };
 
 pub const TextStyle = struct {
     /// Logical size; null = the theme's body size.
@@ -115,6 +116,8 @@ const Node = struct {
     style: TextStyle = .{},
     icon: u21 = 0,
     canvas: ?Canvas = null,
+    /// A vector picture drawn here (rendered to its own image before drawing).
+    picture: ?struct { pic: *vec.Picture, frame: f32, tint: ?[4]f32 } = null,
     /// Scroll container: its remembered state (content offset, sizes).
     scroll: ?*ScrollState = null,
     // results
@@ -616,6 +619,61 @@ pub fn frameAllocator(u: *Ui) std.mem.Allocator {
     return u.arena.allocator();
 }
 
+pub const VectorOptions = struct {
+    /// Solid paints take this color (single-color icons drawn in currentColor).
+    tint: ?[4]f32 = null,
+};
+
+/// An SVG (or a still Lottie frame) — size it with the modifier (wrap = the
+/// document's own size). One Picture per place it's shown (it caches one size).
+pub fn vector(u: *Ui, m: Modifier, pic: *vec.Picture, o: VectorOptions) Interaction {
+    return u.addPicture(m, pic, 0, o.tint);
+}
+
+pub const LottieOptions = struct {
+    playing: bool = true,
+    loop: bool = true,
+    speed: f32 = 1,
+    tint: ?[4]f32 = null,
+};
+
+/// A Lottie animation playing from when it was first composed (time remembered at
+/// this element); keeps frames coming while it plays.
+pub fn lottie(u: *Ui, m: Modifier, pic: *vec.Picture, o: LottieOptions) Interaction {
+    const State = struct { t: f32 = 0, last: i64 = 0 };
+    const st = u.remember(State, .{ .last = u.now });
+    if (o.playing) {
+        st.t += @as(f32, @floatFromInt(u.now - st.last)) / std.time.ns_per_s * o.speed;
+        u.animating = true;
+    }
+    st.last = u.now;
+    const frames = pic.doc.frames();
+    const dur = pic.doc.duration();
+    var frame: f32 = if (dur > 0) st.t / dur * frames else 0;
+    frame = if (o.loop) @mod(frame, @max(1, frames)) else @min(frame, @max(0, frames - 1));
+    return u.addPicture(m, pic, @floor(frame), o.tint);
+}
+
+fn addPicture(u: *Ui, m: Modifier, pic: *vec.Picture, frame: f32, tint: ?[4]f32) Interaction {
+    var mm = m;
+    const ds = pic.doc.size();
+    if (mm.size_w == .wrap) mm.size_w = .{ .fixed = ds[0] };
+    if (mm.size_h == .wrap) mm.size_h = .{ .fixed = ds[1] };
+    const i = u.add(.picture, mm);
+    u.nodes.items[i].picture = .{ .pic = pic, .frame = frame, .tint = tint };
+    return if (m.interactive) u.interactionOf(u.nodes.items[i].id) else .{};
+}
+
+/// After `end`, before drawing: render every picture this frame shows at its laid
+/// out pixel size (outside a render pass; the heap bound on `cmd`).
+pub fn renderPictures(u: *Ui, r: *const vec.Renderer, ctx: *const gpu.Context, heap: *gpu.Heap, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy) void {
+    for (u.nodes.items) |n| if (n.picture) |pc| {
+        const w: u32 = @intFromFloat(@max(1, @round(n.rect.w * u.scale)));
+        const h: u32 = @intFromFloat(@max(1, @round(n.rect.h * u.scale)));
+        pc.pic.update(r, ctx, heap, rec, cmd, .{ w, h }, pc.frame, pc.tint) catch |e| std.log.scoped(.ui).err("vector render: {t}", .{e});
+    };
+}
+
 /// Identity of the element being composed right now (the innermost open scope).
 fn scopeNode(u: *Ui) *Node {
     return &u.nodes.items[u.stack.items[u.stack.items.len - 1]];
@@ -718,7 +776,7 @@ fn measure(u: *Ui, i: u32, c: Constraints) [2]f32 {
 fn measureContent(u: *Ui, i: u32, c: Constraints) [2]f32 {
     const n = &u.nodes.items[i];
     switch (n.kind) {
-        .spacer, .canvas => return .{ 0, 0 },
+        .spacer, .canvas, .picture => return .{ 0, 0 },
         .icon => {
             const s = n.style.size.?;
             n.font = u.font(.icon, s);
@@ -999,6 +1057,15 @@ fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
             txt.draw.run(p.quads, p.atlas, f, run, @round(x * u.scale), @round(y * u.scale + f.ascent()), p.fade(n.style.color orelse u.theme.colors.on_surface)) catch {};
         },
         .canvas => if (n.canvas) |c| c.draw(c.ctx, p, inner),
+        .picture => if (n.picture) |pc| if (pc.pic.sampled) |slot| {
+            p.quads.add(.{
+                .rect = .{ inner.x * u.scale, inner.y * u.scale, inner.w * u.scale, inner.h * u.scale },
+                .color = .{ p.alpha, p.alpha, p.alpha, p.alpha },
+                .texture = slot.slot(),
+                .sampler = p.quads.heap.linear,
+                .mode = .image,
+            }) catch {};
+        },
         else => {},
     }
     const prev = if (n.m.clip) p.quads.pushClip(r.scale(u.scale), @min(n.m.radius, @min(r.w, r.h) / 2) * u.scale) else null;

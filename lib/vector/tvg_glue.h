@@ -45,6 +45,10 @@ typedef struct {
     const float* dash;
     uint32_t n_dash;
     float dash_offset;
+    // Trim (Lottie trim paths): the stroked part, as fractions of the length; per
+    // subpath when `trim_each`, else over the whole path. 0..1 = untrimmed.
+    float trim_begin, trim_end;
+    uint8_t trim_each;
     // Path: commands 0 close, 1 move (1 pt), 2 line (1 pt), 3 cubic (3 pts).
     const uint8_t* cmds;
     uint32_t n_cmds;

@@ -14,6 +14,8 @@ struct Shape {
     float stroke_width;                   // shape units
     float opacity;
     uint stroke_segs;                     // leading segments the stroke follows
+    float trim_begin; float trim_end;     // stroked fraction of the length
+    uint trim_each;                       // per subpath (else over the whole path)
 };
 struct ShapeOut {
     vec4 bbox;                       // pixels: x0 y0 x1 y1
@@ -43,6 +45,7 @@ layout(push_constant, scalar) uniform Push {
     uint n_shapes; uint n_curves;
     vec2 view_scale; vec2 view_offset;   // document → pixels
     uint target; uvec2 size;
+    vec4 tint;                           // a > 0: solid paints take this color (icons)
 } p;
 
 vec2 apply(vec2 m0, vec2 m1, vec2 m2, vec2 v) { return m0 * v.x + m1 * v.y + m2; }

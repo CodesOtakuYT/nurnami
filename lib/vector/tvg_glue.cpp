@@ -2,6 +2,8 @@
 // parent/child access, which world transforms and opacity need).
 #include "tvg_glue.h"
 #include <thorvg.h>
+// Trims aren't in the public API's getters; read them from the shape's internals.
+#include "tvgShape.h"
 #include <string.h>
 
 using namespace tvg;
@@ -132,6 +134,7 @@ static bool visit(const Paint* p, void* data) {
     out.join = (uint8_t)s->strokeJoin();
     out.miter_limit = s->strokeMiterlimit();
     out.n_dash = s->strokeDash(&out.dash, &out.dash_offset);
+    out.trim_each = to<ShapeImpl>(const_cast<Shape*>(s))->trimpath(&out.trim_begin, &out.trim_end) ? 1 : 0;
     const PathCommand* cmds = nullptr;
     const Point* pts = nullptr;
     s->path(&cmds, &out.n_cmds, &pts, &out.n_pts);

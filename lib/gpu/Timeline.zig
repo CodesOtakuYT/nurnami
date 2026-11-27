@@ -26,12 +26,21 @@ pub fn completed(self: *const Timeline, ctx: *const Context) !u64 {
     return ctx.device.getSemaphoreCounterValue(self.semaphore);
 }
 
+/// A GPU wait longer than this is a hang (a runaway shader, a lost device), never
+/// legitimate work: fail loudly instead of sleeping forever.
+pub const hang_ns: u64 = 10 * std.time.ns_per_s;
+
 pub fn wait(self: *const Timeline, ctx: *const Context, value: u64) !void {
-    _ = try ctx.device.waitSemaphores(&.{
+    const r = try ctx.device.waitSemaphores(&.{
         .semaphore_count = 1,
         .p_semaphores = @ptrCast(&self.semaphore),
         .p_values = @ptrCast(&value),
-    }, std.math.maxInt(u64));
+    }, hang_ns);
+    if (r == .timeout) {
+        const reached = ctx.device.getSemaphoreCounterValue(self.semaphore) catch 0;
+        std.log.scoped(.gpu).err("GPU hang: waited {d} s for timeline value {d} (reached {d})", .{ hang_ns / std.time.ns_per_s, value, reached });
+        return error.GpuHang;
+    }
 }
 
 const std = @import("std");
