@@ -17,6 +17,8 @@ pub const Frames = @import("Frames.zig");
 pub const Encoder = @import("Encoder.zig");
 pub const transcode = @import("transcode.zig").transcode;
 pub const TranscodeOptions = @import("transcode.zig").Options;
+pub const smart_render = @import("smart_render.zig");
+pub const nal = @import("nal.zig");
 
 const std = @import("std");
 /// This library's embedded shaders (tools enumerate them).
@@ -306,4 +308,110 @@ test "transcode on the GPU: H.264 → HEVC, every frame, decodable" {
         keys += 1;
     };
     try std.testing.expectEqual(@as(u32, 4), keys);
+}
+
+test "smart render: only the GOP with drawings is re-encoded; the rest is copied byte for byte" {
+    const gpa = std.testing.allocator;
+    const container = @import("container");
+    const sr = @import("smart_render.zig");
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    var dev = try Device.init(&single.ctx);
+    defer dev.deinit();
+    var heap = try gpu.Heap.init(&single.ctx, gpa);
+    defer heap.deinit(&single.ctx, gpa);
+    const src = @import("test_media").h264_gops; // 30 frames at 30 fps, keyframe every 10
+    // "Drawn" on frames 12–14 (0.40 … 0.47 s): inside the second GOP.
+    const Ov = struct {
+        records: u32 = 0,
+        fn drawnIn(ctx: *anyopaque, t0: i64, t1: i64) bool {
+            _ = ctx;
+            return t1 >= 390 * std.time.ns_per_ms and t0 <= 470 * std.time.ns_per_ms;
+        }
+        fn record(ctx: *anyopaque, rec: *gpu.Recorder, cmd: gpu.vk.CommandBufferProxy, target: gpu.Heap.Index, size: [2]u32, pts_ns: i64) anyerror!void {
+            _ = .{ rec, cmd, target, size, pts_ns };
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.records += 1;
+        }
+    };
+    var ov: Ov = .{};
+    var buf: [128]u8 = undefined;
+    const out = try std.fmt.bufPrintSentinel(&buf, "/tmp/nurnami-smart-render-test-{d}.mkv", .{std.os.linux.getpid()}, 0);
+    defer if (std.c.getenv("NURNAMI_KEEP") == null) {
+        _ = std.os.linux.unlink(out.ptr);
+    };
+    const st = try sr.smartRender(gpa, &dev, &heap, src, out, .{ .overlay = .{ .ctx = &ov, .drawnIn = Ov.drawnIn, .record = Ov.record } });
+    try std.testing.expectEqual(@as(u32, 3), st.gops);
+    try std.testing.expectEqual(@as(u32, 1), st.reencoded_gops);
+    try std.testing.expectEqual(@as(u64, 10), st.frames_encoded);
+    try std.testing.expectEqual(@as(u32, 3), ov.records); // frames 12, 13, 14
+
+    // Every video packet in order (pts, keyframe, bytes hash) of a file.
+    const Pkt = struct { pts: i64, key: bool, hash: u64 };
+    const Read = struct {
+        fn all(g: std.mem.Allocator, path: []const u8) ![]Pkt {
+            const dm = try container.Demux.open(g, path);
+            defer dm.close();
+            const v = dm.best(.video).?;
+            const pk: *c.AVPacket = c.av_packet_alloc().?;
+            defer {
+                var x: [*c]c.AVPacket = pk;
+                c.av_packet_free(&x);
+            }
+            var list: std.ArrayList(Pkt) = .empty;
+            while (try dm.read(pk)) {
+                defer c.av_packet_unref(pk);
+                if (pk.stream_index != v) continue;
+                const data: []const u8 = pk.data[0..@intCast(pk.size)];
+                try list.append(g, .{ .pts = c.av_rescale_q(pk.pts, dm.fmt.streams[v].*.time_base, container.Demux.ns_base), .key = pk.flags & c.AV_PKT_FLAG_KEY != 0, .hash = std.hash.Wyhash.hash(0, data) });
+            }
+            return list.toOwnedSlice(g);
+        }
+    };
+    const a = try Read.all(gpa, src);
+    defer gpa.free(a);
+    const b = try Read.all(gpa, out);
+    defer gpa.free(b);
+    try std.testing.expectEqual(a.len, b.len);
+    // GOP 1 identical; GOP 2 new, IDR first; GOP 3 identical after the source's
+    // parameter sets put back in front of its keyframe.
+    // (GOP 2 has no B-frames now: its packets come in display order, so its
+    // timestamps match the source's as a set.)
+    var ga: [10]i64 = undefined;
+    var gb: [10]i64 = undefined;
+    for (a, b, 0..) |pa, pb, i| {
+        if (i >= 10 and i < 20) {
+            ga[i - 10] = pa.pts;
+            gb[i - 10] = pb.pts;
+            if (i == 10) try std.testing.expect(pb.key);
+            continue;
+        }
+        try std.testing.expectEqual(pa.pts, pb.pts);
+        if (i == 20) try std.testing.expect(pb.key) else try std.testing.expectEqual(pa.hash, pb.hash);
+    }
+    std.mem.sort(i64, &ga, {}, std.sort.asc(i64));
+    std.mem.sort(i64, &gb, {}, std.sort.asc(i64));
+    try std.testing.expectEqualSlices(i64, &ga, &gb);
+    // And it decodes, every frame, without a single decoder error (a bad splice
+    // still yields frames: FFmpeg conceals — its error log is the evidence).
+    const Log = struct {
+        var errors: u32 = 0;
+        // va_list is passed as a pointer on x86-64 SysV.
+        fn cb(_: ?*anyopaque, level: c_int, _: [*c]const u8, _: ?*anyopaque) callconv(.c) void {
+            if (level <= c.AV_LOG_ERROR) errors += 1;
+        }
+    };
+    Log.errors = 0;
+    c.av_log_set_callback(@ptrCast(&Log.cb));
+    defer c.av_log_set_callback(c.av_log_default_callback);
+    const d = try Decoder.open(gpa, &dev, out);
+    defer d.close();
+    var n: u32 = 0;
+    while (try d.next()) |f| {
+        d.release(f);
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 30), n);
+    try std.testing.expectEqual(@as(u32, 0), Log.errors);
 }

@@ -56,6 +56,12 @@ pub const Options = struct {
     signal: Signal = .{},
     /// RGB input (`encodeImage`): converted by the device's ColorConvert.
     rgb: ?Rgb = null,
+    /// B-frames (null: the encoder's default). Spliced segments use 0: dts = pts.
+    b_frames: ?u32 = null,
+    /// Tag the stream with these color properties (space, range, primaries,
+    /// transfer) instead of `signal`'s — segments spliced into a source stream
+    /// keep its tags.
+    tags_from: ?*const c.AVCodecParameters = null,
 };
 
 gpa: std.mem.Allocator,
@@ -112,6 +118,13 @@ pub fn open(gpa: std.mem.Allocator, device: *Device, o: Options) !*Encoder {
         .pq => c.AVCOL_TRC_SMPTE2084,
         .hlg => c.AVCOL_TRC_ARIB_STD_B67,
     };
+    if (o.tags_from) |t| {
+        codec.*.colorspace = t.color_space;
+        codec.*.color_range = t.color_range;
+        codec.*.color_primaries = t.color_primaries;
+        codec.*.color_trc = t.color_trc;
+    }
+    if (o.b_frames) |n| codec.*.max_b_frames = @intCast(n);
     if (o.qp) |qp| {
         _ = c.av_opt_set_int(codec.*.priv_data, "qp", qp, 0);
         _ = c.av_opt_set(codec.*.priv_data, "rc_mode", "cqp", 0);
@@ -308,4 +321,33 @@ fn copy(self: *Encoder, src: Decoder.Frame, dst_av: *c.AVFrame) !void {
 
 fn plane(aspect: vk.ImageAspectFlags) vk.ImageSubresourceLayers {
     return .{ .aspect_mask = aspect, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
+}
+
+/// The signal a stream carries, from its codec parameters (unspecified → BT.709 SDR).
+pub fn signalOf(p: *const c.AVCodecParameters) Encoder.Signal {
+    const desc = c.av_pix_fmt_desc_get(p.format);
+    return .{
+        .yuv = .{
+            .matrix = switch (p.color_space) {
+                c.AVCOL_SPC_BT2020_NCL, c.AVCOL_SPC_BT2020_CL => .bt2020,
+                c.AVCOL_SPC_SMPTE170M, c.AVCOL_SPC_BT470BG => .bt601,
+                else => .bt709,
+            },
+            .range = if (p.color_range == c.AVCOL_RANGE_JPEG) .full else .limited,
+            .depth = if (desc != null and desc.*.comp[0].depth > 8) 10 else 8,
+        },
+        .transfer = switch (p.color_trc) {
+            c.AVCOL_TRC_SMPTE2084 => .pq,
+            c.AVCOL_TRC_ARIB_STD_B67 => .hlg,
+            c.AVCOL_TRC_LINEAR => .linear,
+            else => .gamma22,
+        },
+        .primaries = switch (p.color_primaries) {
+            c.AVCOL_PRI_BT2020 => .bt2020,
+            c.AVCOL_PRI_SMPTE432 => .display_p3,
+            c.AVCOL_PRI_BT470BG => .bt601_625,
+            c.AVCOL_PRI_SMPTE170M => .bt601_525,
+            else => .bt709,
+        },
+    };
 }

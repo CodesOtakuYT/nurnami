@@ -141,6 +141,8 @@ pub fn build(b: *std.Build) void {
         const Clip = struct { name: []const u8, args: []const []const u8 };
         const clips = [_]Clip{
             .{ .name = "h264", .args = &.{ "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-bf", "2" } },
+            // Several GOPs (keyframe every 10, closed) with B-frames: smart rendering.
+            .{ .name = "h264_gops", .args = &.{ "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-bf", "2", "-g", "10", "-keyint_min", "10", "-sc_threshold", "0" } },
             .{ .name = "hevc", .args = &.{ "-c:v", "libx265", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-x265-params", "log-level=none" } },
             .{ .name = "hevc10", .args = &.{ "-c:v", "libx265", "-preset", "veryfast", "-pix_fmt", "yuv420p10le", "-x265-params", "log-level=none" } },
             .{ .name = "av1", .args = &.{ "-c:v", "libsvtav1", "-preset", "10", "-pix_fmt", "yuv420p", "-svtav1-params", "lp=1" } },

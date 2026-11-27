@@ -183,7 +183,15 @@ pub fn ycbcr(self: *Heap, ctx: *const Context, img: vk.Image, conv: *const Ycbcr
 fn view(self: *Heap, ctx: *const Context, kind: Kind, img: vk.Image, format: vk.Format, aspect: vk.ImageAspectFlags) !Index {
     const idx = self.take(1);
     const i = idx.slot();
+    // A descriptor's view is used only as that descriptor: its usage says so, not
+    // the image's (an encoder frame is also VIDEO_ENCODE_SRC, which its R8/RG8
+    // plane views don't support).
+    const usage: vk.ImageViewUsageCreateInfo = .{ .usage = switch (kind) {
+        .storage => .{ .storage = true },
+        .sampled => .{ .sampled = true },
+    } };
     const info_view: vk.ImageViewCreateInfo = .{
+        .p_next = &usage,
         .image = img,
         .view_type = .@"2d",
         .format = format,

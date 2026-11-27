@@ -184,6 +184,30 @@ pub fn next(self: *Decoder) !?Frame {
     }
 }
 
+// ── packet-level use (the caller owns the demuxing: smart rendering) ──
+
+/// Decode `pkt` (null: end of this run — drain). Pair with `receive`.
+pub fn send(self: *Decoder, pkt: ?*const c.AVPacket) !void {
+    const s = c.avcodec_send_packet(self.codec, pkt);
+    if (s < 0 and s != c.AVERROR_EOF) return averr("avcodec_send_packet", s);
+}
+
+/// A decoded frame if one is ready (null: send more, or drained). Release it.
+pub fn receive(self: *Decoder) !?Frame {
+    const frame = c.av_frame_alloc() orelse return error.OutOfMemory;
+    const r = c.avcodec_receive_frame(self.codec, frame);
+    if (r == 0) return self.wrap(frame);
+    var f: [*c]c.AVFrame = frame;
+    c.av_frame_free(&f);
+    if (r == c.AVERROR(c.EAGAIN) or r == c.AVERROR_EOF) return null;
+    return averr("avcodec_receive_frame", r);
+}
+
+/// Forget decoder state (after a drain, before decoding from another keyframe).
+pub fn reset(self: *Decoder) void {
+    c.avcodec_flush_buffers(self.codec);
+}
+
 fn feed(self: *Decoder) !void {
     while (true) {
         if (!try self.demux.read(self.packet)) {
