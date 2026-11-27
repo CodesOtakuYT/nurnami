@@ -384,8 +384,11 @@ fn drawToolbar(u: *Ui, a: *App) void {
     }
     if (w.iconButton(u, icons.crosshair, .{ .size = 34, .icon_size = 18, .tint = if (a.draw.track) u.theme.colors.primary else null, .tooltip = if (a.draw.track) "Tracking: on — strokes follow motion (T)" else "Tracking: off (T)" }).clicked) a.act(.toggle_track);
     if (a.trackers.items.len > 0) {
+        // Seconds tracked by the newest job.
         _ = u.icon(.{}, icons.@"scan-search", 18, u.theme.colors.primary);
-        u.animating = true; // finished jobs are picked up per frame
+        const j = a.trackers.items[a.trackers.items.len - 1];
+        u.textf(.{}, .{ .face = .label, .color = u.theme.colors.on_surface_dim }, "{d:.1} s", .{@as(f64, @floatFromInt(j.progressNs())) / 1e9});
+        u.animating = true; // progress and finished jobs are picked up per frame
     }
     if (w.iconButton(u, icons.undo, .{ .size = 34, .icon_size = 18, .tooltip = "Undo (Z)" }).clicked) a.act(.undo_drawing);
     if (w.iconButton(u, icons.redo, .{ .size = 34, .icon_size = 18, .tooltip = "Redo (Y)" }).clicked) a.act(.redo_drawing);

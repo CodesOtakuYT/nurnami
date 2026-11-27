@@ -78,7 +78,7 @@ const libs = [_]Lib{
     .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_bin.comp", "vector_flatten.comp", "vector_measure.comp", "vector_stroke.comp", "vector_raster.comp" } },
     .{ .name = "ui", .deps = &.{ "gpu", "text", "geom", "vector" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{ "mix.comp", "luma.comp", "splat.comp", "resolve.comp", "metric.comp" } },
-    .{ .name = "annotate", .deps = &.{ "gpu", "media", "vector" }, .c_from = "container" },
+    .{ .name = "annotate", .deps = &.{ "sys", "gpu", "media", "vector" }, .c_from = "container" },
     .{ .name = "ml", .deps = &.{"gpu"} },
     .{ .name = "fft", .deps = &.{"gpu"}, .shaders = &.{ "fft.comp", "fft_load.comp", "fft_spectrum.comp" } },
     .{ .name = "present", .deps = &.{ "sys", "gpu", "wl", "formats" } },

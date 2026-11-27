@@ -16,6 +16,8 @@ const root = @import("root.zig");
 pub const Options = struct {
     /// Track at most this long (ns).
     max_ns: i64 = 30 * std.time.ns_per_s,
+    /// Flow estimation width (object motion: coarser than interpolation needs).
+    max_width: u32 = 960,
 };
 
 gpa: std.mem.Allocator,
@@ -32,6 +34,12 @@ thread: std.Thread = undefined,
 tracked_ns: std.atomic.Value(i64) = .init(0),
 finished: std.atomic.Value(bool) = .init(false),
 stop: std.atomic.Value(bool) = .init(false),
+/// The track so far (frames and positions), published as it grows: `partial`.
+lock: @import("sys").SpinLock = .{},
+frames: std.ArrayList(i64) = .empty,
+at: std.ArrayList([2]f32) = .empty,
+/// Frames tracked (`frames.items.len`, readable without the lock).
+count: std.atomic.Value(usize) = .init(0),
 result: anyerror!root.Track = error.NotFinished,
 
 /// Track `stroke` (copied) in the video at `path`.
@@ -57,10 +65,28 @@ pub fn done(j: *const Tracker) bool {
 
 pub const Result = struct { id: u64, track: anyerror!root.Track };
 
+/// A copy of the track so far (null until two frames are in): the stroke can
+/// follow while tracking goes on.
+pub fn partial(j: *Tracker, gpa: std.mem.Allocator) !?root.Track {
+    j.lock.lock();
+    defer j.lock.unlock();
+    if (j.frames.items.len < 2) return null;
+    const frames = try gpa.dupe(i64, j.frames.items);
+    errdefer gpa.free(frames);
+    return .{ .frames = frames, .at = try gpa.dupe([2]f32, j.at.items) };
+}
+
+/// Media time tracked so far (ns past the stroke's start).
+pub fn progressNs(j: *const Tracker) i64 {
+    return j.tracked_ns.load(.acquire);
+}
+
 /// Wait, free the job; the stroke id and its track (or the error).
 pub fn join(j: *Tracker) Result {
     j.thread.join();
     const out: Result = .{ .id = j.id, .track = j.result };
+    j.frames.deinit(j.gpa);
+    j.at.deinit(j.gpa);
     j.gpa.free(j.path);
     j.gpa.free(j.points);
     j.gpa.destroy(j);
@@ -85,10 +111,6 @@ fn work(j: *Tracker) !root.Track {
     var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
     defer rec.deinit(ctx);
 
-    var frames: std.ArrayList(i64) = .empty;
-    errdefer frames.deinit(gpa);
-    var at: std.ArrayList([2]f32) = .empty;
-    errdefer at.deinit(gpa);
     const cur = try gpa.dupe([2]f32, j.points);
     defer gpa.free(cur);
 
@@ -117,7 +139,7 @@ fn work(j: *Tracker) !root.Track {
                 const img = ctx.resources.get(.image, id);
                 sl.* = .{ .id = id, .sampled = try j.heap.image(ctx, .sampled, img.handle, img.format), .storage = try j.heap.image(ctx, .storage, img.handle, img.format) };
             }
-            interp = try media.Interpolator.init(gpa, ctx, j.heap, .{ .width = f.width, .height = f.height, .slots = 2 });
+            interp = try media.Interpolator.init(gpa, ctx, j.heap, .{ .width = f.width, .height = f.height, .slots = 2, .max_width = j.o.max_width });
             const g = interp.?.of.grid_size;
             grid = try gpa.alloc([2]i16, g[0] * g[1]);
             const cmd = try rec.begin(ctx);
@@ -132,7 +154,7 @@ fn work(j: *Tracker) !root.Track {
         try rec.wait(ctx, try rec.submit(ctx, &.{sync.wait}, &.{sync.signal}));
         conv.submitted(f);
         cmd = undefined;
-        const first = frames.items.len == 0;
+        const first = j.count.load(.acquire) == 0;
         try rec.wait(ctx, try it.flow(&rec, k, sl.sampled, f.pts_ns, first, f.color.space));
         if (!first) {
             // The backward output: where the previous frame's pixels are in this
@@ -162,13 +184,22 @@ fn work(j: *Tracker) !root.Track {
             }
             if (spread > 48 and spread > 4 * moved) break;
         }
-        try frames.append(gpa, f.pts_ns);
-        try at.appendSlice(gpa, cur);
+        {
+            j.lock.lock();
+            defer j.lock.unlock();
+            try j.frames.append(gpa, f.pts_ns);
+            try j.at.appendSlice(gpa, cur);
+            j.count.store(j.frames.items.len, .release);
+        }
         j.tracked_ns.store(f.pts_ns - j.t0, .release);
         k ^= 1;
     }
-    if (frames.items.len == 0) return error.NothingTracked;
-    return .{ .frames = try frames.toOwnedSlice(gpa), .at = try at.toOwnedSlice(gpa) };
+    j.lock.lock();
+    defer j.lock.unlock();
+    if (j.frames.items.len == 0) return error.NothingTracked;
+    const frames = try gpa.dupe(i64, j.frames.items);
+    errdefer gpa.free(frames);
+    return .{ .frames = frames, .at = try gpa.dupe([2]f32, j.at.items) };
 }
 
 /// Bilinear flow (estimation pixels) at estimation position (x, y) from the

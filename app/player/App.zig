@@ -165,8 +165,10 @@ interpolate: bool = false,
 spectrum: bool = false,
 analyser: ?Analyser = null,
 export_job: ?*annotate.ExportJob = null,
-/// Strokes being tracked (one job each).
+/// Strokes being tracked (one job each), and when their partial tracks were last
+/// pulled.
 trackers: std.ArrayList(*annotate.Tracker) = .empty,
+track_refresh_at: i64 = 0,
 quit: bool = false,
 
 // layout (owned; freed after the layers)
@@ -237,6 +239,7 @@ pub fn deinit(a: *App) void {
     a.ui.deinit();
     a.spinner.deinit(&a.dev.ctx, &a.dev.heap);
     if (a.export_job) |j| _ = j.join() catch {};
+    for (a.trackers.items) |j| j.cancel(); // quitting: stop them now
     for (a.trackers.items) |j| {
         const r = j.join();
         if (r.track) |t| t.deinit(a.rt.gpa) else |_| {}
@@ -632,11 +635,16 @@ pub fn strokeEnded(a: *App) void {
 
 /// Per frame: an export that finished, and the drawing shown on this frame.
 fn updateDrawing(a: *App) void {
-    // Finished tracking jobs: their strokes start following.
+    // Tracking jobs: running ones publish what they have (the stroke follows as
+    // tracking goes on, ~4× a second); finished ones attach their whole track.
+    const now = sys.time.monotonicNs();
+    const refresh = now - a.track_refresh_at > 250 * std.time.ns_per_ms;
+    if (refresh) a.track_refresh_at = now;
     var ti: usize = 0;
     while (ti < a.trackers.items.len) {
         const j = a.trackers.items[ti];
         if (!j.done()) {
+            if (refresh) if (j.partial(a.rt.gpa) catch null) |t| a.annotations.setTrack(j.id, t);
             ti += 1;
             continue;
         }

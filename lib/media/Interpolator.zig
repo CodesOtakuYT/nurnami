@@ -34,6 +34,8 @@ pub const Options = struct {
     height: u32,
     slots: u32,
     level: gpu.OpticalFlow.Level = .slow,
+    /// Estimation width cap (tracking needs less than interpolation).
+    max_width: u32 = max_width,
 };
 
 /// What a slot's flow refers to (written by the decode thread before the slot is
@@ -63,14 +65,18 @@ last_pts: ?i64 = null,
 /// The estimation size for a frame: at most `max_width` wide, aspect kept,
 /// multiples of 16 (the coarse 4×4 grid lines up with the 8×8 hint grid).
 pub fn estimationSize(w: u32, h: u32) [2]u32 {
-    const ew = @min(w, max_width) / 16 * 16;
+    return estimationSizeAt(w, h, max_width);
+}
+
+pub fn estimationSizeAt(w: u32, h: u32, cap: u32) [2]u32 {
+    const ew = @min(w, cap) / 16 * 16;
     const eh_f = @as(f64, @floatFromInt(h)) * @as(f64, @floatFromInt(ew)) / @as(f64, @floatFromInt(w));
     const eh: u32 = @max(16, @as(u32, @intFromFloat(@round(eh_f / 16))) * 16);
     return .{ ew, eh };
 }
 
 pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o: Options) !Interpolator {
-    const est = estimationSize(o.width, o.height);
+    const est = estimationSizeAt(o.width, o.height, o.max_width);
     var of = try gpu.OpticalFlow.init(ctx, gpa, heap, .{ .width = est[0], .height = est[1], .level = o.level });
     errdefer of.deinit();
     const outputs = try gpa.alloc(gpu.OpticalFlow.Outputs, o.slots);
