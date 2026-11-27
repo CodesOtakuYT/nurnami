@@ -414,8 +414,11 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             const s0 = Snap.to(p, view, at, head, c.id, reach);
             const s1 = Snap.to(p, view, at + c.len(), head, c.id, reach);
             if (s0 != at) at = s0 else if (s1 != at + c.len()) at = s1 - c.len();
-            ghost = .{ .row = to_row, .at = @max(0, at), .len = c.len() };
-            if (it.released and (order[to_row] != from_track or ghost.?.at != c.at)) commit = .{ .move = .{ .clip = c.id, .track = order[to_row], .at = ghost.?.at, .alone = u.mods.alt } };
+            // Shown only once it would land somewhere else (a click selects;
+            // nothing lights up).
+            const moved = order[to_row] != from_track or @max(0, at) != c.at;
+            if (moved) ghost = .{ .row = to_row, .at = @max(0, at), .len = c.len() };
+            if (it.released and moved) commit = .{ .move = .{ .clip = c.id, .track = order[to_row], .at = ghost.?.at, .alone = u.mods.alt } };
         },
         .trim_in => |id| if (p.clip(id)) |c| {
             const edge = Snap.to(p, view, std.math.clamp(t_ptr, c.at - c.in, c.end() - Project.min_clip), head, id, if (s.snap) o.snap_px else 0);
@@ -456,7 +459,7 @@ pub fn tracks(u: *Ui, s: *ProjectSession, view: *View, m: M, o: Options) Result 
             const x1 = xOf(view, c.end());
             if (x1 < 0 or x0 > width) continue;
             const dragged = switch (view.drag) {
-                .move => |mv| mv.clip == c.id,
+                .move => |mv| mv.clip == c.id and ghost != null,
                 .trim_in, .trim_out => |id| id == c.id,
                 else => false,
             };
