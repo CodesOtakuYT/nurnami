@@ -16,7 +16,12 @@
 //! others are required. Option `foo_bar` is spelled `--foo-bar`.
 //!
 //! The last positional may be `[]const [:0]const u8`: it takes every remaining
-//! argument (at least one), so options go before it.
+//! argument (at least one), so options go before it. Or it may be `Names(n)`:
+//! every positional argument, up to n, with options anywhere among them.
+//!
+//! `pub const after_dashes = "field"` (a `[]const [:0]const u8` field with a
+//! default): everything after a `--` argument goes there untouched (a command
+//! line to run).
 const std = @import("std");
 
 fn print(comptime f: []const u8, args: anytype) void {
@@ -30,6 +35,23 @@ fn flagName(comptime field: []const u8) []const u8 {
         const final = out;
         return &final;
     }
+}
+
+/// A positional taking every positional argument (at most `cap`).
+pub fn Names(comptime cap: usize) type {
+    return struct {
+        pub const names_cap = cap;
+        items: [cap][:0]const u8 = undefined,
+        len: usize = 0,
+
+        pub fn slice(self: *const @This()) []const [:0]const u8 {
+            return self.items[0..self.len];
+        }
+    };
+}
+
+fn isNames(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "names_cap");
 }
 
 fn isPositional(comptime S: type, comptime name: []const u8) bool {
@@ -70,14 +92,17 @@ pub fn usage(comptime S: type, program: []const u8) void {
     print("usage: {s}", .{std.fs.path.basename(program)});
     if (@hasDecl(S, "positional")) inline for (S.positional) |p| {
         const T = @FieldType(S, p);
-        if (comptime isRest(T)) print(" <{s}>...", .{p}) else if (@typeInfo(T) == .optional) print(" [{s}]", .{p}) else print(" <{s}>", .{p});
+        if (comptime isRest(T)) print(" <{s}>...", .{p}) else if (comptime isNames(T)) print(" [{s}...]", .{p}) else if (@typeInfo(T) == .optional) print(" [{s}]", .{p}) else print(" <{s}>", .{p});
     };
-    print(" [options]\n", .{});
+    print(" [options]", .{});
+    if (@hasDecl(S, "after_dashes")) print(" [-- <{s}>...]", .{S.after_dashes});
+    print("\n", .{});
     if (@hasDecl(S, "positional")) inline for (S.positional) |p| print("  {s:<22} {s}\n", .{ p, helpOf(S, p) });
     print("options:\n", .{});
     const info = @typeInfo(S).@"struct";
     inline for (info.field_names, info.field_types) |name, T| {
         if (comptime isPositional(S, name)) continue;
+        if (@hasDecl(S, "after_dashes") and comptime std.mem.eql(u8, name, S.after_dashes)) continue;
         const flag = comptime flagName(name);
         if (Base(T) == bool) {
             print("  --{s:<20} {s}\n", .{ flag, helpOf(S, name) });
@@ -141,12 +166,24 @@ pub fn parseOrError(comptime S: type, argv: []const [:0]const u8) (Error || erro
     while (i < argv.len) : (i += 1) {
         const a = argv[i];
         if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) return error.Help;
+        if (std.mem.eql(u8, a, "--")) {
+            if (@hasDecl(S, "after_dashes")) {
+                inline for (info.field_names, 0..) |fname, fi| if (comptime std.mem.eql(u8, fname, S.after_dashes)) {
+                    @field(out, fname) = argv[i + 1 ..];
+                    set[fi] = true;
+                };
+                break;
+            } else {
+                print("error: unexpected '--'\n", .{});
+                return error.Usage;
+            }
+        }
         if (std.mem.startsWith(u8, a, "--")) {
             const name = a[2..];
             var matched = false;
             inline for (info.field_names, info.field_types, 0..) |fname, T, fi| {
                 const flag = comptime flagName(fname);
-                const pos = comptime isPositional(S, fname);
+                const pos = comptime (isPositional(S, fname) or (@hasDecl(S, "after_dashes") and std.mem.eql(u8, fname, S.after_dashes)));
                 if (!pos and std.mem.eql(u8, name, flag)) {
                     matched = true;
                     if (Base(T) == bool) {
@@ -179,6 +216,15 @@ pub fn parseOrError(comptime S: type, argv: []const [:0]const u8) (Error || erro
                     if (comptime isRest(T)) {
                         @field(out, fname) = argv[i..];
                         i = argv.len; // everything after is part of it
+                    } else if (comptime isNames(T)) {
+                        if (!set[fi]) @field(out, fname) = .{};
+                        const names = &@field(out, fname);
+                        if (names.len == T.names_cap) {
+                            print("error: more than {d} <{s}>\n", .{ T.names_cap, p });
+                            return error.Usage;
+                        }
+                        names.items[names.len] = a;
+                        names.len += 1;
                     } else @field(out, fname) = parseValue(T, a) catch {
                         print("error: <{s}>: bad value '{s}'\n", .{ p, a });
                         return error.Usage;
@@ -192,7 +238,12 @@ pub fn parseOrError(comptime S: type, argv: []const [:0]const u8) (Error || erro
             print("error: unexpected argument '{s}'\n", .{a});
             return error.Usage;
         }
-        next_positional += 1;
+        // A Names positional takes every one that follows.
+        var many = false;
+        if (@hasDecl(S, "positional")) inline for (S.positional, 0..) |p, pi| if (pi == next_positional) {
+            if (comptime isNames(@FieldType(S, p))) many = true;
+        };
+        if (!many) next_positional += 1;
     }
     inline for (info.field_names, info.field_types, info.field_attrs, 0..) |fname, T, attr, fi| if (!set[fi]) {
         if (attr.defaultValue(T)) |d| {
@@ -287,4 +338,29 @@ test "positionals, typed options, flags, defaults, errors" {
     try std.testing.expectError(error.Usage, parseOrError(Args, &.{ "x", "a", "b", "--codec", "vp9" }));
     try std.testing.expectError(error.Usage, parseOrError(Args, &.{ "x", "a", "b", "--nope" }));
     try std.testing.expectError(error.Usage, parseOrError(Args, &.{ "x", "a", "b", "c" }));
+}
+
+test "names anywhere among options; a command after --" {
+    const Args = struct {
+        pub const positional = .{"logs"};
+        pub const after_dashes = "command";
+        logs: Names(4) = .{},
+        command: []const [:0]const u8 = &.{},
+        grep: ?[:0]const u8 = null,
+        failures: bool = false,
+    };
+    const a = try parseOrError(Args, &.{ "x", "a", "--failures", "b", "--grep", "P", "--", "zig", "build", "--grep", "a" });
+    try std.testing.expectEqual(@as(usize, 2), a.logs.len);
+    try std.testing.expectEqualStrings("b", a.logs.slice()[1]);
+    try std.testing.expect(a.failures);
+    try std.testing.expectEqualStrings("P", a.grep.?);
+    try std.testing.expectEqual(@as(usize, 4), a.command.len);
+    try std.testing.expectEqualStrings("--grep", a.command[2]);
+    const none = try parseOrError(Args, &.{"x"});
+    try std.testing.expectEqual(@as(usize, 0), none.logs.len);
+    try std.testing.expectEqual(@as(usize, 0), none.command.len);
+    // A value-taking option at the end: an error, not a crash.
+    try std.testing.expectError(error.Usage, parseOrError(Args, &.{ "x", "a", "--grep" }));
+    try std.testing.expectError(error.Usage, parseOrError(Args, &.{ "x", "a", "b", "c", "d", "e" }));
+    try std.testing.expectError(error.Usage, parseOrError(Args, &.{ "x", "--command", "y" }));
 }

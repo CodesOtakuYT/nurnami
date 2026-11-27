@@ -25,7 +25,7 @@ pub fn spawn(comptime name: []const u8, comptime f: anytype, args: anytype) !Thr
             var buf: [16]u8 = @splat(0);
             const full = "nurnami:" ++ name;
             @memcpy(buf[0..@min(full.len, 15)], full[0..@min(full.len, 15)]);
-            _ = linux.prctl(@intFromEnum(linux.PR.SET_NAME), @intFromPtr(&buf), 0, 0, 0);
+            _ = linux.prctl(@backingInt(linux.PR.SET_NAME), @intFromPtr(&buf), 0, 0, 0);
             log.debug("{s} started (tid {d})", .{ name, linux.gettid() });
             defer {
                 BlockingIo.deinitThread();
@@ -44,7 +44,7 @@ test "spawned threads run with SIGINT/SIGTERM blocked and are named" {
             _ = linux.sigprocmask(linux.SIG.BLOCK, null, &cur);
             out[0] = linux.sigismember(&cur, .INT) and linux.sigismember(&cur, .TERM);
             var name: [16]u8 = undefined;
-            _ = linux.prctl(@intFromEnum(linux.PR.GET_NAME), @intFromPtr(&name), 0, 0, 0);
+            _ = linux.prctl(@backingInt(linux.PR.GET_NAME), @intFromPtr(&name), 0, 0, 0);
             out[1] = std.mem.eql(u8, std.mem.sliceTo(&name, 0), "nurnami:probe");
         }
     };

@@ -66,7 +66,7 @@ pub fn wait(self: *EventFd, loop: *Loop) void {
     self.queue(loop);
     if (self.worker) |b| b.sleep();
     while (!self.signaled) loop.run(1);
-    if (self.worker) |b| b.woke();
+    if (self.worker) |b| b.wake();
 }
 
 fn queue(self: *EventFd, loop: *Loop) void {
