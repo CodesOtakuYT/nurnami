@@ -520,9 +520,9 @@ test "cut: a drawn stretch between file spans — encoded in the files' format, 
         ctx: *const gpu.Context,
         heap: *gpu.Heap,
         drawn: u32 = 0,
-        fn record(ctx: *anyopaque, _: *gpu.Recorder, cmd: vk.CommandBufferProxy, target: gpu.Heap.Index, size: [2]u32, _: i64) anyerror![]const vk.SemaphoreSubmitInfo {
+        fn record(ctx: *anyopaque, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, target: gpu.Heap.Index, size: [2]u32, _: i64) anyerror![]const vk.SemaphoreSubmitInfo {
             const b: *@This() = @ptrCast(@alignCast(ctx));
-            b.comp.record(b.ctx, cmd, b.heap, &.{}, target, size, @import("Composite.zig").View.identity(size));
+            try b.comp.record(b.ctx, rec, cmd, b.heap, &.{}, target, size, @import("Composite.zig").View.identity(size));
             b.drawn += 1;
             return &.{};
         }

@@ -9,10 +9,8 @@ const gpu = @import("gpu");
 const spirv = @import("spirv");
 const vk = gpu.vk;
 
-/// Layers per composite (a buffer slot holds them).
+/// Layers per composite.
 pub const max_layers = 64;
-/// Composites recorded before a buffer slot is reused (frames in flight).
-const ring = 8;
 
 pub const Transform = struct {
     /// The layer is already drawn where it shows in this output (a vector
@@ -35,7 +33,9 @@ pub const Transform = struct {
     contrast: f32 = 1,
     saturation: f32 = 1,
     temperature: f32 = 0,
-    /// Blur radius, a fraction of the canvas height (0: sharp).
+    /// Blur radius, a fraction of the canvas height, in the scene (0: sharp): the
+    /// same in every output — it grows with the camera's and the view's zoom,
+    /// not with the layer's own scale or stretch.
     blur: f32 = 0,
     /// A focus region (canvas fractions about the centre; off while its width is
     /// 0): inside stays as is; outside is blurred by `focus_blur` and darkened
@@ -131,33 +131,39 @@ test "maps: identity view, a layer scaled about the centre, the camera undone" {
     try std.testing.expectApproxEqAbs(@as(f32, 33), q[0], 1e-3);
 }
 
-const L = extern struct { tex: u32, uv: [6]f32, scale: f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32, blur: f32, fx: f32, fy: f32, fw: f32, fh: f32, feather: f32, round: f32, dim: f32, fblur: f32 };
+/// `blur`: the uv offsets (along the layer's u and v) of a blur one canvas
+/// height across in the scene.
+const L = extern struct { tex: u32, uv: [6]f32, blur_uv: [2]f32, opacity: f32, brightness: f32, contrast: f32, saturation: f32, temperature: f32, blur: f32, fx: f32, fy: f32, fw: f32, fh: f32, feather: f32, round: f32, dim: f32, fblur: f32 };
 
 shader: gpu.Shader.Ref,
-/// Layer records, `ring` slots of max_layers (mapped; the GPU reads a slot by
-/// address in the composite recorded with it).
-layers: gpu.Resources.BufferId,
-next: usize = 0,
 
 pub fn init(ctx: *const gpu.Context) !Composite {
-    const b = try ctx.resources.createBuffer(ctx, "media: composite layers", ring * max_layers * @sizeOf(L));
-    errdefer ctx.resources.destroy(ctx, .buffer, b);
-    return .{ .shader = try gpu.Shader.create(ctx, spirv.@"composite.comp"), .layers = b };
+    return .{ .shader = try gpu.Shader.create(ctx, spirv.@"composite.comp") };
 }
 
 pub fn deinit(c: *Composite, ctx: *const gpu.Context) void {
     gpu.Shader.destroy(ctx, c.shader);
-    ctx.resources.destroy(ctx, .buffer, c.layers);
+}
+
+/// The uv offsets (u, v) a blur of one canvas height in the scene spans in a
+/// layer: a layer's uv covers the canvas scaled by its scale and stretch; a
+/// baked one's covers the output, where the scene shows magnified by the camera
+/// and the view.
+fn blurUv(l: Layer, cs: [2]f32, size: [2]u32, scene_out: Affine) [2]f32 {
+    if (l.xf.baked) {
+        const k = scene_out.linearScale(); // output px per scene px
+        return .{ cs[1] * k / @as(f32, @floatFromInt(size[0])), cs[1] * k / @as(f32, @floatFromInt(size[1])) };
+    }
+    return .{ cs[1] / (cs[0] * @max(0.001, l.xf.scale * l.xf.stretch_x)), 1 / @max(0.001, l.xf.scale * l.xf.stretch_y) };
 }
 
 /// Stack `layers` (bottom first, at most max_layers; their writes ordered before)
-/// into the storage image `dst` of `size`, seen through `view`. Heap bound.
-pub fn record(c: *Composite, ctx: *const gpu.Context, cmd: vk.CommandBufferProxy, heap: *const gpu.Heap, layers: []const Layer, dst: gpu.Heap.Index, size: [2]u32, view: View) void {
+/// into the storage image `dst` of `size`, seen through `view`. Heap bound; the
+/// layers' records go in `rec`'s upload ring (kept until this submission is done).
+pub fn record(c: *Composite, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, heap: *const gpu.Heap, layers: []const Layer, dst: gpu.Heap.Index, size: [2]u32, view: View) !void {
     std.debug.assert(layers.len <= max_layers);
-    const buf = ctx.resources.get(.buffer, c.layers);
-    const slot = c.next % ring;
-    c.next += 1;
-    const recs: [*]L = @ptrCast(@alignCast(buf.mapped.ptr));
+    const chunk = try rec.upload(ctx, @max(1, layers.len) * @sizeOf(L), 16);
+    const recs: [*]align(1) L = @ptrCast(chunk.mapped.ptr);
     const cs = canvasSize(view.canvas);
     const scene_out = sceneToOutput(view, size);
     for (layers, 0..) |l, i| {
@@ -167,11 +173,11 @@ pub fn record(c: *Composite, ctx: *const gpu.Context, cmd: vk.CommandBufferProxy
             Affine.scale(1 / @as(f32, @floatFromInt(size[0])), 1 / @as(f32, @floatFromInt(size[1])))
         else
             Affine.scale(1 / cs[0], 1 / cs[1]).mul(scene_out.mul(layerMatrix(l.xf, view.canvas)).invert());
-        recs[slot * max_layers + i] = .{ .tex = l.image.slot(), .uv = uv.array(), .scale = if (l.xf.baked) 1 else @max(0.001, l.xf.scale), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature, .blur = l.xf.blur, .fx = l.xf.focus_x, .fy = l.xf.focus_y, .fw = l.xf.focus_w, .fh = l.xf.focus_h, .feather = @max(0.001, l.xf.focus_feather), .round = l.xf.focus_round, .dim = l.xf.focus_dim, .fblur = l.xf.focus_blur };
+        recs[i] = .{ .tex = l.image.slot(), .uv = uv.array(), .blur_uv = blurUv(l, cs, size, scene_out), .opacity = l.xf.opacity, .brightness = l.xf.brightness, .contrast = l.xf.contrast, .saturation = l.xf.saturation, .temperature = l.xf.temperature, .blur = l.xf.blur, .fx = l.xf.focus_x, .fy = l.xf.focus_y, .fw = l.xf.focus_w, .fh = l.xf.focus_h, .feather = @max(0.001, l.xf.focus_feather), .round = l.xf.focus_round, .dim = l.xf.focus_dim, .fblur = l.xf.focus_blur };
     }
     gpu.Shader.bindCompute(cmd, c.shader);
     gpu.Heap.push(cmd, &extern struct { layers: u64, size: [2]u32, canvas: [2]u32, scene: [6]f32, frame: [6]f32, outside: f32, dst: u32, smp: u32, count: u32 }{
-        .layers = buf.address + slot * max_layers * @sizeOf(L),
+        .layers = chunk.address,
         .size = size,
         .canvas = view.canvas,
         // Output pixel → the scene (focus regions) and → the frame (inside it?).
@@ -221,7 +227,7 @@ test "composite: a layer scaled, moved, rotated and faded over another" {
     try imgs[1].img.upload(ctx, std.mem.sliceAsBytes(&px));
     const cmd = try rec.begin(ctx);
     heap.bind(cmd);
-    comp.record(ctx, cmd, &heap, &.{
+    try comp.record(ctx, &rec, cmd, &heap, &.{
         .{ .image = imgs[0].sampled },
         .{ .image = imgs[1].sampled, .xf = .{ .x = -0.25, .scale = 0.5, .rotation = 90, .opacity = 0.5 } },
     }, imgs[2].storage, .{ W, H }, View.identity(.{ W, H }));
@@ -281,7 +287,7 @@ test "composite: the look — saturation 0 is luma grey, +1 stop doubles" {
         try imgs[0].img.upload(ctx, std.mem.sliceAsBytes(&px));
         const cmd = try rec.begin(ctx);
         heap.bind(cmd);
-        comp.record(ctx, cmd, &heap, &.{.{ .image = imgs[0].sampled, .xf = cs.xf }}, imgs[1].storage, .{ W, H }, View.identity(.{ W, H }));
+        try comp.record(ctx, &rec, cmd, &heap, &.{.{ .image = imgs[0].sampled, .xf = cs.xf }}, imgs[1].storage, .{ W, H }, View.identity(.{ W, H }));
         try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
         try imgs[1].img.readback(ctx, std.mem.sliceAsBytes(&px));
         const got = px[4 * W + 4];
@@ -323,7 +329,7 @@ test "composite: a view — zoomed out, the canvas sits in a backdrop, outside d
     // spans output x 8–24; the layer's right half sits outside it, dimmed.
     const cmd = try rec.begin(ctx);
     heap.bind(cmd);
-    comp.record(ctx, cmd, &heap, &.{.{ .image = imgs[0].sampled, .xf = .{ .x = 0.5 } }}, imgs[1].storage, .{ W, H }, .{ .canvas = .{ W, H }, .centre = .{ 16, 16 }, .zoom = 0.5, .outside = 0.4 });
+    try comp.record(ctx, &rec, cmd, &heap, &.{.{ .image = imgs[0].sampled, .xf = .{ .x = 0.5 } }}, imgs[1].storage, .{ W, H }, .{ .canvas = .{ W, H }, .centre = .{ 16, 16 }, .zoom = 0.5, .outside = 0.4 });
     try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
     try imgs[1].img.readback(ctx, std.mem.sliceAsBytes(&px));
     const at = struct {
@@ -376,7 +382,7 @@ test "composite: blur spreads an edge; a focus region darkens outside it" {
         fn f(c: *Composite, cx: *const gpu.Context, r: *gpu.Recorder, h: *gpu.Heap, im: []Img, xf: Transform, out: *[W * H][4]f16) !void {
             const cmd = try r.begin(cx);
             h.bind(cmd);
-            c.record(cx, cmd, h, &.{.{ .image = im[0].sampled, .xf = xf }}, im[1].storage, .{ W, H }, View.identity(.{ W, H }));
+            try c.record(cx, r, cmd, h, &.{.{ .image = im[0].sampled, .xf = xf }}, im[1].storage, .{ W, H }, View.identity(.{ W, H }));
             try r.wait(cx, try r.submit(cx, &.{}, &.{}));
             try im[1].img.readback(cx, std.mem.sliceAsBytes(out));
         }
@@ -393,6 +399,31 @@ test "composite: blur spreads an edge; a focus region darkens outside it" {
     std.debug.print("focus: inside x=28 {d:.3}, outside x=4 {d:.3}\n", .{ px[row + 28][0], px[row + 4][0] });
     try std.testing.expectApproxEqAbs(@as(f32, 1), px[row + 28][0], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 0), px[row + 4][0], 0.01);
+    // A blur is in scene units: a layer stretched 3× wide blurs as wide as an
+    // unstretched one, and a baked layer (drawn for the output) the same.
+    for (&px, 0..) |*q, i| {
+        const v: f16 = if (i % W < W / 2) 1 else 0;
+        q.* = .{ v, v, v, 1 };
+    }
+    try imgs[0].img.upload(ctx, std.mem.sliceAsBytes(&px));
+    var plain: [W * H][4]f16 = undefined;
+    try run(&comp, ctx, &rec, &heap, &imgs, .{ .blur = 0.1, .baked = true }, &plain);
+    var stretched: [W * H][4]f16 = undefined;
+    try run(&comp, ctx, &rec, &heap, &imgs, .{ .blur = 0.1, .stretch_x = 3 }, &stretched);
+    // The edge's spread (pixels between 10 % and 90 %), along x.
+    const spread = struct {
+        fn f(p: *const [W * H][4]f16) usize {
+            var n: usize = 0;
+            for (0..W) |x| {
+                const v: f32 = p[32 * W + x][0];
+                if (v > 0.1 and v < 0.9) n += 1;
+            }
+            return n;
+        }
+    }.f;
+    std.debug.print("blur spread: baked {d} px, stretched {d} px\n", .{ spread(&plain), spread(&stretched) });
+    try std.testing.expect(spread(&plain) >= 4);
+    try std.testing.expect(@abs(@as(i64, @intCast(spread(&plain))) - @as(i64, @intCast(spread(&stretched)))) <= 2);
 }
 
 test "composite: the virtual camera zooms into where it looks" {
@@ -434,7 +465,7 @@ test "composite: the virtual camera zooms into where it looks" {
     view.camera = .{ .x = -0.25, .y = -0.25, .zoom = 2 };
     const cmd = try rec.begin(ctx);
     heap.bind(cmd);
-    comp.record(ctx, cmd, &heap, &.{.{ .image = imgs[0].sampled }}, imgs[1].storage, .{ W, H }, view);
+    try comp.record(ctx, &rec, cmd, &heap, &.{.{ .image = imgs[0].sampled }}, imgs[1].storage, .{ W, H }, view);
     try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
     try imgs[1].img.readback(ctx, std.mem.sliceAsBytes(&px));
     std.debug.print("camera: corners {d:.2} {d:.2} {d:.2} {d:.2}\n", .{ @as(f32, px[1 * W + 1][0]), @as(f32, px[1 * W + 30][0]), @as(f32, px[30 * W + 1][0]), @as(f32, px[30 * W + 30][0]) });

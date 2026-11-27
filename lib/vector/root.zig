@@ -235,6 +235,27 @@ pub const Scene = struct {
         try s.ops.append(s.gpa, .{ .kind = op_draw, .arg = i, .opacity = 1 });
     }
 
+    /// A filled path (nonzero): `cmds` 1 move (1 point), 2 line (1), 3 cubic (2
+    /// controls, the end), 0 close; `pts` in document units — e.g. glyph outlines
+    /// (text.Outline). Drawn after what's already in the scene.
+    pub fn path(s: *Scene, cmds: []const u8, pts: []const [2]f32, color: [4]f32) !void {
+        if (cmds.len == 0) return;
+        var sh: c.nvv_shape = std.mem.zeroes(c.nvv_shape);
+        sh.m = .{ 1, 0, 0, 1, 0, 0 };
+        sh.opacity = 1;
+        sh.fill.kind = c.NVV_PAINT_SOLID;
+        for (0..4) |k| sh.fill.rgba[k] = @intFromFloat(@round(std.math.clamp(color[k], 0, 1) * 255));
+        sh.fill.m = .{ 1, 0, 0, 1, 0, 0 };
+        sh.trim_end = 1;
+        sh.cmds = cmds.ptr;
+        sh.n_cmds = @intCast(cmds.len);
+        sh.pts = @ptrCast(pts.ptr);
+        sh.n_pts = @intCast(pts.len);
+        const i: u32 = @intCast(s.shapes.items.len);
+        try s.addShape(&sh);
+        try s.ops.append(s.gpa, .{ .kind = op_draw, .arg = i, .opacity = 1 });
+    }
+
     fn addPaint(s: *Scene, p: c.nvv_paint, opacity_rgba: bool) !u32 {
         _ = opacity_rgba;
         if (p.kind == c.NVV_PAINT_NONE) return none;
