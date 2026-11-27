@@ -247,7 +247,9 @@ fn pictureArea(u: *Ui, a: *App) void {
     const via_area = if (a.handle) |h| h.from_area else false;
     const pressed = if (via_area) area.interaction.pressed else it.pressed;
     const released = if (via_area) area.interaction.released else it.released;
-    const ptr: [2]f32 = if (via_area) area_ptr else .{ grab[0] + it.pointer[0], grab[1] + it.pointer[1] };
+    // In window coordinates: the pointer is relative to the element's rect as hit
+    // (clipped by the panel when the clip reaches past its edge), not to `grab`.
+    const ptr: [2]f32 = if (via_area) area_ptr else .{ it.rect.x + it.pointer[0], it.rect.y + it.pointer[1] };
     if (it.began and !via_area) {
         const near = struct {
             fn f(p: [2]f32, q: [2]f32, r: f32) bool {
