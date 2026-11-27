@@ -65,6 +65,7 @@ pub const Scope = struct {
 /// With unified image layouts, a barrier is only ever an execution+memory dependency.
 pub const color = @import("color.zig");
 pub const Retire = @import("Retire.zig");
+pub const OpticalFlow = @import("OpticalFlow.zig");
 pub const Quads = @import("Quads.zig");
 pub const Arena = @import("Arena.zig");
 pub const ColorConvert = @import("ColorConvert.zig");
