@@ -101,6 +101,11 @@ const Recorder = struct {
             },
             .recording => {
                 if (r.screen.state == .failed) return error.CaptureFailed;
+                if (r.screen.state == .ended) {
+                    log.info("the screen share ended", .{});
+                    r.state = .finishing;
+                    return;
+                }
                 if (try r.screen.take()) |f| try r.video(f);
                 try r.pullAudio();
                 try r.drain();

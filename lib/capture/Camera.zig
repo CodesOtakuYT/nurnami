@@ -12,7 +12,9 @@
 //!
 //! Negotiation: offer MJPEG then YUY2 at sizes up to 1920×1080 (default full HD)
 //! and up to 60 fps (default 30) → the producer fixes one → we ask for mappable
-//! memory buffers → streaming.
+//! memory buffers → first frame → streaming. Then the stream's own state (paused,
+//! unconnected: unplugged, node gone), errors and the decode worker's health move
+//! it on. Every transition is in `on`; `state` is the one published status.
 const Camera = @This();
 const std = @import("std");
 const gpu = @import("gpu");
@@ -25,7 +27,29 @@ const spirv = @import("spirv");
 const vk = gpu.vk;
 const log = std.log.scoped(.camera);
 
-pub const State = enum { negotiating, streaming, failed };
+pub const State = enum {
+    negotiating,
+    /// Format fixed, buffers asked for; no frame yet.
+    awaiting_frames,
+    /// Frames arriving.
+    streaming,
+    /// The producer paused.
+    paused,
+    /// The camera is gone (unplugged, node removed): no more frames.
+    ended,
+    /// An error, a decoder that couldn't start, or frames we can't show.
+    failed,
+};
+
+const Event = union(enum) {
+    negotiated,
+    frame,
+    pw: c.enum_pw_stream_state,
+    failed: []const u8,
+};
+
+/// The MJPEG worker's report to the loop thread (it never touches `state`).
+const Health = enum(u8) { ok, no_decoder, unsupported_frame };
 pub const Format = enum(u32) { yuy2 = 0, mjpg = 1 };
 
 /// GPU buffer slots for frames (the newest, and ones the GPU may be reading).
@@ -41,9 +65,10 @@ format: Format = .yuy2,
 /// The published frame's chroma subsampling (planar: log2 x, y).
 shift: [2]u32 = .{ 1, 0 },
 /// MJPEG: the worker decoding frames (and what it hands over).
-worker: ?std.Thread = null,
+worker: ?sys.thread.Thread = null,
 work_ev: ?sys.EventFd = null,
 stop: std.atomic.Value(bool) = .init(false),
+health: std.atomic.Value(Health) = .init(.ok),
 lock: sys.SpinLock = .{},
 /// The newest compressed frame not taken by the worker yet (under `lock`).
 pending: std.ArrayList(u8) = .empty,
@@ -158,19 +183,38 @@ const events: c.struct_pw_stream_events = .{
 
 fn onState(data: ?*anyopaque, _: c.enum_pw_stream_state, state: c.enum_pw_stream_state, err: [*c]const u8) callconv(.c) void {
     const self = from(data);
-    if (state == c.PW_STREAM_STATE_ERROR) {
-        log.err("stream error: {s}", .{if (err != null) std.mem.span(err) else "?"});
-        self.state = .failed;
-    }
+    if (state == c.PW_STREAM_STATE_ERROR) log.err("stream error: {s}", .{if (err != null) std.mem.span(err) else "?"});
+    self.on(.{ .pw = state });
+}
+
+/// The state machine: every change of `state` happens here (the loop's thread).
+fn on(self: *Camera, ev: Event) void {
+    const before = self.state;
+    if (before == .failed or before == .ended) return; // final
+    self.state = switch (ev) {
+        .failed => |why| blk: {
+            log.err("camera: {s}", .{why});
+            break :blk .failed;
+        },
+        .negotiated => .awaiting_frames,
+        .frame => switch (before) {
+            .awaiting_frames, .paused, .streaming => .streaming,
+            else => before,
+        },
+        .pw => |s| switch (s) {
+            c.PW_STREAM_STATE_ERROR => .failed,
+            c.PW_STREAM_STATE_UNCONNECTED => if (before == .negotiating) before else .ended,
+            c.PW_STREAM_STATE_PAUSED => if (before == .streaming) .paused else before,
+            else => before,
+        },
+    };
+    if (self.state != before) log.info("camera: {t} → {t}", .{ before, self.state });
 }
 
 fn onParam(data: ?*anyopaque, id: u32, param: [*c]const c.struct_spa_pod) callconv(.c) void {
     const self = from(data);
     if (id != c.SPA_PARAM_Format or param == null) return;
-    self.negotiated(pod.Reader.of(param)) catch |e| {
-        log.err("negotiation: {t}", .{e});
-        self.state = .failed;
-    };
+    self.negotiated(pod.Reader.of(param)) catch |e| self.on(.{ .failed = @errorName(e) });
 }
 
 fn negotiated(self: *Camera, r: pod.Reader) !void {
@@ -198,8 +242,13 @@ fn negotiated(self: *Camera, r: pod.Reader) !void {
     self.done_seq.store(0, .release);
     if (self.format == .mjpg) {
         self.stop.store(false, .release);
+        self.health.store(.ok, .release);
         self.work_ev = try sys.EventFd.init();
-        self.worker = try std.Thread.spawn(.{}, work, .{self});
+        errdefer {
+            self.work_ev.?.deinit();
+            self.work_ev = null;
+        }
+        self.worker = try sys.thread.spawn("camera", work, .{self});
     }
     log.info("camera: {t} {d}x{d}", .{ self.format, size.width, size.height });
     var buf: [512]u8 align(8) = undefined;
@@ -208,7 +257,7 @@ fn negotiated(self: *Camera, r: pod.Reader) !void {
         .{ .key = c.SPA_PARAM_BUFFERS_dataType, .value = .int((1 << c.SPA_DATA_MemPtr) | (1 << c.SPA_DATA_MemFd)) },
     } })};
     _ = c.pw_stream_update_params(self.stream, &params, 1);
-    self.state = .streaming;
+    self.on(.negotiated);
 }
 
 fn stopWorker(self: *Camera) void {
@@ -226,15 +275,17 @@ fn stopWorker(self: *Camera) void {
 fn work(self: *Camera) void {
     var jpeg = media.Jpeg.init(self.gpa) catch |e| {
         log.err("no MJPEG decoder: {t}", .{e});
+        self.health.store(.no_decoder, .release);
         return;
     };
     defer jpeg.deinit();
     var mine: std.ArrayList(u8) = .empty;
     defer mine.deinit(self.gpa);
+    var ring_loop = sys.Loop.init(2);
+    defer ring_loop.deinit();
     var n: u64 = 0;
     while (!self.stop.load(.acquire)) {
-        var v: u64 = 0;
-        _ = std.os.linux.read(self.work_ev.?.fd, std.mem.asBytes(&v), 8);
+        self.work_ev.?.wait(&ring_loop);
         if (self.stop.load(.acquire)) break;
         {
             self.lock.lock();
@@ -247,7 +298,11 @@ fn work(self: *Camera) void {
         if (p.width != self.size[0] or p.height != self.size[1]) continue;
         const cw = (p.width + (@as(u32, 1) << p.shift[0]) - 1) >> p.shift[0];
         const ch = (p.height + (@as(u32, 1) << p.shift[1]) - 1) >> p.shift[1];
-        if (@as(usize, p.width) * p.height + 2 * @as(usize, cw) * ch > self.slot_bytes) continue;
+        if (@as(usize, p.width) * p.height + 2 * @as(usize, cw) * ch > self.slot_bytes) {
+            // Wider chroma than 4:2:2 (4:4:4 JPEG): every frame would be dropped.
+            self.health.store(.unsupported_frame, .release);
+            return;
+        }
         const slot = self.write_slot;
         const dst = self.ctx.resources.get(.buffer, self.frames.?).mapped[slot * self.slot_bytes ..];
         // Tightly packed planes: Y, then Cb, then Cr.
@@ -271,12 +326,18 @@ fn onProcess(data: ?*anyopaque) callconv(.c) void {
     const self = from(data);
     // A frame the worker finished since: shown from now on.
     if (self.format == .mjpg) {
+        switch (self.health.load(.acquire)) {
+            .ok => {},
+            .no_decoder => self.on(.{ .failed = "no MJPEG decoder" }),
+            .unsupported_frame => self.on(.{ .failed = "MJPEG frames with unsupported chroma (4:4:4)" }),
+        }
         const done = self.done_seq.load(.acquire);
         if (done != 0 and done != self.seq) {
             self.newest = self.done_slot.load(.acquire);
             const sh = self.done_shift.load(.acquire);
             self.shift = .{ sh & 0xff, sh >> 8 };
             self.seq = done;
+            self.on(.frame);
             if (self.on_frame) |cb| cb.f(cb.ctx);
         }
     }
@@ -311,6 +372,7 @@ fn onProcess(data: ?*anyopaque) callconv(.c) void {
     for (0..rows) |y| @memcpy(dst[y * self.stride ..][0..self.stride], src[y * stride ..][0..self.stride]);
     self.newest = slot;
     self.seq += 1;
+    self.on(.frame);
     if (self.on_frame) |cb| cb.f(cb.ctx);
 }
 

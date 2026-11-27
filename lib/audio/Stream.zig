@@ -57,6 +57,11 @@ pub const Options = struct {
     monitor: bool = false,
 };
 
+/// Playback: frames kept after they're handed to PipeWire, so `recent` reads what
+/// was heard (the writer never reuses them for queued audio). Covers an analysis
+/// window (the spectrum's FFT).
+pub const history_frames = 8192;
+
 sink: union(enum) {
     pipewire: *c.struct_pw_stream,
     /// Playing since `last_ns` (null: paused).
@@ -108,7 +113,7 @@ pub fn init(self: *Stream, gpa: std.mem.Allocator, backend: Backend, o: Options)
                 .sink = .{ .virtual = .{ .loop = loop } },
                 .direction = .playback,
                 .format = format,
-                .ring = try gpa.alloc(f32, @as(usize, o.ring_frames) * format.channels),
+                .ring = try gpa.alloc(f32, (@as(usize, o.ring_frames) + history_frames) * format.channels),
                 .gpa = gpa,
                 .streaming = true,
                 .linked = true,
@@ -239,14 +244,15 @@ fn playVirtual(self: *Stream) void {
     self.handed += due;
 }
 
+/// The ring's slots: the queue (`ring_frames`) plus the history kept behind `read`.
 pub fn capacity(self: *const Stream) u64 {
     return self.ring.len / self.format.channels;
 }
 
-/// Frames that can be written now.
+/// Frames that can be written now (the history behind `read` is never overwritten).
 pub fn space(self: *Stream) u64 {
     if (self.sink == .virtual) self.playVirtual();
-    return self.capacity() - (self.write - self.read);
+    return self.capacity() - history_frames - (self.write - self.read);
 }
 
 /// Queue interleaved frames; returns how many frames were taken.
@@ -285,14 +291,16 @@ pub fn clockAt(self: *const Stream, t: i64) ?Clock {
 
 /// The `out.len` frames ending at the one audible at monotonic `t`, mixed to mono
 /// (for analysis: a spectrum of what is heard). False before enough is heard.
-/// Reads frames already handed to PipeWire, which the writer only overwrites
-/// once they're a ring capacity old.
+/// Reads frames already handed to PipeWire: `space` keeps `history_frames` of them
+/// behind `read` (heard ≤ read), so these are never the next audio.
 pub fn recent(self: *const Stream, t: i64, out: []f32) bool {
+    std.debug.assert(out.len <= history_frames);
     const cl = self.clockAt(t) orelse return false;
     if (cl.heard < out.len) return false;
+    // Older than the history (the clock ran ahead of `read`, e.g. after the end).
+    if (@as(i64, @intCast(self.read)) - (cl.heard - @as(i64, @intCast(out.len))) > history_frames) return false;
     const ch = self.format.channels;
     const cap = self.capacity();
-    if (out.len >= cap) return false;
     const first: u64 = @intCast(cl.heard - @as(i64, @intCast(out.len)));
     const inv: f32 = 1 / @as(f32, @floatFromInt(ch));
     for (out, 0..) |*o, i| {
@@ -446,4 +454,45 @@ test "virtual device: after the source finished, running dry ends nothing — th
     const c2 = s.clockAt(sys.time.monotonicNs()).?;
     try std.testing.expect(c2.heard > c1.heard); // still running
     try std.testing.expect(c2.heard >= 4000); // ≈ 100 ms at 48 kHz from the start
+}
+
+test "recent: the frames heard, not the audio queued after them (full ring)" {
+    const gpa = std.testing.allocator;
+    var loop = sys.Loop.init(8);
+    defer loop.deinit();
+    sys.time.useVirtual();
+    defer sys.time.useReal();
+    var s: Stream = undefined;
+    try s.init(gpa, .{ .virtual = &loop }, .{ .name = "t", .ring_frames = 4800 });
+    defer s.deinit();
+    s.start();
+    // Frame k holds the value k (both channels); the producer keeps the ring full.
+    var k: u64 = 0;
+    var chunk: [256 * 2]f32 = undefined;
+    const fill = struct {
+        fn f(st: *Stream, next: *u64, buf: []f32) void {
+            while (st.space() > 0) {
+                const n = @min(buf.len / 2, st.space());
+                for (0..n) |i| {
+                    const v: f32 = @floatFromInt(next.* + i);
+                    buf[2 * i] = v;
+                    buf[2 * i + 1] = v;
+                }
+                next.* += st.push(buf[0 .. n * 2]);
+            }
+        }
+    }.f;
+    fill(&s, &k, &chunk);
+    const t0 = sys.time.monotonicNs();
+    for (1..11) |i| {
+        sys.time.advanceTo(t0 + @as(i64, @intCast(i)) * 10 * std.time.ns_per_ms);
+        s.pump();
+        fill(&s, &k, &chunk);
+    }
+    const t = sys.time.monotonicNs();
+    const cl = s.clockAt(t).?;
+    var out: [1024]f32 = undefined;
+    try std.testing.expect(s.recent(t, &out));
+    try std.testing.expectEqual(@as(f32, @floatFromInt(cl.heard - 1)), out[out.len - 1]);
+    try std.testing.expectEqual(@as(f32, @floatFromInt(cl.heard - @as(i64, out.len))), out[0]);
 }
