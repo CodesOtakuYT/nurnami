@@ -264,7 +264,7 @@ fn slotFormat(f: Decoder.Frame) vk.Format {
 fn setup(s: *VideoSource, f: Decoder.Frame) !void {
     const ext: vk.Extent2D = .{ .width = f.width, .height = f.height };
     for (&s.pool) |*p| {
-        p.image_id = try s.ctx.resources.createImage(s.ctx, "media: decoded RGBA slot", .{ .format = slotFormat(f), .extent = ext, .usage = .{ .storage = true, .sampled = true }, .tiling = .device });
+        p.image_id = try s.ctx.resources.createImage(s.ctx, "media: decoded RGBA slot", .{ .format = slotFormat(f), .extent = ext, .usage = .{ .storage = true, .sampled = true, .transfer_src = true }, .tiling = .device }); // transfer_src: screenshots (Video.capture)
         p.image = s.ctx.resources.get(.image, p.image_id);
         p.sampled = try s.heap.image(s.ctx, .sampled, p.image.handle, p.image.format);
         p.storage = try s.heap.image(s.ctx, .storage, p.image.handle, p.image.format);
