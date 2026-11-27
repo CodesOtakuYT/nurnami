@@ -11,7 +11,6 @@ const std = @import("std");
 const rtm = @import("runtime");
 const media = rtm.media;
 const gpu = rtm.gpu;
-const TextLayers = @import("TextLayers.zig");
 const VectorLayers = @import("VectorLayers.zig");
 const Scene = @import("Scene.zig");
 const Export = @import("Export.zig");
@@ -46,7 +45,9 @@ pub const Op = union(enum) {
     toggle_select: Project.ClipId,
     select_all,
     toggle_snap,
-    /// The selected clip starts / ends at the frame on screen.
+    /// The selected clip starts / ends at the frame on screen (it ends half a
+    /// frame past the playhead, so the frame on screen is its last; it starts on
+    /// the playhead exactly).
     trim_in,
     trim_out,
     /// Move / trim a clip (from the timeline view's drags): the selection and
@@ -104,6 +105,8 @@ pub const Op = union(enum) {
     set_shape: struct { clip: Project.ClipId, style: Project.ShapeStyle },
     /// A text clip's words and look.
     set_text: struct { clip: Project.ClipId, words: []const u8, style: Project.TextStyle },
+    /// Fade the clip out and the one right after it in (0.5 s each): one step.
+    dip_to_black: Project.ClipId,
     /// Select a clip (null: none).
     select: ?Project.ClipId,
     /// Timeline time; `scrub` while dragging.
@@ -131,7 +134,6 @@ sel: std.ArrayList(Project.ClipId) = .empty,
 clipboard: std.ArrayList(Copied) = .empty,
 /// Drags snap to the playhead and clip edges.
 snap: bool = true,
-next_link: u64 = 1 << 40,
 canvas: [2]u32,
 /// How it was made (the player is remade with these when a project replaces it).
 opts: Options,
@@ -151,9 +153,7 @@ wave_retired: std.ArrayList(WaveImage) = .empty,
 lanes: std.ArrayList(Lane) = .empty,
 /// Dissolves as built: on `track`, clip `a` into `b` across [cut − half, cut + half).
 dissolves: std.ArrayList(Dissolve) = .empty,
-/// Text clips' pictures.
-texts: TextLayers,
-/// Shapes, drawn as vectors for the output each frame (VectorLayers).
+/// Shapes and titles, drawn as vectors for the output each frame.
 vectors: VectorLayers,
 rt: *rtm.Runtime,
 device: *rtm.Device,
@@ -163,15 +163,14 @@ exporting: ?*Export = null,
 /// and tests). Its path is owned.
 last_export: ?struct { path: []u8, outcome: enum { done, failed, cancelled }, report: Export.Report, err: ?anyerror = null } = null,
 export_path: ?[]u8 = null,
-/// A transform being dragged: shown live (composited each vsync), not an edit
-/// until `apply(.transform)`.
-live: ?struct { clip: Project.ClipId, xf: Project.Transform } = null,
-/// A title being typed: its words as they are so far (drawn so until committed).
-live_text: ?struct { clip: Project.ClipId, source: Project.SourceId } = null,
-/// A shape's look while a slider is dragged (drawn so until committed).
-live_style: ?struct { clip: Project.ClipId, style: Project.ShapeStyle } = null,
-/// The camera being dragged (likewise).
-live_camera: ?Project.Transform = null,
+/// What's shown live and isn't the project's yet — a transform or the camera
+/// being dragged, a shape's look while a slider moves, a title's words while
+/// they're typed: composited each vsync, never an edit (nor a source) until
+/// committed as one (`apply`). Changed only through `preview*` and
+/// `cancelLive`; dropped whenever the project is replaced or undone.
+live: Scene.Live = .{},
+/// The bytes of `live.words`.
+live_words: std.ArrayList(u8) = .empty,
 /// Camera mode: the monitor shows the whole scene (no camera), the camera's
 /// frame drawn over it to move, zoom and roll. Exports always go through it.
 camera_view: bool = false,
@@ -200,7 +199,7 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
         defer gpa.free(abs);
         const src = try p.addSource(.{ .path = abs, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
         // A file's video and audio, linked.
-        const link: u64 = (@as(u64, 1) << 39) + src;
+        const link = p.newLink();
         if (info.has_video) {
             if (canvas == null) canvas = info.size;
             try p.apply(.{ .place = .{ .track = 0, .source = src, .in = 0, .out = info.duration, .at = at, .link = link } });
@@ -210,8 +209,7 @@ pub fn init(gpa: std.mem.Allocator, ctx: *const gpu.Context, heap: *gpu.Heap, o:
     }
     p.clearHistory(); // the starting point isn't undoable
     if (canvas) |cv| p.settings.canvas = cv; // the first picture's size
-    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = p.settings.canvas, .opts = o, .texts = undefined, .vectors = VectorLayers.init(gpa), .rt = o.parent.rt, .device = o.parent.device };
-    s.texts = try TextLayers.init(gpa, o.font, s.canvas);
+    var s: ProjectSession = .{ .gpa = gpa, .ctx = ctx, .heap = heap, .host = host, .project = p, .player = undefined, .canvas = p.settings.canvas, .opts = o, .vectors = VectorLayers.init(gpa, o.font), .rt = o.parent.rt, .device = o.parent.device };
     try s.startPlayer(undefined);
     try s.startSources();
     return s;
@@ -234,11 +232,15 @@ pub fn deep(s: *const ProjectSession) bool {
     return false;
 }
 
-/// Per source: its picture size, thumbnails and waveform (titles: none).
+/// Per source: its picture size, thumbnails and waveform (titles: none; a file
+/// that can't be read — offline, reported when the project opened — none).
 fn startSources(s: *ProjectSession) !void {
     for (s.project.sources.items) |src| {
         const file = !src.drawn();
-        const info: ?media.tracks.Info = if (file) media.tracks.probe(s.gpa, src.path) catch null else null;
+        const info: ?media.tracks.Info = if (file) media.tracks.probe(s.gpa, src.path) catch |e| blk: {
+            std.log.warn("{s}: {t} (offline)", .{ src.path, e });
+            break :blk null;
+        } else null;
         try s.sizes.append(s.gpa, if (info) |i| i.size else s.canvas);
         try s.deeps.append(s.gpa, if (info) |i| i.deep else false);
         const th: ?*media.Thumbnails = if (info != null and src.has_video) media.Thumbnails.start(s.gpa, s.ctx, s.heap, src.path, .{}) catch null else null;
@@ -274,36 +276,33 @@ pub fn replace(s: *ProjectSession, next: Project) !void {
     s.ctx.device.deviceWaitIdle() catch {};
     s.player.destroy();
     s.stopSources();
-    s.texts.deinit(s.ctx, s.heap);
     s.project.deinit();
     s.project = next;
     s.canvas = s.project.settings.canvas;
     s.sel.clearRetainingCapacity();
     s.selected = null;
     s.clipboard.clearRetainingCapacity();
-    s.live = null;
-    s.live_camera = null;
+    // (The player is gone: the previews just go.)
+    s.live = .{};
+    s.live_words.clearRetainingCapacity();
     s.epoch += 1;
-    s.texts = try TextLayers.init(s.gpa, s.opts.font, s.canvas);
     try s.startPlayer(s);
     try s.startSources();
 }
 
-/// Media are kept by absolute path (a project opens from anywhere).
+/// Media are kept by absolute path (a project opens from anywhere: the file
+/// must be there).
 fn absolutePath(gpa: std.mem.Allocator, rt: *rtm.Runtime, path: []const u8) ![]u8 {
-    if (rt.files) |f| return f.absolute(gpa, path) catch gpa.dupe(u8, path);
-    return gpa.dupe(u8, path);
+    const f = rt.files orelse return error.NoProcess;
+    return f.absolute(gpa, path);
 }
 
-/// The canvas changed (settings, undo, redo): the player, titles and the
-/// sources' fitted sizes remade at it.
+/// The canvas changed (settings, undo, redo): the player remade at it.
 fn followSettings(s: *ProjectSession, at: i64) !void {
     if (std.meta.eql(s.canvas, s.project.settings.canvas)) return s.sync(at);
     s.ctx.device.deviceWaitIdle() catch {};
     s.player.destroy();
-    s.texts.deinit(s.ctx, s.heap);
     s.canvas = s.project.settings.canvas;
-    s.texts = try TextLayers.init(s.gpa, s.opts.font, s.canvas);
     try s.startPlayer(s);
     try s.player.seek(std.math.clamp(at, 0, @max(0, s.player.duration() - 1)), .exact);
     s.player.setPaused(true);
@@ -347,9 +346,10 @@ fn docLoad(ctx: *anyopaque, bytes: []const u8, path: []const u8) anyerror!void {
     if (missing.items.len > 0) s.sayf(.failed, "{d} file{s} not found (kept as offline)", .{ missing.items.len, if (missing.items.len == 1) "" else "s" });
 }
 
+/// Which state the document is in (undo back to the saved state is saved).
 fn docVersion(ctx: *anyopaque) u64 {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
-    return s.project.version +% (s.epoch << 40);
+    return s.project.state +% (s.epoch << 40);
 }
 
 pub const Lane = Scene.Lane;
@@ -427,49 +427,71 @@ pub fn attach(s: *ProjectSession) void {
     s.player.comp.?.transforms = .{ .ctx = s, .at = transformAt, .image = imageAt, .prepare = prepareTexts, .camera = cameraAt };
 }
 
-/// Show `xf` for `clip` now (a drag in progress), or stop (null).
-/// A title shown with `words` while they're typed (null clip: as it is). Each
-/// distinct text is a source (reused when typed again); the committed one is
-/// what `set_text` keeps.
-pub fn previewText(s: *ProjectSession, clip: ?Project.ClipId, words: []const u8) !void {
+/// A title shown with `words` while they're typed (null clip: as it is). Only
+/// shown: nothing in the project changes until `set_text` commits them.
+pub fn previewWords(s: *ProjectSession, clip: ?Project.ClipId, words: []const u8) !void {
+    defer s.player.invalidate();
     const id = clip orelse {
-        s.live_text = null;
-        s.player.invalidate();
+        s.live.words = null;
         return;
     };
-    const c = s.project.clip(id) orelse return;
-    const style = s.project.sources.items[c.source].text orelse return;
-    if (words.len == 0) return;
-    s.live_text = .{ .clip = id, .source = try s.textSource(words, style) };
+    s.live_words.clearRetainingCapacity();
+    try s.live_words.appendSlice(s.gpa, words);
+    s.live.words = .{ .clip = id, .words = s.live_words.items };
+}
+
+/// A title's words as shown now (live while typed).
+pub fn shownWords(s: *const ProjectSession, c: Project.Clip) []const u8 {
+    if (s.live.words) |l| if (l.clip == c.id) return l.words;
+    return s.project.sources.items[c.source].path;
+}
+
+/// A title shown with `style` while it's being adjusted (null: as it is).
+pub fn previewTextStyle(s: *ProjectSession, clip: ?Project.ClipId, style: Project.TextStyle) void {
+    s.live.text_style = if (clip) |c| .{ .clip = c, .style = style } else null;
     s.player.invalidate();
 }
 
-/// The source a clip shows now (a title being typed: its words so far).
-pub fn shownSource(s: *const ProjectSession, c: Project.Clip) Project.SourceId {
-    if (s.live_text) |l| if (l.clip == c.id) return l.source;
-    return c.source;
+/// A title clip's look as shown (live while adjusted).
+pub fn shownTextStyle(s: *const ProjectSession, c: Project.Clip) Project.TextStyle {
+    if (s.live.text_style) |l| if (l.clip == c.id) return l.style;
+    return s.project.sources.items[c.source].text orelse .{};
 }
 
 /// A shape shown with `style` while it's being adjusted (null: as it is).
 pub fn previewStyle(s: *ProjectSession, clip: ?Project.ClipId, style: Project.ShapeStyle) void {
-    s.live_style = if (clip) |c| .{ .clip = c, .style = style } else null;
+    s.live.style = if (clip) |c| .{ .clip = c, .style = style } else null;
     s.player.invalidate();
 }
 
 /// A shape clip's look as shown (live while adjusted).
 pub fn shownStyle(s: *const ProjectSession, clip: Project.ClipId, style: Project.ShapeStyle) Project.ShapeStyle {
-    if (s.live_style) |l| if (l.clip == clip) return l.style;
+    if (s.live.style) |l| if (l.clip == clip) return l.style;
     return style;
 }
 
+/// Show `xf` for `clip` now (a drag in progress), or stop (null).
 pub fn preview(s: *ProjectSession, clip: ?Project.ClipId, xf: Project.Transform) void {
-    s.live = if (clip) |c| .{ .clip = c, .xf = xf } else null;
+    s.live.xf = if (clip) |c| .{ .clip = c, .xf = xf } else null;
+    s.player.invalidate();
+}
+
+/// A clip's fades shown while their nodes are dragged (its animation plays on).
+pub fn previewFades(s: *ProjectSession, clip: ?Project.ClipId, fade_in: f32, fade_out: f32) void {
+    s.live.fades = if (clip) |c| .{ .clip = c, .fade_in = fade_in, .fade_out = fade_out } else null;
     s.player.invalidate();
 }
 
 /// The camera shown live while dragged (null: as it is).
 pub fn previewCamera(s: *ProjectSession, xf: ?Project.Transform) void {
-    s.live_camera = xf;
+    s.live.camera = xf;
+    s.player.invalidate();
+}
+
+/// Every preview dropped: the project shown as it is.
+pub fn cancelLive(s: *ProjectSession) void {
+    s.live = .{};
+    s.live_words.clearRetainingCapacity();
     s.player.invalidate();
 }
 
@@ -525,7 +547,7 @@ pub fn markerHere(s: *const ProjectSession) ?usize {
 
 /// The selected clip's key index at the playhead, if any.
 pub fn keyHere(s: *const ProjectSession, c: Project.Clip) ?usize {
-    return c.keys.find(c.in + (s.playhead() - c.at), key_tol);
+    return c.keys.find(c.sourceAt(s.playhead()), key_tol);
 }
 
 /// The compositor asks: lane `lane` at media time `t` — the transform of the clip
@@ -543,13 +565,7 @@ fn wrap(s: *const ProjectSession, t: i64) i64 {
 
 /// The project as the lanes show it now (live drags included).
 pub fn scene(s: *const ProjectSession) Scene {
-    return .{
-        .project = &s.project,
-        .lanes = s.lanes.items,
-        .dissolves = s.dissolves.items,
-        .live = if (s.live) |l| .{ .clip = l.clip, .xf = l.xf } else null,
-        .live_camera = s.live_camera,
-    };
+    return .{ .project = &s.project, .lanes = s.lanes.items, .dissolves = s.dissolves.items, .live = s.live };
 }
 
 /// The camera at timeline time `t` (the one being dragged, if it is).
@@ -607,37 +623,27 @@ fn isDrawn(s: *const ProjectSession, src: Project.SourceId) bool {
     return s.project.sources.items[src].drawn();
 }
 
-/// The compositor asks: lane `lane`'s own picture at `t` — a title's, if one is there.
+/// The compositor asks: lane `lane`'s own picture at `t` — the drawing of the
+/// shape or title it shows there (the scene decides), if any.
 fn imageAt(ctx: *anyopaque, lane: usize, t: i64) ?gpu.Heap.Index {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
-    if (lane >= s.lanes.items.len or s.lanes.items[lane].aux) return null;
-    const total = s.player.duration();
-    const tl = if (total > 0) @mod(t, total) else t;
-    const tr = &s.project.tracks.items[s.lanes.items[lane].track];
-    const i = tr.clipAt(tl) orelse return null;
-    const src = s.shownSource(tr.clips.items[i]);
-    if (s.project.sources.items[src].shape != null) return s.vectors.image(lane);
-    if (!s.isText(src)) return null;
-    return s.texts.image(src);
+    if (s.scene().drawnOn(lane, s.wrap(t)) == null) return null;
+    return s.vectors.image(lane);
 }
 
-/// Before compositing: every title in the project drawn (once each).
+/// Before compositing: the shapes and titles on screen drawn for this output
+/// (as vectors), each lane at the time its layer is composited at.
 fn prepareTexts(ctx: *anyopaque, p: rtm.Compositor.Prepare) anyerror!void {
     const s: *ProjectSession = @ptrCast(@alignCast(ctx));
-    for (s.project.tracks.items) |*t| if (t.kind == .video) for (t.clips.items) |c| if (s.isText(c.source)) {
-        try s.texts.ensure(p.ctx, p.heap, p.rec, p.cmd, &s.project, s.shownSource(c));
-    };
-    // Shapes on screen now: drawn for this output (as vectors).
     const sc = s.scene();
-    const total = s.player.duration();
-    const t = if (total > 0) @mod(p.t, total) else p.t;
-    for (s.lanes.items, 0..) |ln, i| {
-        if (ln.aux) continue;
-        const on = sc.clipOn(i, t) orelse continue;
-        const shape0 = s.project.sources.items[on.clip.source].shape orelse continue;
-        const shape = s.shownStyle(on.clip.id, shape0);
-        try s.vectors.draw(p.ctx, p.heap, p.rec, p.cmd, i, shape, sc.xfAt(on.clip, t), p.view, p.size);
+    s.vectors.begin();
+    for (0..s.lanes.items.len) |i| {
+        const lt = if (i < p.times.len) p.times[i] orelse continue else p.t;
+        const t = s.wrap(lt);
+        const d = sc.drawnOn(i, t) orelse continue;
+        try s.vectors.draw(p.ctx, p.heap, p.rec, p.cmd, i, d.drawing, sc.xfAt(d.clip, t), p.view, p.size);
     }
+    s.vectors.end(p.ctx, p.heap, p.rec);
 }
 
 /// Export progress (0..1) while one runs.
@@ -751,7 +757,7 @@ fn startExport(s: *ProjectSession, settings: Export.Settings) !void {
             break :st x;
         },
         .out = job_out,
-        .font = s.texts.font_bytes,
+        .font = s.opts.font,
     });
     b_owned = false;
     if (s.export_path) |p| gpa.free(p);
@@ -790,7 +796,7 @@ pub fn deinit(s: *ProjectSession) void {
     if (s.exporting) |e| e.destroy(); // stops it
     if (s.export_path) |p| s.gpa.free(p);
     s.vectors.deinit(s.ctx, s.heap);
-    s.texts.deinit(s.ctx, s.heap);
+    s.live_words.deinit(s.gpa);
     for (s.thumbs.items) |t| if (t) |x| x.destroy();
     s.thumbs.deinit(s.gpa);
     s.sizes.deinit(s.gpa);
@@ -971,6 +977,8 @@ pub const Copied = struct {
     /// Offset from the earliest copied clip.
     at: i64,
     xf: Project.Transform,
+    /// Its animation (source times: valid as they are).
+    keys: Project.Keys,
     link: u64,
 };
 
@@ -978,10 +986,24 @@ pub fn isSelected(s: *const ProjectSession, id: Project.ClipId) bool {
     return std.mem.indexOfScalar(Project.ClipId, s.sel.items, id) != null;
 }
 
-fn setSelection(s: *ProjectSession, ids: []const Project.ClipId) void {
+fn setSelection(s: *ProjectSession, ids: []const Project.ClipId) !void {
     s.sel.clearRetainingCapacity();
-    s.sel.appendSlice(s.gpa, ids) catch {};
+    try s.sel.appendSlice(s.gpa, ids);
     s.selected = if (ids.len > 0) ids[0] else null;
+}
+
+/// The clips placed by the last edits (ids from `first` on) as the selection.
+fn selectNew(s: *ProjectSession, first: Project.ClipId) !void {
+    s.sel.clearRetainingCapacity();
+    var id = first;
+    while (id < s.project.next_id) : (id += 1) if (s.project.clip(id) != null) try s.sel.append(s.gpa, id);
+    s.selected = if (s.sel.items.len > 0) s.sel.items[0] else null;
+}
+
+/// A clip's copy (for the clipboard or a duplicate), its start `first` earlier.
+fn copyOf(p: *const Project, id: Project.ClipId, first: i64) Copied {
+    const c = p.clip(id).?;
+    return .{ .track = p.find(id).?.track, .source = c.source, .in = c.in, .out = c.out, .at = c.at - first, .xf = c.xf, .keys = c.keys, .link = c.link };
 }
 
 /// The clips an edit of `ids` touches: them and, unless `alone`, their linked
@@ -1002,10 +1024,6 @@ fn expand(s: *ProjectSession, ids: []const Project.ClipId, alone: bool) ![]Proje
     return out.toOwnedSlice(s.gpa);
 }
 
-fn newLink(s: *ProjectSession) u64 {
-    s.next_link += 1;
-    return s.next_link;
-}
 
 pub fn apply(s: *ProjectSession, op: Op) !void {
     const p = &s.project;
@@ -1018,6 +1036,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
                 ids = try s.expand(s.sel.items, false);
             } else {
                 var under: std.ArrayList(Project.ClipId) = .empty;
+                errdefer under.deinit(gpa);
                 for (p.tracks.items) |*t| if (t.clipAt(head)) |i| try under.append(gpa, t.clips.items[i].id);
                 ids = try under.toOwnedSlice(gpa);
             }
@@ -1033,7 +1052,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
                 var right: u64 = 0;
                 if (c.link != 0) {
                     const g = try links.getOrPut(gpa, c.link);
-                    if (!g.found_existing) g.value_ptr.* = s.newLink();
+                    if (!g.found_existing) g.value_ptr.* = p.newLink();
                     right = g.value_ptr.*;
                 }
                 try edits.append(gpa, .{ .split = .{ .clip = id, .at = head, .right_link = right } });
@@ -1051,7 +1070,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             defer edits.deinit(gpa);
             for (ids) |id| try edits.append(gpa, .{ .remove = .{ .clip = id, .ripple = r.ripple } });
             try p.applyAll(edits.items);
-            s.setSelection(&.{});
+            try s.setSelection(&.{});
             try s.sync(head);
             s.sayf(.removed, "Removed {d} clip{s}{s}", .{ ids.len, if (ids.len == 1) "" else "s", if (r.ripple) ", gaps closed" else "" });
         },
@@ -1062,16 +1081,13 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             s.clipboard.clearRetainingCapacity();
             var first: i64 = std.math.maxInt(i64);
             for (ids) |id| first = @min(first, p.clip(id).?.at);
-            for (ids) |id| {
-                const c = p.clip(id).?;
-                try s.clipboard.append(gpa, .{ .track = p.find(id).?.track, .source = c.source, .in = c.in, .out = c.out, .at = c.at - first, .xf = c.xf, .link = c.link });
-            }
+            for (ids) |id| try s.clipboard.append(gpa, copyOf(p, id, first));
             if (op == .cut) {
                 var edits: std.ArrayList(Project.Edit) = .empty;
                 defer edits.deinit(gpa);
                 for (ids) |id| try edits.append(gpa, .{ .remove = .{ .clip = id } });
                 try p.applyAll(edits.items);
-                s.setSelection(&.{});
+                try s.setSelection(&.{});
                 try s.sync(head);
             }
             s.sayf(.nothing, "{s} {d} clip{s}", .{ if (op == .cut) "Cut" else "Copied", ids.len, if (ids.len == 1) "" else "s" });
@@ -1087,46 +1103,47 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
                 if (src.shape == null and src.text == null) break false;
             } else true;
             if (graphics) {
-                var made: std.ArrayList(Project.ClipId) = .empty;
-                defer made.deinit(gpa);
-                const ids = try gpa.dupe(Project.ClipId, s.sel.items);
-                defer gpa.free(ids);
-                for (ids) |id| {
+                // One step: every copy (its keys with it) and the tracks they need.
+                var edits: std.ArrayList(Project.Edit) = .empty;
+                defer edits.deinit(gpa);
+                var placed: std.ArrayList(Placed) = .empty;
+                defer placed.deinit(gpa);
+                var tracks_n = p.tracks.items.len;
+                for (s.sel.items) |id| {
                     const c = p.clip(id).?;
                     const from = p.find(id).?.track;
                     // The first video track above with room over [at, end).
-                    var track: ?usize = null;
-                    for (p.tracks.items[from + 1 ..], from + 1..) |t, i| if (t.kind == .video) {
-                        const free = for (t.clips.items) |o| {
-                            if (c.at < o.end() and o.at < c.end()) break false;
-                        } else true;
-                        if (free) {
-                            track = i;
-                            break;
-                        }
+                    const ti = for (from + 1..tracks_n) |i| {
+                        const kind = if (i < p.tracks.items.len) p.tracks.items[i].kind else .video;
+                        if (kind == .video and s.roomFor(i, c.at, c.len(), &.{}, placed.items)) break i;
+                    } else blk: {
+                        try edits.append(gpa, .{ .add_track = .video });
+                        tracks_n += 1;
+                        break :blk tracks_n - 1;
                     };
-                    const ti = track orelse blk: {
-                        try p.apply(.{ .add_track = .video });
-                        break :blk p.tracks.items.len - 1;
-                    };
-                    p.apply(.{ .place = .{ .track = ti, .source = c.source, .in = c.in, .out = c.out, .at = c.at, .xf = c.xf } }) catch |e| return s.refused(e);
-                    const t = &p.tracks.items[ti];
-                    const nid = t.clips.items[t.clipAt(c.at).?].id;
-                    p.apply(.{ .set_keys = .{ .clip = nid, .keys = c.keys } }) catch |e| return s.refused(e);
-                    try made.append(gpa, nid);
+                    try placed.append(gpa, .{ .track = ti, .at = c.at, .len = c.len() });
+                    try edits.append(gpa, .{ .place = .{ .track = ti, .source = c.source, .in = c.in, .out = c.out, .at = c.at, .xf = c.xf, .keys = c.keys } });
                 }
-                s.setSelection(made.items);
+                const first_new = p.next_id;
+                p.applyAll(edits.items) catch |e| return s.refused(e);
+                try s.selectNew(first_new);
                 try s.sync(head);
                 return s.sayf(.moved, "Duplicated onto a track above", .{});
             }
-            try s.apply(.copy);
-            var end: i64 = 0;
-            for (s.clipboard.items) |c| end = @max(end, c.at + (c.out - c.in));
+            // Right after itself (the clipboard stays as it is).
+            const ids = try s.expand(s.sel.items, false);
+            defer gpa.free(ids);
             var first: i64 = std.math.maxInt(i64);
-            for (s.sel.items) |id| if (p.clip(id)) |c| {
-                first = @min(first, c.at);
-            };
-            try s.pasteAt(first + end, "Duplicated");
+            for (ids) |id| first = @min(first, p.clip(id).?.at);
+            var copies: std.ArrayList(Copied) = .empty;
+            defer copies.deinit(gpa);
+            var end: i64 = 0;
+            for (ids) |id| {
+                const cp = copyOf(p, id, first);
+                end = @max(end, cp.at + (cp.out - cp.in));
+                try copies.append(gpa, cp);
+            }
+            try s.pasteCopies(copies.items, first + end, "Duplicated");
         },
         .nudge => |n| {
             if (s.sel.items.len == 0) return;
@@ -1249,21 +1266,22 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         .place => |x| {
             const src = p.sources.items[x.source];
             const len = src.duration;
-            const link = s.newLink();
+            const link = p.newLink();
             var edits: std.ArrayList(Project.Edit) = .empty;
             defer edits.deinit(gpa);
-            var placed_video: ?usize = null;
+            var added: usize = 0;
             inline for (.{ Project.Kind.video, Project.Kind.audio }) |k| if (if (k == .video) src.has_video else src.has_audio) {
-                const ti = s.trackWithRoom(k, x.at, len) orelse blk: {
-                    try p.apply(.{ .add_track = k });
-                    break :blk p.tracks.items.len - 1;
+                const ti = p.freeTrack(k, x.at, len, .{}) orelse blk: {
+                    try edits.append(gpa, .{ .add_track = k });
+                    added += 1;
+                    break :blk p.tracks.items.len + added - 1;
                 };
-                if (k == .video) placed_video = ti;
                 try edits.append(gpa, .{ .place = .{ .track = ti, .source = x.source, .in = 0, .out = len, .at = x.at, .link = link } });
             };
             if (edits.items.len == 0) return s.sayf(.refused, "Nothing to place", .{});
-            try p.applyAll(edits.items);
-            if (placed_video) |ti| s.setSelection(&.{p.tracks.items[ti].clips.items[p.tracks.items[ti].clipAt(x.at).?].id});
+            const first_new = p.next_id;
+            p.applyAll(edits.items) catch |e| return s.refused(e);
+            try s.setSelection(&.{first_new}); // the picture (placed first), or the sound
             try s.sync(head);
             s.sayf(.moved, "Placed {s}", .{std.fs.path.basename(src.path)});
         },
@@ -1276,22 +1294,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         },
         .add_text => |words| {
             const src = try s.textSource(words, .{});
-            const len: i64 = 5 * std.time.ns_per_s;
-            // The topmost video track if free there, else a new one on top.
-            var top: ?usize = null;
-            for (p.tracks.items, 0..) |*t, i| if (t.kind == .video) {
-                top = i;
-            };
-            const ti = if (top) |i| (for (p.tracks.items[i].clips.items) |c| {
-                if (head < c.end() and c.at < head + len) break null;
-            } else i) else null;
-            const track = ti orelse blk: {
-                try p.apply(.{ .add_track = .video });
-                break :blk p.tracks.items.len - 1;
-            };
-            p.apply(.{ .place = .{ .track = track, .source = src, .in = 0, .out = len, .at = head } }) catch |e| return s.refused(e);
-            s.setSelection(&.{p.tracks.items[track].clips.items[p.tracks.items[track].clipAt(head).?].id});
-            try s.sync(head);
+            try s.placeOnTop(src, .{}, head);
             s.sayf(.moved, "Added a title", .{});
         },
         .remove_source => |src| {
@@ -1301,51 +1304,37 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
                 n += @intFromBool(c.source == src);
             };
             p.apply(.{ .set_removed = .{ .source = src, .removed = true } }) catch |e| return s.refused(e);
-            s.setSelection(&.{});
+            try s.setSelection(&.{});
             try s.sync(head);
             const name = std.fs.path.basename(p.sources.items[src].path);
             if (n > 0) s.sayf(.removed, "Removed {s} and its {d} clip(s) (Ctrl+Z brings them back)", .{ name, n }) else s.sayf(.removed, "Removed {s}", .{name});
         },
         .add_shape => |kind| {
             var style: Project.ShapeStyle = .{ .kind = kind };
-            if (kind == .line or kind == .arrow) {
-                style.h = 0.05;
-                style.stroke_w = 0.008;
-            }
-            if (kind == .ellipse) style.w = 0.2 * @as(f32, @floatFromInt(s.canvas[1])) / @as(f32, @floatFromInt(s.canvas[0])); // round
+            if (kind == .line or kind == .arrow) style.stroke_w = 0.008;
             const src = try s.shapeSource(style);
-            const len: i64 = 5 * std.time.ns_per_s;
-            var top: ?usize = null;
-            for (p.tracks.items, 0..) |*t, i| if (t.kind == .video) {
-                top = i;
-            };
-            const ti = if (top) |i| (for (p.tracks.items[i].clips.items) |c| {
-                if (head < c.end() and c.at < head + len) break null;
-            } else i) else null;
-            const track = ti orelse blk: {
-                try p.apply(.{ .add_track = .video });
-                break :blk p.tracks.items.len - 1;
-            };
-            p.apply(.{ .place = .{ .track = track, .source = src, .in = 0, .out = len, .at = head } }) catch |e| return s.refused(e);
-            s.setSelection(&.{p.tracks.items[track].clips.items[p.tracks.items[track].clipAt(head).?].id});
-            try s.sync(head);
+            // Its size is its stretch (see ShapeStyle).
+            const size = Project.ShapeStyle.defaultSize(kind, s.canvas);
+            try s.placeOnTop(src, .{ .stretch_x = size[0], .stretch_y = size[1] }, head);
             s.sayf(.moved, "Added a {s}", .{@tagName(kind)});
         },
         .set_shape => |x| {
-            s.live_style = null;
+            s.live.style = null;
             if (!x.style.valid()) return s.sayf(.refused, "Not a shape that can be drawn", .{});
+            // The one source the committed look needs (previews made none).
             const src = try s.shapeSource(x.style);
             p.apply(.{ .set_text = .{ .clip = x.clip, .source = src } }) catch |e| return s.refused(e);
             s.player.invalidate();
         },
         .set_text => |x| {
-            s.live_text = null;
+            s.live.words = null;
+            if (x.words.len == 0) return s.sayf(.refused, "A title needs words", .{});
             const src = try s.textSource(x.words, x.style);
             p.apply(.{ .set_text = .{ .clip = x.clip, .source = src } }) catch |e| return s.refused(e);
             s.player.invalidate();
         },
         .camera => |xf| {
-            s.live_camera = null;
+            s.live.camera = null;
             var cam = p.camera;
             splitChange(&cam.xf, &cam.keys, cam.at(head), xf, head);
             p.apply(.{ .set_camera = cam }) catch |e| return s.refused(e);
@@ -1358,7 +1347,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
                 const c = p.clip(id) orelse return;
                 if (head < c.at or head >= c.end()) return s.sayf(.refused, "The playhead isn't on this clip", .{});
                 var k = c.keys;
-                const st = c.in + (head - c.at);
+                const st = c.sourceAt(head);
                 if (k.fieldKey(fi, st, key_tol)) |i| {
                     k.items[i].mask &= ~Project.Keys.bit(fi);
                     if (k.items[i].mask == 0) k.remove(i);
@@ -1381,8 +1370,8 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
                 const c = p.clip(id) orelse return;
                 var k = c.keys;
                 var base = c.xf;
-                const now = c.transformAt(std.math.clamp(head, c.at, c.end() - 1));
-                const st = c.in + (std.math.clamp(head, c.at, c.end() - 1) - c.at);
+                const now = c.transformAt(c.clampIn(head));
+                const st = c.sourceAt(c.clampIn(head));
                 if (k.animates(fi)) {
                     k.clearField(fi);
                     copyField(&base, now, fi); // it keeps its value here
@@ -1432,7 +1421,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             const id = which orelse s.selected orelse return s.sayf(.refused, "Select a clip first", .{});
             const c = p.clip(id) orelse return;
             var k = c.keys;
-            const st = c.in + (head - c.at);
+            const st = c.sourceAt(head);
             if (head < c.at or head >= c.end()) return s.sayf(.refused, "The playhead isn't on this clip", .{});
             if (k.find(st, key_tol)) |i| k.remove(i) else if (!k.put(.{ .t = st, .xf = c.transformAt(head) }, key_tol)) return s.sayf(.refused, "At most {d} keyframes", .{Project.Keys.max});
             p.apply(.{ .set_keys = .{ .clip = id, .keys = k } }) catch |e| return s.refused(e);
@@ -1451,7 +1440,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             const c = p.clip(id) orelse return;
             var best: ?i64 = null;
             for (c.keys.slice()) |key| {
-                const tl = c.at + (key.t - c.in);
+                const tl = c.timelineAt(key.t);
                 if (tl < c.at or tl >= c.end()) continue;
                 if (dir > 0 and tl > head + key_tol and (best == null or tl < best.?)) best = tl;
                 if (dir < 0 and tl < head - key_tol and (best == null or tl > best.?)) best = tl;
@@ -1459,29 +1448,25 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             if (best) |t| try s.player.seek(t, .exact) else s.sayf(.nothing, "No keyframe {s}", .{if (dir > 0) "after" else "before"});
         },
         .transform => |x| {
-            s.live = null;
-            // Animated: each changed property animated goes into its key at the
-            // playhead; the others into the clip itself.
-            if (p.clip(x.clip)) |c| if (c.keys.n > 0) {
-                var k = c.keys;
-                var base = c.xf;
-                const hc = std.math.clamp(head, c.at, c.end() - 1);
-                splitChange(&base, &k, c.transformAt(hc), x.xf, c.in + (hc - c.at));
-                base.fade_in = x.xf.fade_in;
-                base.fade_out = x.xf.fade_out;
-                base.dissolve = x.xf.dissolve;
-                const timing = base.fade_in != c.xf.fade_in or base.fade_out != c.xf.fade_out or base.dissolve != c.xf.dissolve;
-                p.applyAll(&.{ .{ .set_keys = .{ .clip = x.clip, .keys = k } }, .{ .set_transform = .{ .clip = x.clip, .xf = base } } }) catch |e| return s.refused(e);
-                if (timing) try s.sync(head) else s.player.invalidate();
-                return;
-            };
-            const old = (p.clip(x.clip) orelse return).xf;
-            // Fades and the dissolve go to linked clips too (a file's audio follows
-            // its picture).
-            const timing = old.fade_in != x.xf.fade_in or old.fade_out != x.xf.fade_out or old.dissolve != x.xf.dissolve;
+            s.live.xf = null;
+            s.live.fades = null;
+            const c = p.clip(x.clip) orelse return;
+            const old = c.xf;
             var edits: std.ArrayList(Project.Edit) = .empty;
             defer edits.deinit(gpa);
-            try edits.append(gpa, .{ .set_transform = .{ .clip = x.clip, .xf = x.xf } });
+            if (c.keys.n > 0) {
+                // Animated: each changed property animated goes into its key at
+                // the playhead; the others into the clip itself.
+                var k = c.keys;
+                var base = c.xf;
+                const hc = c.clampIn(head);
+                splitChange(&base, &k, c.transformAt(hc), x.xf, c.sourceAt(hc));
+                try edits.append(gpa, .{ .set_keys = .{ .clip = x.clip, .keys = k } });
+                try edits.append(gpa, .{ .set_transform = .{ .clip = x.clip, .xf = base } });
+            } else try edits.append(gpa, .{ .set_transform = .{ .clip = x.clip, .xf = x.xf } });
+            // Fades and the dissolve go to linked clips too (a file's audio follows
+            // its picture), keyed or not.
+            const timing = old.fade_in != x.xf.fade_in or old.fade_out != x.xf.fade_out or old.dissolve != x.xf.dissolve;
             if (timing) {
                 const g = try p.group(gpa, x.clip);
                 defer gpa.free(g);
@@ -1520,6 +1505,7 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
         },
         .undo, .redo => {
             (if (op == .undo) p.undo() else p.redo()) catch return s.sayf(.nothing, "Nothing to {s}", .{if (op == .undo) "undo" else "redo"});
+            s.cancelLive(); // a preview of what's no longer there
             // Drop selected clips that no longer exist.
             var i: usize = 0;
             while (i < s.sel.items.len) {
@@ -1531,7 +1517,25 @@ pub fn apply(s: *ProjectSession, op: Op) !void {
             try s.followSettings(head); // the canvas may have changed back
             s.sayf(if (op == .undo) .undone else .redone, "{s}", .{if (op == .undo) "Undone" else "Redone"});
         },
-        .select => |id| if (id) |x| s.setSelection(&.{x}) else s.setSelection(&.{}),
+        .dip_to_black => |id| {
+            const c = p.clip(id) orelse return;
+            var n = c.xf;
+            n.fade_out = 0.5;
+            n.dissolve = 0;
+            var edits: std.ArrayList(Project.Edit) = .empty;
+            defer edits.deinit(gpa);
+            try edits.append(gpa, .{ .set_transform = .{ .clip = id, .xf = n } });
+            const tr = &p.tracks.items[p.find(id).?.track];
+            const i = tr.find(id).?;
+            if (i + 1 < tr.clips.items.len and tr.clips.items[i + 1].at == c.end()) {
+                var m = tr.clips.items[i + 1].xf;
+                m.fade_in = 0.5;
+                try edits.append(gpa, .{ .set_transform = .{ .clip = tr.clips.items[i + 1].id, .xf = m } });
+            }
+            p.applyAll(edits.items) catch |e| return s.refused(e);
+            try s.sync(head);
+        },
+        .select => |id| if (id) |x| try s.setSelection(&.{x}) else try s.setSelection(&.{}),
         .seek => |sk| try s.player.seek(sk.t, if (sk.scrub) .scrub else .exact),
     }
 }
@@ -1543,64 +1547,55 @@ fn editSpan(s: *ProjectSession, x: Span, insert: bool, at: i64) !void {
     const src = p.sources.items[x.source];
     const len = x.out - x.in;
     if (len < Project.min_clip) return s.sayf(.refused, "Mark a longer span", .{});
-    // Target tracks: the first of each kind the file has (made if missing).
+    var edits: std.ArrayList(Project.Edit) = .empty;
+    defer edits.deinit(gpa);
+    // Target tracks: the first of each kind the file has (made if missing, in
+    // the same step).
     var targets: [2]?usize = .{ null, null };
+    var added: usize = 0;
     inline for (.{ Project.Kind.video, Project.Kind.audio }, 0..) |k, ki| if (if (k == .video) src.has_video else src.has_audio) {
         for (p.tracks.items, 0..) |t, i| if (t.kind == k) {
             targets[ki] = i;
             break;
         };
         if (targets[ki] == null) {
-            try p.apply(.{ .add_track = k });
-            targets[ki] = p.tracks.items.len - 1;
+            try edits.append(gpa, .{ .add_track = k });
+            added += 1;
+            targets[ki] = p.tracks.items.len + added - 1;
         }
     };
-    var edits: std.ArrayList(Project.Edit) = .empty;
-    defer edits.deinit(gpa);
-    // New ids are handed out in order (split and place take the next one): track
-    // them to refer to right parts made by splits.
-    var next = p.next_id;
     if (insert) {
-        // Every track: split what crosses the playhead, then move everything from
-        // it on later by `len` (latest first, so nothing collides).
-        var movers: std.ArrayList(struct { id: Project.ClipId, track: usize, at: i64 }) = .empty;
-        defer movers.deinit(gpa);
-        for (p.tracks.items, 0..) |*t, ti| for (t.clips.items) |c| {
-            if (c.at >= at) {
-                try movers.append(gpa, .{ .id = c.id, .track = ti, .at = c.at });
-            } else if (c.end() > at and at - c.at >= Project.min_clip and c.end() - at >= Project.min_clip) {
-                try edits.append(gpa, .{ .split = .{ .clip = c.id, .at = at, .right_link = if (c.link != 0) c.link ^ 0x5a5a else 0 } });
-                try movers.append(gpa, .{ .id = next, .track = ti, .at = at });
-                next += 1;
-            }
-        };
-        std.mem.sort(@TypeOf(movers.items[0]), movers.items, {}, struct {
-            fn later(_: void, a: @TypeOf(movers.items[0]), b: @TypeOf(movers.items[0])) bool {
-                return a.at > b.at;
-            }
-        }.later);
-        for (movers.items) |m| try edits.append(gpa, .{ .move = .{ .clip = m.id, .track = m.track, .at = m.at + len } });
+        // Every track, markers and camera keys: room opened at the playhead.
+        try edits.append(gpa, .{ .insert_space = .{ .at = at, .len = len } });
     } else {
         // The target tracks: clear [at, at+len) — trim what crosses its edges,
-        // split what spans it, remove what's inside.
+        // split what spans it (its right parts linked anew, together), remove
+        // what's inside.
         const end = at + len;
-        for (targets) |tg| if (tg) |ti| for (p.tracks.items[ti].clips.items) |c| {
+        var links: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+        defer links.deinit(gpa);
+        for (targets) |tg| if (tg) |ti| if (ti < p.tracks.items.len) for (p.tracks.items[ti].clips.items) |c| {
             if (c.end() <= at or c.at >= end) continue;
             if (c.at >= at and c.end() <= end) {
                 try edits.append(gpa, .{ .remove = .{ .clip = c.id } });
             } else if (c.at < at and c.end() > end) {
+                var right: u64 = 0;
+                if (c.link != 0) {
+                    const g = try links.getOrPut(gpa, c.link);
+                    if (!g.found_existing) g.value_ptr.* = p.newLink();
+                    right = g.value_ptr.*;
+                }
                 // Spans it: split at the end, trim the left part to the start.
-                try edits.append(gpa, .{ .split = .{ .clip = c.id, .at = end } });
-                next += 1;
-                try edits.append(gpa, .{ .trim_out = .{ .clip = c.id, .out = c.in + (at - c.at) } });
+                try edits.append(gpa, .{ .split = .{ .clip = c.id, .at = end, .right_link = right } });
+                try edits.append(gpa, .{ .trim_out = .{ .clip = c.id, .out = c.sourceAt(at) } });
             } else if (c.at < at) {
-                try edits.append(gpa, .{ .trim_out = .{ .clip = c.id, .out = c.in + (at - c.at) } });
+                try edits.append(gpa, .{ .trim_out = .{ .clip = c.id, .out = c.sourceAt(at) } });
             } else {
-                try edits.append(gpa, .{ .trim_in = .{ .clip = c.id, .in = c.in + (end - c.at) } });
+                try edits.append(gpa, .{ .trim_in = .{ .clip = c.id, .in = c.sourceAt(end) } });
             }
         };
     }
-    const link = s.newLink();
+    const link = p.newLink();
     for (targets) |tg| if (tg) |ti| try edits.append(gpa, .{ .place = .{ .track = ti, .source = x.source, .in = x.in, .out = x.out, .at = at, .link = link } });
     p.applyAll(edits.items) catch |e| return s.refused(e);
     try s.sync(at);
@@ -1622,59 +1617,83 @@ const ProjectAt = struct {
 /// free (and the right kind), else the first with room, else a new track; links
 /// renewed (pasted pairs stay linked to each other only). One undo step.
 fn pasteAt(s: *ProjectSession, at: i64, verb: []const u8) !void {
+    return s.pasteCopies(s.clipboard.items, at, verb);
+}
+
+/// `copies` at timeline time `at` (see pasteAt), with their keys: one step,
+/// the tracks they need included.
+fn pasteCopies(s: *ProjectSession, copies: []const Copied, at: i64, verb: []const u8) !void {
     const p = &s.project;
     const gpa = s.gpa;
-    if (s.clipboard.items.len == 0) return s.sayf(.refused, "Nothing to paste", .{});
+    if (copies.len == 0) return s.sayf(.refused, "Nothing to paste", .{});
     var links: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     defer links.deinit(gpa);
     var edits: std.ArrayList(Project.Edit) = .empty;
     defer edits.deinit(gpa);
     // Clips placed by this paste, per track (so the paste's own clips count as
     // taken when choosing tracks for the rest).
-    var taken: std.ArrayList(struct { track: usize, at: i64, len: i64 }) = .empty;
+    var taken: std.ArrayList(Placed) = .empty;
     defer taken.deinit(gpa);
-    for (s.clipboard.items) |c| {
-        const kind: Project.Kind = if (c.track < p.tracks.items.len) p.tracks.items[c.track].kind else if (p.sources.items[c.source].has_video) .video else .audio;
+    // Tracks this paste adds (after the project's).
+    var added: std.ArrayList(Project.Kind) = .empty;
+    defer added.deinit(gpa);
+    const n0 = p.tracks.items.len;
+    for (copies) |c| {
+        const kind: Project.Kind = if (c.track < n0) p.tracks.items[c.track].kind else if (p.sources.items[c.source].has_video) .video else .audio;
         const t0 = at + c.at;
         const len = c.out - c.in;
-        const free = struct {
-            fn f(pp: *const Project, tk: []const @TypeOf(taken.items[0]), ti: usize, a0: i64, l: i64) bool {
-                const t = &pp.tracks.items[ti];
-                for (t.clips.items) |o| if (a0 < o.end() and o.at < a0 + l) return false;
-                for (tk) |o| if (o.track == ti and a0 < o.at + o.len and o.at < a0 + l) return false;
-                return true;
+        const kindOf = struct {
+            fn f(pp: *const Project, ad: []const Project.Kind, i: usize) Project.Kind {
+                return if (i < pp.tracks.items.len) pp.tracks.items[i].kind else ad[i - pp.tracks.items.len];
             }
         }.f;
         var ti: ?usize = null;
-        if (c.track < p.tracks.items.len and p.tracks.items[c.track].kind == kind and free(p, taken.items, c.track, t0, len)) ti = c.track;
-        if (ti == null) for (p.tracks.items, 0..) |t, i| {
-            if (t.kind == kind and free(p, taken.items, i, t0, len)) {
+        if (c.track < n0 and kindOf(p, added.items, c.track) == kind and s.roomFor(c.track, t0, len, &.{}, taken.items)) ti = c.track;
+        if (ti == null) for (0..n0 + added.items.len) |i| {
+            if (kindOf(p, added.items, i) == kind and s.roomFor(i, t0, len, &.{}, taken.items)) {
                 ti = i;
                 break;
             }
         };
         if (ti == null) {
-            try p.apply(.{ .add_track = kind });
-            ti = p.tracks.items.len - 1;
+            try added.append(gpa, kind);
+            try edits.append(gpa, .{ .add_track = kind });
+            ti = n0 + added.items.len - 1;
         }
         var link: u64 = 0;
         if (c.link != 0) {
             const g = try links.getOrPut(gpa, c.link);
-            if (!g.found_existing) g.value_ptr.* = s.newLink();
+            if (!g.found_existing) g.value_ptr.* = p.newLink();
             link = g.value_ptr.*;
         }
         try taken.append(gpa, .{ .track = ti.?, .at = t0, .len = len });
-        try edits.append(gpa, .{ .place = .{ .track = ti.?, .source = c.source, .in = c.in, .out = c.out, .at = t0, .xf = c.xf, .link = link } });
+        try edits.append(gpa, .{ .place = .{ .track = ti.?, .source = c.source, .in = c.in, .out = c.out, .at = t0, .xf = c.xf, .keys = c.keys, .link = link } });
     }
     const first_new = p.next_id;
     p.applyAll(edits.items) catch |e| return s.refused(e);
-    // The pasted clips become the selection.
-    s.sel.clearRetainingCapacity();
-    var id = first_new;
-    while (id < p.next_id) : (id += 1) if (p.clip(id) != null) try s.sel.append(gpa, id);
-    s.selected = if (s.sel.items.len > 0) s.sel.items[0] else null;
+    try s.selectNew(first_new); // the pasted clips become the selection
     try s.sync(s.playhead());
-    s.sayf(.moved, "{s} {d} clip{s}", .{ verb, edits.items.len, if (edits.items.len == 1) "" else "s" });
+    s.sayf(.moved, "{s} {d} clip{s}", .{ verb, copies.len, if (copies.len == 1) "" else "s" });
+}
+
+/// A drawn clip (5 s) of `src` at `at`: on the topmost video track if it's free
+/// there, else on a new one on top — one step.
+fn placeOnTop(s: *ProjectSession, src: Project.SourceId, xf: Project.Transform, at: i64) !void {
+    const p = &s.project;
+    const len: i64 = 5 * std.time.ns_per_s;
+    var buf: [2]Project.Edit = undefined;
+    var n: usize = 0;
+    const track = p.freeTrack(.video, at, len, .{ .only_top = true }) orelse blk: {
+        buf[n] = .{ .add_track = .video };
+        n += 1;
+        break :blk p.tracks.items.len;
+    };
+    buf[n] = .{ .place = .{ .track = track, .source = src, .in = 0, .out = len, .at = at, .xf = xf } };
+    n += 1;
+    const first_new = p.next_id;
+    p.applyAll(buf[0..n]) catch |e| return s.refused(e);
+    try s.setSelection(&.{first_new});
+    try s.sync(at);
 }
 
 /// The first track of `kind` free over [at, at+len).
@@ -1692,16 +1711,6 @@ fn roomFor(s: *const ProjectSession, ti: usize, at: i64, len: i64, moving: []con
     return true;
 }
 
-fn trackWithRoom(s: *const ProjectSession, kind: Project.Kind, at: i64, len: i64) ?usize {
-    for (s.project.tracks.items, 0..) |*t, i| {
-        if (t.kind != kind) continue;
-        const free = for (t.clips.items) |c| {
-            if (at < c.end() and c.at < at + len) break false;
-        } else true;
-        if (free) return i;
-    }
-    return null;
-}
 
 /// Add files to the project (the bin), placing nothing. Not an edit (sources
 /// outlive clips); thumbnails start for each.
@@ -1717,7 +1726,14 @@ pub fn importFiles(s: *ProjectSession, files: []const []const u8) !usize {
         const abs = try absolutePath(s.gpa, s.rt, f);
         defer s.gpa.free(abs);
         const id = try s.project.addSource(.{ .path = abs, .duration = info.duration, .has_video = info.has_video, .has_audio = info.has_audio });
-        if (id < before) continue; // already in
+        if (id < before) {
+            // Already in; taken out of the bin earlier: back in (undoable).
+            if (s.project.sources.items[id].removed) {
+                s.project.apply(.{ .set_removed = .{ .source = id, .removed = false } }) catch |e| return e;
+                s.sayf(.nothing, "Restored {s} to the media bin", .{std.fs.path.basename(f)});
+            } else s.sayf(.nothing, "{s} is in the media bin already", .{std.fs.path.basename(f)});
+            continue;
+        }
         const th: ?*media.Thumbnails = if (info.has_video) media.Thumbnails.start(s.gpa, s.ctx, s.heap, f, .{}) catch null else null;
         try s.thumbs.append(s.gpa, th);
         try s.sizes.append(s.gpa, info.size);
@@ -1733,7 +1749,7 @@ pub fn importFiles(s: *ProjectSession, files: []const []const u8) !usize {
 /// A video clip's picture corners in the canvas (pixels: top-left, top-right,
 /// bottom-right, bottom-left) under `xf`, as composited: fitted, scaled and
 /// rotated about the canvas centre, offset.
-pub fn clipCorners(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4][2]f32 {
+pub fn clipCorners(s: *ProjectSession, source: Project.SourceId, xf: Project.Transform) [4][2]f32 {
     const b = s.clipBox(source, .{});
     const m = s.clipMatrix(xf);
     var out: [4][2]f32 = undefined;
@@ -1755,20 +1771,31 @@ pub fn windowFromScene(s: *const ProjectSession, pl: [4]f32) media.Composite.Aff
     return media.Composite.Affine.translate(pl[0], pl[1]).mul(media.Composite.Affine.scale(k, k)).mul(media.Composite.cameraMatrix(.{ .x = cam.x, .y = cam.y, .zoom = cam.scale, .roll = cam.rotation }, s.canvas));
 }
 
+/// A clip's box as shown now (a title being typed: its words so far), before
+/// its transform: see clipBox.
+pub fn shownBox(s: *ProjectSession, c: Project.Clip) [4]f32 {
+    const src = s.project.sources.items[c.source];
+    if (src.text) |st| {
+        const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
+        const e = s.vectors.titleExtent(s.shownWords(c), st, s.canvas) catch cs;
+        return .{ (cs[0] - e[0]) / 2, (cs[1] - e[1]) / 2, e[0], e[1] };
+    }
+    return s.clipBox(c.source, .{});
+}
+
 /// Where a video clip's picture sits in the canvas (pixels: x, y, w, h) under
 /// transform `xf` without rotation: fitted, scaled about the centre, offset.
-pub fn clipBox(s: *const ProjectSession, source: Project.SourceId, xf: Project.Transform) [4]f32 {
+pub fn clipBox(s: *ProjectSession, source: Project.SourceId, xf: Project.Transform) [4]f32 {
     const cs: [2]f32 = .{ @floatFromInt(s.canvas[0]), @floatFromInt(s.canvas[1]) };
-    // A title: its words' box (drawn at canvas scale, centred).
-    // A shape: its own size (and stroke), centred (as being resized, live).
-    if (s.project.sources.items[source].shape) |sh| {
-        const sw = sh.stroke_w * cs[1];
-        const w = (sh.w * cs[0] + sw) * xf.scale;
-        const h = (if (sh.kind == .line or sh.kind == .arrow) @max(sh.h * cs[1] * 0.2, sw * 4) else sh.h * cs[1] + sw) * xf.scale;
+    // A shape: the canvas (its size is its stretch, applied by clipMatrix).
+    if (s.project.sources.items[source].shape != null) {
+        const w = cs[0] * xf.scale;
+        const h = cs[1] * xf.scale;
         return .{ (cs[0] - w) / 2 + xf.x * cs[0], (cs[1] - h) / 2 + xf.y * cs[1], w, h };
     }
+    // A title: its words' box (as laid out, centred).
     if (s.isText(source)) {
-        const e = s.texts.extent(source) orelse cs;
+        const e = s.vectors.titleExtent(s.project.sources.items[source].path, s.project.sources.items[source].text.?, s.canvas) catch cs;
         const w = e[0] * xf.scale;
         const h = e[1] * xf.scale;
         return .{ (cs[0] - w) / 2 + xf.x * cs[0], (cs[1] - h) / 2 + xf.y * cs[1], w, h };
@@ -1787,6 +1814,7 @@ fn refused(s: *ProjectSession, e: Project.Error) void {
         error.WrongKind => "Not that kind of track",
         error.TooShort => "Too short",
         error.OutOfRange => "Past the file's ends",
+        error.RemovedSource => "That file was taken out of the media bin",
         else => @errorName(e),
     }});
 }

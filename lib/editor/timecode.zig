@@ -27,31 +27,50 @@ pub fn parse(text_in: []const u8, fps: u32, from: i64) ?i64 {
         parts[n] = p;
         n += 1;
     }
-    var ns: i64 = 0;
-    switch (n) {
-        1 => ns = seconds(parts[0]) orelse return null,
-        2 => ns = (whole(parts[0]) orelse return null) * 60 * S + (seconds(parts[1]) orelse return null),
-        3 => ns = (whole(parts[0]) orelse return null) * 3600 * S + (whole(parts[1]) orelse return null) * 60 * S + (seconds(parts[2]) orelse return null),
-        4 => {
+    // Each component bounded (no overflow, however large what's typed).
+    const ns: i64 = switch (n) {
+        1 => seconds(parts[0]) orelse return null,
+        2 => sum(&.{ scaled(whole(parts[0]), 60 * S), seconds(parts[1]) }) orelse return null,
+        3 => sum(&.{ scaled(whole(parts[0]), 3600 * S), scaled(whole(parts[1]), 60 * S), seconds(parts[2]) }) orelse return null,
+        4 => blk: {
             const f = whole(parts[3]) orelse return null;
             if (fps == 0 or f >= fps) return null;
-            ns = (whole(parts[0]) orelse return null) * 3600 * S + (whole(parts[1]) orelse return null) * 60 * S + (whole(parts[2]) orelse return null) * S + @divTrunc(f * S, fps);
+            break :blk sum(&.{ scaled(whole(parts[0]), 3600 * S), scaled(whole(parts[1]), 60 * S), scaled(whole(parts[2]), S), @divTrunc(f * S, fps) }) orelse return null;
         },
         else => return null,
-    }
-    if (sign != 0) return @max(0, from + sign * ns);
+    };
+    if (ns > max_ns) return null;
+    if (sign != 0) return std.math.clamp(from + sign * ns, 0, max_ns);
     return ns;
 }
 
+/// The longest time that can be typed: a million hours (far past any project,
+/// far from overflowing).
+pub const max_ns: i64 = 1_000_000 * 3600 * S;
+
+/// Unsigned digits only (no sign: "1:-30" isn't a time), at most 12.
 fn whole(t: []const u8) ?i64 {
-    if (t.len == 0) return null;
+    if (t.len == 0 or t.len > 12) return null;
+    for (t) |ch| if (ch < '0' or ch > '9') return null;
     return std.fmt.parseInt(i64, t, 10) catch null;
 }
 
+fn scaled(v: ?i64, k: i64) ?i64 {
+    return std.math.mul(i64, v orelse return null, k) catch null;
+}
+
+fn sum(xs: []const ?i64) ?i64 {
+    var t: i64 = 0;
+    for (xs) |x| t = std.math.add(i64, t, x orelse return null) catch return null;
+    return t;
+}
+
+/// Unsigned decimal seconds ("12", "12.5"), within max_ns.
 fn seconds(t: []const u8) ?i64 {
     if (t.len == 0) return null;
+    for (t) |ch| if ((ch < '0' or ch > '9') and ch != '.') return null;
     const v = std.fmt.parseFloat(f64, t) catch return null;
-    if (v < 0 or !std.math.isFinite(v)) return null;
+    if (!std.math.isFinite(v) or v * S > @as(f64, @floatFromInt(max_ns))) return null;
     return @intFromFloat(@round(v * S));
 }
 
@@ -66,4 +85,10 @@ test "timecodes" {
     try std.testing.expect(parse("abc", 30, 0) == null);
     try std.testing.expect(parse("", 30, 0) == null);
     try std.testing.expect(parse("1::2", 30, 0) == null);
+    // Huge or signed components: not times (and no overflow).
+    try std.testing.expect(parse("1e12", 30, 0) == null);
+    try std.testing.expect(parse("99999999999:00", 30, 0) == null);
+    try std.testing.expect(parse("999999999999:00:00", 30, 0) == null);
+    try std.testing.expect(parse("1:-30", 30, 0) == null);
+    try std.testing.expect(parse("+999999999999999", 30, 0) == null);
 }
