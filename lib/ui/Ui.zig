@@ -61,6 +61,10 @@ pub const Interaction = struct {
     scroll: f32 = 0,
     /// Where the element was laid out last frame (zero before its first layout).
     rect: Rect = .{},
+    /// How long the pointer has rested on it (0 when not hovered).
+    hover_ns: i64 = 0,
+    /// Has keyboard focus (Tab, or a click on a text input).
+    focused: bool = false,
 };
 
 pub const Key = struct { keysym: u32, codepoint: u21, repeat: bool };
@@ -132,6 +136,7 @@ const none = std.math.maxInt(u32);
 const FontKey = struct { face: Theme.Face, px: u32 };
 
 const Slot = struct { bytes: []align(16) u8, frame: u64 };
+const Target = struct { id: u64, rect: Rect, cursor: Modifier.Cursor, focusable: bool, text_input: bool };
 
 /// A scroll container's state (remembered at its identity).
 pub const ScrollState = struct {
@@ -177,7 +182,11 @@ keys_now: std.ArrayList(Key) = .empty,
 pointer: ?[2]f32 = null,
 down: bool = false,
 /// Last frame's interactive elements, in draw order (later = on top).
-targets: std.ArrayList(struct { id: u64, rect: Rect, cursor: Modifier.Cursor }) = .empty,
+targets: std.ArrayList(Target) = .empty,
+hover_since: i64 = 0,
+/// Keyboard focus (an element id), and its keys this frame if it takes text.
+focus: ?u64 = null,
+focus_keys: std.ArrayList(Key) = .empty,
 hover: ?u64 = null,
 active: ?u64 = null,
 clicked: ?u64 = null,
@@ -208,6 +217,7 @@ pub fn deinit(u: *Ui) void {
     u.stack.deinit(u.gpa);
     u.queued.deinit(u.gpa);
     u.keys_now.deinit(u.gpa);
+    u.focus_keys.deinit(u.gpa);
     u.targets.deinit(u.gpa);
     u.arena.deinit();
     u.lib.deinit();
@@ -255,6 +265,8 @@ fn processInput(u: *Ui) void {
     u.released = null;
     u.scroll = 0;
     u.keys_now.clearRetainingCapacity();
+    u.focus_keys.clearRetainingCapacity();
+    const hover_before = u.hover;
     for (u.queued.items) |e| switch (e) {
         .motion => |p| {
             u.pointer = p;
@@ -268,6 +280,8 @@ fn processInput(u: *Ui) void {
             u.down = true;
             u.active = u.hover;
             u.began = u.hover;
+            // A click focuses a text input, and takes focus from anything else.
+            u.focus = if (u.hover) |h| if (u.targetOf(h)) |t| if (t.text_input) h else null else null else null;
         } else {
             u.down = false;
             if (u.active) |a| {
@@ -283,11 +297,56 @@ fn processInput(u: *Ui) void {
             u.active = null;
         },
         .scroll => |s| u.scroll += s,
-        .key => |k| u.keys_now.append(u.gpa, k) catch @panic("oom"),
+        .key => |k| u.routeKey(k),
     };
     u.queued.clearRetainingCapacity();
     // Elements moved under a still pointer: re-hit against last frame's layout.
     if (u.pointer) |p| u.hover = u.hitTest(p);
+    if (u.hover != hover_before) u.hover_since = u.now;
+}
+
+fn targetOf(u: *const Ui, id: u64) ?Target {
+    for (u.targets.items) |t| if (t.id == id) return t;
+    return null;
+}
+
+/// Tab / Shift+Tab move focus; Enter/Space click the focused element; Escape
+/// drops focus; a focused text input takes every other key; the rest go to the app.
+fn routeKey(u: *Ui, k: Key) void {
+    const tab = 0xff09;
+    const back_tab = 0xfe20; // ISO_Left_Tab (Shift+Tab)
+    if (k.keysym == tab or k.keysym == back_tab) return u.moveFocus(k.keysym == tab);
+    const f = u.focus orelse return u.keys_now.append(u.gpa, k) catch @panic("oom");
+    const t = u.targetOf(f) orelse {
+        u.focus = null;
+        return u.keys_now.append(u.gpa, k) catch @panic("oom");
+    };
+    if (k.keysym == 0xff1b) { // Escape: leave the element (the app sees it too)
+        u.focus = null;
+        return u.keys_now.append(u.gpa, k) catch @panic("oom");
+    }
+    if (t.text_input) return u.focus_keys.append(u.gpa, k) catch @panic("oom");
+    if (!k.repeat and (k.keysym == 0xff0d or k.keysym == ' ')) {
+        u.clicked = f;
+        return;
+    }
+    u.keys_now.append(u.gpa, k) catch @panic("oom");
+}
+
+fn moveFocus(u: *Ui, forward: bool) void {
+    var order: std.ArrayList(u64) = .empty;
+    defer order.deinit(u.gpa);
+    for (u.targets.items) |t| if (t.focusable) order.append(u.gpa, t.id) catch @panic("oom");
+    if (order.items.len == 0) return;
+    const n = order.items.len;
+    const cur: ?usize = if (u.focus) |f| std.mem.indexOfScalar(u64, order.items, f) else null;
+    const next = if (cur) |c| (if (forward) (c + 1) % n else (c + n - 1) % n) else if (forward) 0 else n - 1;
+    u.focus = order.items[next];
+}
+
+/// Keys for the focused text input this frame (empty unless it has focus).
+pub fn textKeys(u: *const Ui) []const Key {
+    return u.focus_keys.items;
 }
 
 fn hitTest(u: *const Ui, p: [2]f32) ?u64 {
@@ -341,7 +400,7 @@ fn collectTargets(u: *Ui, i: u32, origin: [2]f32, clip: Rect) void {
     // Hit only where visible: clipped by every clipping ancestor.
     if (n.m.interactive) {
         const v = intersect(r, clip);
-        if (v.w > 0 and v.h > 0) u.targets.append(u.gpa, .{ .id = n.id, .rect = v, .cursor = n.m.cursor }) catch @panic("oom");
+        if (v.w > 0 and v.h > 0) u.targets.append(u.gpa, .{ .id = n.id, .rect = v, .cursor = n.m.cursor, .focusable = n.m.focusable, .text_input = n.m.text_input }) catch @panic("oom");
     }
     const inner_clip = if (n.m.clip) intersect(clip, r) else clip;
     var c = n.first;
@@ -616,6 +675,8 @@ fn interactionOf(u: *Ui, id: u64) Interaction {
         .began = u.began == id,
         .released = u.released == id,
         .scroll = if (u.hover == id) u.scroll else 0,
+        .hover_ns = if (u.hover == id) u.now - u.hover_since else 0,
+        .focused = u.focus == id,
     };
     for (u.targets.items) |t| if (t.id == id) {
         r.rect = t.rect;
@@ -940,6 +1001,8 @@ fn drawNode(u: *Ui, i: u32, parent: Painter, origin: [2]f32) void {
         p.quads.shadow(r.x * u.scale, (r.y + e * 0.4) * u.scale, r.w * u.scale, r.h * u.scale, rad * u.scale, e * 1.2 * u.scale, p.fade(.{ 0, 0, 0, 0.45 })) catch {};
     }
     if (n.m.border) |b| p.rect(r, b.color, n.m.radius);
+    // Focus ring (keyboard focus), outside the element.
+    if (u.focus == n.id) p.rect(.{ .x = r.x - 3, .y = r.y - 3, .w = r.w + 6, .h = r.h + 6 }, u.theme.colors.primary, n.m.radius + 3);
     const body: Rect = if (n.m.border) |b| .{ .x = r.x + b.width, .y = r.y + b.width, .w = r.w - 2 * b.width, .h = r.h - 2 * b.width } else r;
     switch (n.m.fill) {
         .none => {},
@@ -1220,4 +1283,30 @@ test "lazy column composes only visible rows" {
     try testing.expect(composed < 12);
     const sc = u.nodes.items[1];
     try testing.expectEqual(@as(f32, 100_000 * 20), sc.scroll.?.content);
+}
+
+test "focus: Tab walks focusable elements, Enter clicks the focused one" {
+    var u = testUi();
+    defer u.deinit();
+    var clicks: [2]u32 = .{ 0, 0 };
+    var focused: [2]bool = undefined;
+    const script = [_][]const Input{ &.{}, &.{.{ .key = .{ .keysym = 0xff09, .codepoint = 0, .repeat = false } }}, &.{.{ .key = .{ .keysym = 0xff09, .codepoint = 0, .repeat = false } }}, &.{.{ .key = .{ .keysym = 0xff0d, .codepoint = 0, .repeat = false } }} };
+    for (script) |ev| {
+        for (ev) |e| u.feed(e);
+        u.begin(.{ 200, 100 }, 1, 0);
+        {
+            const r = u.row(.{}, .{});
+            defer r.end();
+            for (0..2) |k| {
+                const b = u.box(Modifier.init().size(40, 40).clickable(), .{});
+                defer b.end();
+                if (b.interaction.clicked) clicks[k] += 1;
+                focused[k] = b.interaction.focused;
+            }
+        }
+        u.end();
+    }
+    try testing.expect(!focused[0] and focused[1]); // second Tab moved to the second
+    try testing.expectEqual([2]u32{ 0, 1 }, clicks); // Enter clicked the focused one
+    try testing.expectEqual(@as(usize, 0), u.keys().len); // consumed
 }

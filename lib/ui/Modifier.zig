@@ -66,6 +66,10 @@ alpha: f32 = 1,
 interactive: bool = false,
 /// Cursor while hovered (interactive elements).
 cursor: Cursor = .default,
+/// Reachable with Tab; Enter/Space activate it (clickable elements are).
+focusable: bool = false,
+/// Takes text while focused (keys go to it, not to the app).
+text_input: bool = false,
 /// Drawn and hit-tested with this translation (layout is unaffected).
 offset: [2]f32 = .{ 0, 0 },
 /// Takes no space in its parent (tooltips, bubbles, popups): laid out at the
@@ -180,7 +184,16 @@ pub fn alphaOf(m: Modifier, a: f32) Modifier {
 pub fn clickable(m: Modifier) Modifier {
     var r = m;
     r.interactive = true;
+    r.focusable = true;
     r.cursor = .pointer;
+    return r;
+}
+pub fn textInput(m: Modifier) Modifier {
+    var r = m;
+    r.interactive = true;
+    r.focusable = true;
+    r.text_input = true;
+    r.cursor = .text;
     return r;
 }
 pub fn hoverable(m: Modifier) Modifier {
