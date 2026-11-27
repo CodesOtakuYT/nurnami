@@ -25,8 +25,10 @@ pub const Kind = enum {
     supervisor,
     /// A test passed ("N/M name...OK").
     ok,
-    /// Something failed: a test, a panic, an error line, a leak.
+    /// Something failed: a test, a panic, a compiler error, a leak.
     failure,
+    /// What a failure says about itself ("expected 0, found 2").
+    detail,
     /// A stack frame (a source location) — after a failure or a stall.
     frame,
     /// A diagnostic about held virtual time or a waiting player.
@@ -226,15 +228,37 @@ fn progress(text: []const u8) ?[2]u32 {
 
 pub fn classify(text: []const u8) Kind {
     if (std.mem.startsWith(u8, text, "== ")) return .supervisor;
-    const fails = [_][]const u8{ "FAIL", "panic:", "error:", "Segmentation fault", "leaked", "failed command", "expected ", "error(" };
-    for (fails) |f| if (std.mem.indexOf(u8, text, f) != null) {
-        // Test totals mention "failed" too: "17 passed; 0 skipped; 1 failed."
-        return .failure;
-    };
+    // What the test runner, the compiler or the runtime call a failure — not any
+    // line with "error" in it (tests print expected errors).
+    const fails = [_][]const u8{ "FAIL (", "panic:", "Segmentation fault", "leaked", "failed command:" };
+    for (fails) |f| if (std.mem.indexOf(u8, text, f) != null) return .failure;
+    if (compileError(text)) return .failure;
+    if (std.mem.startsWith(u8, text, "error(") or std.mem.indexOf(u8, text, "] error(") != null) return .failure;
+    if (totals(text)) |t| return if (t.failed > 0) .failure else .ok;
+    if (std.mem.indexOf(u8, text, "expected ") != null and std.mem.indexOf(u8, text, ", found ") != null) return .detail;
     if (std.mem.indexOf(u8, text, "virtual time held") != null or std.mem.indexOf(u8, text, "held: ") != null) return .held;
     if (std.mem.endsWith(u8, text, "...OK") or std.mem.indexOf(u8, text, "tests passed") != null) return .ok;
     if (std.mem.indexOf(u8, text, ".zig:") != null and std.mem.indexOf(u8, text, ": 0x") != null) return .frame;
     return .output;
+}
+
+/// "path.zig:12:5: error: …" (a compiler diagnostic).
+fn compileError(text: []const u8) bool {
+    const at = std.mem.indexOf(u8, text, ": error: ") orelse return false;
+    const loc = text[0..at];
+    const zig = std.mem.indexOf(u8, loc, ".zig:") orelse return false;
+    for (loc[zig + 5 ..]) |c| if (!std.ascii.isDigit(c) and c != ':') return false;
+    return true;
+}
+
+/// "17 passed; 0 skipped; 1 failed." (the test runner's totals).
+fn totals(text: []const u8) ?struct { failed: u32 } {
+    const p = std.mem.indexOf(u8, text, " passed; ") orelse return null;
+    _ = p;
+    const f = std.mem.indexOf(u8, text, " failed") orelse return null;
+    var b = f;
+    while (b > 0 and std.ascii.isDigit(text[b - 1])) b -= 1;
+    return .{ .failed = std.fmt.parseInt(u32, text[b..f], 10) catch return null };
 }
 
 /// The runs in `path`, newest first (caller frees each and the list).
@@ -289,4 +313,15 @@ test "a run's status follows its lines, read as they're appended" {
     try std.testing.expectEqual(@as(?u8, 1), r.code);
     try std.testing.expectEqual(Kind.ok, r.lines.items[3].kind);
     try std.testing.expectEqual(Kind.supervisor, r.lines.items[4].kind);
+}
+
+test "failures are what the runner and compiler call failures" {
+    try std.testing.expectEqual(Kind.output, classify("16/21 cli.test.subcommands...error: unknown command 'nope'"));
+    try std.testing.expectEqual(Kind.output, classify("error: unexpected argument 'c'"));
+    try std.testing.expectEqual(Kind.failure, classify("FAIL (TestExpectedEqual)"));
+    try std.testing.expectEqual(Kind.failure, classify("lib/x/root.zig:12:5: error: expected type 'u8'"));
+    try std.testing.expectEqual(Kind.failure, classify("17 passed; 0 skipped; 1 failed."));
+    try std.testing.expectEqual(Kind.ok, classify("17 passed; 0 skipped; 0 failed."));
+    try std.testing.expectEqual(Kind.detail, classify("5/18 a...expected 0, found 2000000000"));
+    try std.testing.expectEqual(Kind.failure, classify("thread 1 panic: index out of bounds"));
 }

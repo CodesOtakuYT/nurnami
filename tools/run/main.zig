@@ -581,7 +581,7 @@ fn statusLine(r: *const runs.Run) void {
 
 fn printLine(l: runs.Line) void {
     const mark: []const u8 = switch (l.kind) {
-        .failure => "✗ ",
+        .failure, .detail => "✗ ",
         .supervisor => "▶ ",
         .held => "⏸ ",
         else => "  ",
@@ -656,7 +656,7 @@ fn show(gpa: std.mem.Allocator, log: []const u8, q: Query) !u8 {
     if (q.failures) {
         for (ls, 0..) |l, k| if (l.kind == .failure) {
             const end = @min(ls.len, k + 1 + @max(q.around, 12));
-            for (ls[k..end]) |x| if (x.kind == .failure or x.kind == .frame or x.kind == .output) printLine(x);
+            for (ls[k..end]) |x| if (x.kind == .failure or x.kind == .detail or x.kind == .frame or x.kind == .output) printLine(x);
             std.debug.print("  ·\n", .{});
         };
     }

@@ -224,7 +224,7 @@ pub const Dashboard = struct {
 
     fn lineColor(u: *Ui, l: runs.Line) [4]f32 {
         return switch (l.kind) {
-            .failure => stateColor(.failed),
+            .failure, .detail => stateColor(.failed),
             .supervisor => u.theme.colors.primary,
             .held => stateColor(.stalled),
             .ok => .{ 0.55, 0.80, 0.60, 1 },
