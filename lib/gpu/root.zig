@@ -50,6 +50,8 @@ pub const Scope = struct {
 
     pub const compute_write: Scope = .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_storage_write = true } };
     pub const compute_sample: Scope = .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_sampled_read = true } };
+    /// Storage reads in compute (buffers by device address, storage images).
+    pub const compute_read: Scope = .{ .stage = .{ .compute_shader = true }, .access = .{ .shader_storage_read = true } };
     pub const fragment_sample: Scope = .{ .stage = .{ .fragment_shader = true }, .access = .{ .shader_sampled_read = true } };
     pub const attachment_write: Scope = .{ .stage = .{ .color_attachment_output = true }, .access = .{ .color_attachment_write = true } };
     pub const transfer_write: Scope = .{ .stage = .{ .clear = true, .copy = true }, .access = .{ .transfer_write = true } };

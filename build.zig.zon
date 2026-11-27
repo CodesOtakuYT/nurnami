@@ -32,6 +32,10 @@
             .url = "https://registry.npmjs.org/lucide-static/-/lucide-static-1.81.0.tgz",
             .hash = "N-V-__8AAO2wegPdb3V13Ihp7C0oJ-mWbkw_bY72cVKZbsB8",
         },
+        .thorvg = .{
+            .url = "https://github.com/thorvg/thorvg/archive/refs/tags/v1.1.4.tar.gz",
+            .hash = "N-V-__8AAPqB1QASd6I2iKmld-xK5b0zcAOogs9Yfox7ZCtv",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "shaders" },
 }

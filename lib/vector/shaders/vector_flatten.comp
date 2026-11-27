@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "vector_common.glsl"
+// Per curve: into line segments in pixel space (lines: 1, cubics: 16, de Casteljau).
+layout(local_size_x = 64) in;
+const uint cubic_segs = 16u;
+vec2 cubic(vec2 a, vec2 b, vec2 c, vec2 d, float t) {
+    float u = 1.0 - t;
+    return u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n_curves) return;
+    Curve c = p.curves.c[i];
+    Shape s = p.shapes.s[c.shape];
+    vec2 a = toPixels(s, p.points.p[c.p]);
+    if (c.kind == 1u) {
+        p.segs.s[c.seg] = vec4(a, toPixels(s, p.points.p[c.p + 1]));
+        return;
+    }
+    vec2 b = toPixels(s, p.points.p[c.p + 1]);
+    vec2 cc = toPixels(s, p.points.p[c.p + 2]);
+    vec2 d = toPixels(s, p.points.p[c.p + 3]);
+    vec2 prev = a;
+    for (uint k = 1; k <= cubic_segs; k++) {
+        vec2 q = cubic(a, b, cc, d, float(k) / float(cubic_segs));
+        p.segs.s[c.seg + k - 1] = vec4(prev, q);
+        prev = q;
+    }
+}

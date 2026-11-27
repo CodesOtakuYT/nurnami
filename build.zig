@@ -26,6 +26,9 @@ const Lib = struct {
     /// GLSL files in lib/<name>/shaders/, compiled to SPIR-V and imported as "spirv"
     /// (`spirv.@"fill.comp"` is a 4-byte-aligned SPIR-V slice).
     shaders: []const []const u8 = &.{},
+    /// C/C++ glue in lib/<name>/ compiled into the module against its vendored
+    /// libraries' headers (with their flags).
+    cpp_sources: []const []const u8 = &.{},
 };
 
 /// Layer table, bottom to top. Order matters: a lib may only depend on libs above it in this list.
@@ -70,6 +73,9 @@ const libs = [_]Lib{
     // L2 — GPU-backed subsystems
     .{ .name = "text", .deps = &.{"gpu"}, .c_libs = &.{ "freetype2", "harfbuzz", "icu-uc", "libunibreak", "fribidi" } },
     // Declarative UI (Compose-style): layout, state, interaction, widgets.
+    // Vector graphics: SVG/Lottie documents (ThorVG's model) rendered by our GPU
+    // path rasterizer.
+    .{ .name = "vector", .deps = &.{ "sys", "gpu", "geom" }, .vendored = &.{"thorvg"}, .cpp_sources = &.{"tvg_glue.cpp"}, .shaders = &.{ "vector_bounds.comp", "vector_flatten.comp", "vector_raster.comp" } },
     .{ .name = "ui", .deps = &.{ "gpu", "text", "geom" } },
     .{ .name = "media", .deps = &.{ "sys", "gpu", "formats", "container" }, .c_from = "container", .shaders = &.{"mix.comp"} },
     .{ .name = "ml", .deps = &.{"gpu"} },
@@ -197,8 +203,13 @@ pub fn build(b: *std.Build) void {
             for (l.c_headers) |dir| tc.addSystemIncludePath(.{ .cwd_relative = dir }); // headers only
             for (l.vendored) |v| {
                 const vl = vendoredLib(b, v, target, optimize);
-                tc.addIncludePath(vl.include);
+                for (vl.includes) |i| tc.addIncludePath(i);
                 m.linkLibrary(vl.lib);
+                // This lib's own C/C++ glue, compiled against the vendored headers.
+                for (l.cpp_sources) |src| {
+                    for (vl.includes) |i| m.addIncludePath(i);
+                    m.addCSourceFile(.{ .file = b.path(b.fmt("lib/{s}/{s}", .{ l.name, src })), .flags = vl.flags });
+                }
             }
             tc.addIncludePath(libdrm.path("include/drm")); // pinned drm_fourcc.h
             if (l.wayland_protocols.len > 0) {
@@ -214,6 +225,7 @@ pub fn build(b: *std.Build) void {
 
         m.addImport("test_fonts", test_fonts);
         m.addImport("test_media", test_media);
+        m.addAnonymousImport("test_shapes_svg", .{ .root_source_file = b.path("tests/vector/shapes.svg") });
         const t = b.addTest(.{ .name = l.name, .root_module = m });
         // Suites that open windows (compositor) or play audio run only on request.
         const gui = comptime for ([_][]const u8{ "wl", "present", "audio", "runtime" }) |g| {
@@ -336,49 +348,85 @@ pub fn shaderModule(b: *std.Build, dir: []const u8, files: []const []const u8, o
 /// hand-written file lists; adding a library is one entry.
 const Vendored = struct {
     name: []const u8,
-    /// Directory (in the package) whose sources are compiled, recursively.
-    src_dir: []const u8,
+    /// Directories (in the package) whose sources are compiled, recursively.
+    src_dirs: []const []const u8,
+    /// Paths (in the package) left out: subtrees or files.
+    exclude: []const []const u8 = &.{},
     /// Source extensions to compile (headers are never listed).
     exts: []const []const u8,
     flags: []const []const u8 = &.{},
     cpp: bool = false,
-    /// Include root (in the package) for the library and its users.
-    include: []const u8 = "",
+    /// Include roots (in the package) for the library and its users.
+    includes: []const []const u8 = &.{""},
+    /// Contents of a generated `config.h` on the include path (build options).
+    config_h: ?[]const u8 = null,
 };
 
 const vendored = [_]Vendored{
-    .{ .name = "yoga", .src_dir = "yoga", .exts = &.{".cpp"}, .flags = &.{ "-std=c++20", "-fno-exceptions", "-fno-rtti" }, .cpp = true },
+    .{ .name = "yoga", .src_dirs = &.{"yoga"}, .exts = &.{".cpp"}, .flags = &.{ "-std=c++20", "-fno-exceptions", "-fno-rtti" }, .cpp = true },
+    // ThorVG: SVG + Lottie scene model (lib/vector walks it; our GPU renders it).
+    // The CPU engine is built as the tests' independent reference rasterizer.
+    .{
+        .name = "thorvg",
+        .src_dirs = &.{ "src/common", "src/renderer", "src/modules/svg", "src/modules/lottie", "src/modules/raw" },
+        .exclude = &.{ "src/renderer/gpu_engine", "src/modules/lottie/jerryscript", "src/modules/lottie/tvgLottieExpressions.cpp" },
+        .exts = &.{".cpp"},
+        .flags = &.{ "-std=c++14", "-fno-exceptions", "-fno-rtti", "-fno-math-errno", "-DTVG_STATIC", "-Wno-unknown-pragmas" },
+        .cpp = true,
+        .includes = &.{ "inc", "src/common", "src/renderer", "src/renderer/cpu_engine", "src/modules/svg", "src/modules/lottie", "src/modules/lottie/rapidjson", "src/modules/raw" },
+        .config_h =
+        \\#define THORVG_VERSION_STRING "1.1.4"
+        \\#define THORVG_CPU_ENGINE_SUPPORT 1
+        \\#define THORVG_SVG_LOADER_SUPPORT 1
+        \\#define THORVG_LOTTIE_LOADER_SUPPORT 1
+        \\#define THORVG_FILE_IO_SUPPORT 1
+        \\
+        ,
+    },
 };
 
-fn vendoredLib(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) struct { lib: *std.Build.Step.Compile, include: std.Build.LazyPath } {
+const VendoredBuild = struct { lib: *std.Build.Step.Compile, includes: []const std.Build.LazyPath, flags: []const []const u8 };
+
+fn vendoredLib(b: *std.Build, name: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) VendoredBuild {
     const v = for (vendored) |v| {
         if (std.mem.eql(u8, v.name, name)) break v;
     } else std.debug.panic("unknown vendored library {s}", .{name});
     const dep = b.dependency(v.name, .{});
     const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libcpp = v.cpp, .link_libc = !v.cpp });
-    mod.addIncludePath(dep.path(v.include));
+    var incs: std.ArrayList(std.Build.LazyPath) = .empty;
+    for (v.includes) |i| incs.append(b.allocator, dep.path(i)) catch @panic("oom");
+    if (v.config_h) |text| {
+        const wf = b.addWriteFiles();
+        _ = wf.add("config.h", text);
+        incs.append(b.allocator, wf.getDirectory()) catch @panic("oom");
+    }
+    for (incs.items) |i| mod.addIncludePath(i);
     mod.addCSourceFiles(.{ .root = dep.path(""), .files = sources(b, dep, v), .flags = v.flags });
     const lib = b.addLibrary(.{ .name = v.name, .linkage = .static, .root_module = mod });
-    return .{ .lib = lib, .include = dep.path(v.include) };
+    return .{ .lib = lib, .includes = incs.items, .flags = v.flags };
 }
 
 /// Every source under `v.src_dir` in the fetched package, sorted (stable order).
 fn sources(b: *std.Build, dep: *std.Build.Dependency, v: Vendored) []const []const u8 {
     const io = b.graph.io;
-    const root = dep.builder.root.join(b.allocator, v.src_dir) catch @panic("oom");
-    var dir = root.root_dir.handle.openDir(io, root.sub_path, .{ .iterate = true }) catch |e|
-        std.debug.panic("vendored {s}: open {s}: {t}", .{ v.name, v.src_dir, e });
-    defer dir.close(io);
-    var walker = dir.walk(b.allocator) catch @panic("oom");
-    defer walker.deinit(io);
     var list: std.ArrayList([]const u8) = .empty;
-    while (walker.next(io) catch |e| std.debug.panic("vendored {s}: walk: {t}", .{ v.name, e })) |entry| {
-        if (entry.kind != .file) continue;
-        for (v.exts) |ext| if (std.mem.endsWith(u8, entry.basename, ext)) {
-            list.append(b.allocator, b.pathJoin(&.{ v.src_dir, entry.path })) catch @panic("oom");
-        };
+    for (v.src_dirs) |src_dir| {
+        const root = dep.builder.root.join(b.allocator, src_dir) catch @panic("oom");
+        var dir = root.root_dir.handle.openDir(io, root.sub_path, .{ .iterate = true }) catch |e|
+            std.debug.panic("vendored {s}: open {s}: {t}", .{ v.name, src_dir, e });
+        defer dir.close(io);
+        var walker = dir.walk(b.allocator) catch @panic("oom");
+        defer walker.deinit(io);
+        walk: while (walker.next(io) catch |e| std.debug.panic("vendored {s}: walk: {t}", .{ v.name, e })) |entry| {
+            if (entry.kind != .file) continue;
+            const rel = b.pathJoin(&.{ src_dir, entry.path });
+            for (v.exclude) |x| if (std.mem.startsWith(u8, rel, x)) continue :walk;
+            for (v.exts) |ext| if (std.mem.endsWith(u8, entry.basename, ext)) {
+                list.append(b.allocator, rel) catch @panic("oom");
+            };
+        }
     }
-    if (list.items.len == 0) std.debug.panic("vendored {s}: no sources under {s}", .{ v.name, v.src_dir });
+    if (list.items.len == 0) std.debug.panic("vendored {s}: no sources", .{v.name});
     std.mem.sort([]const u8, list.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);

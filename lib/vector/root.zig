@@ -1,0 +1,430 @@
+//! L2 — vector graphics: SVG and Lottie documents drawn by our GPU path renderer.
+//!
+//!   Doc       a loaded document (ThorVG's scene model and animation evaluator,
+//!             through tvg_glue): size, frames, `setFrame`.
+//!   Scene     one frame as GPU-ready arrays: shapes (transform, paints, stroke),
+//!             their points and curves, paints and gradient stops. Built by walking
+//!             the document — parsing/marshaling only; no geometry math on the CPU.
+//!   Renderer  records the frame into a storage image (linear, premultiplied):
+//!             bounds (per shape), flatten (per curve), raster (per pixel: exact
+//!             area coverage for fills, distance coverage for strokes, gradients,
+//!             "over" in registers). See shaders/.
+//!
+//! Not yet: clip paths / masks / mattes, blend modes, dashes, exact stroke joins
+//! and caps (strokes are distance-based: round joins and caps).
+const std = @import("std");
+const gpu = @import("gpu");
+const c = @import("c");
+const spirv = @import("spirv");
+const vk = gpu.vk;
+
+pub const Doc = struct {
+    handle: *c.nvv_doc,
+
+    pub const Kind = enum { svg, lottie };
+
+    /// Parse `bytes` (copied).
+    pub fn load(bytes: []const u8, kind: Kind) !Doc {
+        const h = c.nvv_load(bytes.ptr, bytes.len, switch (kind) {
+            .svg => "svg",
+            .lottie => "lottie",
+        }) orelse return error.InvalidDocument;
+        return .{ .handle = h };
+    }
+
+    pub fn deinit(d: Doc) void {
+        c.nvv_free(d.handle);
+    }
+
+    /// Intrinsic size (document units).
+    pub fn size(d: Doc) [2]f32 {
+        var w: f32 = 0;
+        var h: f32 = 0;
+        c.nvv_size(d.handle, &w, &h);
+        return .{ w, h };
+    }
+
+    /// Frames (Lottie; 0 for static documents) and duration in seconds.
+    pub fn frames(d: Doc) f32 {
+        return c.nvv_frames(d.handle);
+    }
+    pub fn duration(d: Doc) f32 {
+        return c.nvv_duration(d.handle);
+    }
+
+    pub fn setFrame(d: Doc, frame: f32) !void {
+        if (c.nvv_set_frame(d.handle, frame) != 0) return error.Frame;
+    }
+
+    /// The current frame as GPU-ready arrays.
+    pub fn scene(d: Doc, gpa: std.mem.Allocator) !Scene {
+        var s: Scene = .{ .gpa = gpa };
+        errdefer s.deinit();
+        var ctx: Collect = .{ .s = &s };
+        c.nvv_walk(d.handle, Collect.emit, &ctx);
+        if (ctx.failed) return error.OutOfMemory;
+        return s;
+    }
+};
+
+// GPU structs: field order and scalar layout match shaders/vector_common.glsl.
+pub const Shape = extern struct {
+    m: [6]f32,
+    pt_start: u32,
+    pt_count: u32,
+    curve_start: u32,
+    curve_count: u32,
+    seg_start: u32,
+    seg_count: u32,
+    fill_paint: u32,
+    stroke_paint: u32,
+    fill_rule: u32,
+    stroke_width: f32,
+    opacity: f32,
+    /// Leading segments a stroke follows (the rest close open subpaths for the fill).
+    stroke_segs: u32,
+};
+const ShapeOut = extern struct { bbox: [4]f32, inv: [6]f32, stroke_half: f32 };
+pub const Curve = extern struct { shape: u32, kind: u32, p: u32, seg: u32 };
+pub const Paint = extern struct {
+    kind: u32,
+    spread: u32,
+    color: [4]f32,
+    g: [6]f32,
+    m: [6]f32,
+    stop_start: u32,
+    stop_count: u32,
+};
+pub const Stop = extern struct { color: [4]f32, offset: f32 };
+
+pub const none: u32 = std.math.maxInt(u32);
+pub const cubic_segments = 16; // matches vector_flatten.comp
+
+/// One frame of a document, ready to upload.
+pub const Scene = struct {
+    gpa: std.mem.Allocator,
+    shapes: std.ArrayList(Shape) = .empty,
+    points: std.ArrayList([2]f32) = .empty,
+    curves: std.ArrayList(Curve) = .empty,
+    paints: std.ArrayList(Paint) = .empty,
+    stops: std.ArrayList(Stop) = .empty,
+    segments: u32 = 0,
+
+    pub fn deinit(s: *Scene) void {
+        s.shapes.deinit(s.gpa);
+        s.points.deinit(s.gpa);
+        s.curves.deinit(s.gpa);
+        s.paints.deinit(s.gpa);
+        s.stops.deinit(s.gpa);
+    }
+
+    fn addPaint(s: *Scene, p: c.nvv_paint, opacity_rgba: bool) !u32 {
+        _ = opacity_rgba;
+        if (p.kind == c.NVV_PAINT_NONE) return none;
+        const start: u32 = @intCast(s.stops.items.len);
+        if (p.n_stops > 0) for (p.stops[0..p.n_stops]) |st| try s.stops.append(s.gpa, .{ .color = rgba(st.r, st.g, st.b, st.a), .offset = st.offset });
+        try s.paints.append(s.gpa, .{
+            .kind = p.kind,
+            .spread = p.spread,
+            .color = rgba(p.rgba[0], p.rgba[1], p.rgba[2], p.rgba[3]),
+            .g = p.geom,
+            .m = p.m,
+            .stop_start = start,
+            .stop_count = p.n_stops,
+        });
+        return @intCast(s.paints.items.len - 1);
+    }
+
+    fn rgba(r: u8, g: u8, b: u8, a: u8) [4]f32 {
+        return .{ @as(f32, @floatFromInt(r)) / 255, @as(f32, @floatFromInt(g)) / 255, @as(f32, @floatFromInt(b)) / 255, @as(f32, @floatFromInt(a)) / 255 };
+    }
+
+    /// Path commands → points + curves (lines and cubics; closes add a line back).
+    fn addShape(s: *Scene, sh: *const c.nvv_shape) !void {
+        const shape_index: u32 = @intCast(s.shapes.items.len);
+        const pt_start: u32 = @intCast(s.points.items.len);
+        const curve_start: u32 = @intCast(s.curves.items.len);
+        const seg_start = s.segments;
+        const pts: [*]const [2]f32 = @ptrCast(sh.pts);
+        var pi: usize = 0;
+        var start: ?u32 = null; // subpath start point index
+        var cur: ?u32 = null;
+        // Open subpaths: (end, start) point pairs the *fill* closes after all strokes.
+        var closes: std.ArrayList([2]u32) = .empty;
+        defer closes.deinit(s.gpa);
+        for (sh.cmds[0..sh.n_cmds]) |cmd| switch (cmd) {
+            1 => { // move (ends an open subpath: the fill closes it)
+                if (cur != null and start != null and cur.? != start.?) try closes.append(s.gpa, .{ cur.?, start.? });
+                try s.points.append(s.gpa, pts[pi]);
+                pi += 1;
+                cur = @intCast(s.points.items.len - 1);
+                start = cur;
+            },
+            2 => { // line
+                try s.points.append(s.gpa, pts[pi]);
+                pi += 1;
+                if (cur) |p0| try s.addCurve(shape_index, 1, p0);
+                cur = @intCast(s.points.items.len - 1);
+            },
+            3 => { // cubic
+                for (0..3) |k| try s.points.append(s.gpa, pts[pi + k]);
+                pi += 3;
+                if (cur) |p0| {
+                    // Cubics read 4 consecutive points: make p0 adjacent to its controls.
+                    if (p0 != s.points.items.len - 4) {
+                        try s.points.insert(s.gpa, s.points.items.len - 3, s.points.items[p0]);
+                    }
+                    try s.addCurve(shape_index, 3, @intCast(s.points.items.len - 4));
+                }
+                cur = @intCast(s.points.items.len - 1);
+            },
+            0 => if (cur != null and start != null) { // close: line back to the start
+                try s.points.append(s.gpa, s.points.items[cur.?]);
+                try s.points.append(s.gpa, s.points.items[start.?]);
+                try s.addCurve(shape_index, 1, @intCast(s.points.items.len - 2));
+                cur = start;
+            },
+            else => {},
+        };
+        if (cur != null and start != null and cur.? != start.?) try closes.append(s.gpa, .{ cur.?, start.? });
+        // Fills close every subpath implicitly (winding needs closed loops); strokes
+        // must not follow those edges, so they come last.
+        const stroke_segs = s.segments - seg_start;
+        for (closes.items) |cl| {
+            try s.points.append(s.gpa, s.points.items[cl[0]]);
+            try s.points.append(s.gpa, s.points.items[cl[1]]);
+            try s.addCurve(shape_index, 1, @intCast(s.points.items.len - 2));
+        }
+        try s.shapes.append(s.gpa, .{
+            .m = sh.m,
+            .pt_start = pt_start,
+            .pt_count = @as(u32, @intCast(s.points.items.len)) - pt_start,
+            .curve_start = curve_start,
+            .curve_count = @as(u32, @intCast(s.curves.items.len)) - curve_start,
+            .seg_start = seg_start,
+            .seg_count = s.segments - seg_start,
+            .fill_paint = try s.addPaint(sh.fill, false),
+            .stroke_paint = if (sh.stroke_width > 0) try s.addPaint(sh.stroke, false) else none,
+            .fill_rule = sh.fill_rule,
+            .stroke_width = sh.stroke_width,
+            .opacity = sh.opacity,
+            .stroke_segs = stroke_segs,
+        });
+    }
+
+    fn addCurve(s: *Scene, shape: u32, kind: u32, p: u32) !void {
+        try s.curves.append(s.gpa, .{ .shape = shape, .kind = kind, .p = p, .seg = s.segments });
+        s.segments += if (kind == 3) cubic_segments else 1;
+    }
+};
+
+const Collect = struct {
+    s: *Scene,
+    failed: bool = false,
+
+    fn emit(ctx: ?*anyopaque, sh: [*c]const c.nvv_shape) callconv(.c) void {
+        const self: *Collect = @ptrCast(@alignCast(ctx));
+        self.s.addShape(sh) catch {
+            self.failed = true;
+        };
+    }
+};
+
+/// Records vector scenes into images on one device.
+pub const Renderer = struct {
+    bounds: gpu.Shader.Ref,
+    flatten: gpu.Shader.Ref,
+    raster: gpu.Shader.Ref,
+
+    pub fn init(ctx: *const gpu.Context) !Renderer {
+        return .{
+            .bounds = try gpu.Shader.create(ctx, spirv.@"vector_bounds.comp"),
+            .flatten = try gpu.Shader.create(ctx, spirv.@"vector_flatten.comp"),
+            .raster = try gpu.Shader.create(ctx, spirv.@"vector_raster.comp"),
+        };
+    }
+
+    pub fn deinit(r: *Renderer, ctx: *const gpu.Context) void {
+        gpu.Shader.destroy(ctx, r.bounds);
+        gpu.Shader.destroy(ctx, r.flatten);
+        gpu.Shader.destroy(ctx, r.raster);
+    }
+
+    /// Document → pixel mapping: scale then offset.
+    pub const View = struct { scale: [2]f32, offset: [2]f32 = .{ 0, 0 } };
+
+    /// The view that fits a `doc_size` document into `size` pixels, centered.
+    pub fn fit(doc_size: [2]f32, size: [2]u32) View {
+        const w: f32 = @floatFromInt(size[0]);
+        const h: f32 = @floatFromInt(size[1]);
+        const k = if (doc_size[0] > 0 and doc_size[1] > 0) @min(w / doc_size[0], h / doc_size[1]) else 1;
+        return .{ .scale = .{ k, k }, .offset = .{ (w - doc_size[0] * k) / 2, (h - doc_size[1] * k) / 2 } };
+    }
+
+    /// Record `scene` into the storage image at heap slot `target` (`size` pixels,
+    /// rgba16f; every pixel written). The heap must be bound. Data goes through the
+    /// recorder's upload ring (valid for this submission).
+    pub fn record(r: *const Renderer, ctx: *const gpu.Context, rec: *gpu.Recorder, cmd: vk.CommandBufferProxy, s: *const Scene, target: gpu.Heap.Index, size: [2]u32, view: View) !void {
+        const Up = struct {
+            fn bytes(rc: *gpu.Recorder, cx: *const gpu.Context, data: []const u8) !u64 {
+                const chunk = try rc.upload(cx, @max(16, data.len), 16);
+                @memcpy(chunk.mapped[0..data.len], data);
+                return chunk.address;
+            }
+        };
+        const shapes = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.shapes.items));
+        const points = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.points.items));
+        const curves = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.curves.items));
+        const paints = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.paints.items));
+        const stops = try Up.bytes(rec, ctx, std.mem.sliceAsBytes(s.stops.items));
+        // GPU-written scratch (also from the ring: lives until this submission is done).
+        const outs = (try rec.upload(ctx, @max(16, s.shapes.items.len * @sizeOf(ShapeOut)), 16)).address;
+        const segs = (try rec.upload(ctx, @max(16, @as(usize, s.segments) * 16), 16)).address;
+        const Push = extern struct {
+            shapes: u64,
+            outs: u64,
+            curves: u64,
+            points: u64,
+            segs: u64,
+            paints: u64,
+            stops: u64,
+            n_shapes: u32,
+            n_curves: u32,
+            view_scale: [2]f32,
+            view_offset: [2]f32,
+            target: u32,
+            size: [2]u32,
+        };
+        const push: Push = .{
+            .shapes = shapes,
+            .outs = outs,
+            .curves = curves,
+            .points = points,
+            .segs = segs,
+            .paints = paints,
+            .stops = stops,
+            .n_shapes = @intCast(s.shapes.items.len),
+            .n_curves = @intCast(s.curves.items.len),
+            .view_scale = view.scale,
+            .view_offset = view.offset,
+            .target = target.slot(),
+            .size = size,
+        };
+        const n_shapes: u32 = @intCast(s.shapes.items.len);
+        const n_curves: u32 = @intCast(s.curves.items.len);
+        gpu.Shader.bindCompute(cmd, r.bounds);
+        gpu.Heap.push(cmd, &push);
+        cmd.dispatch((n_shapes + 63) / 64, 1, 1);
+        gpu.Shader.bindCompute(cmd, r.flatten);
+        gpu.Heap.push(cmd, &push);
+        cmd.dispatch((n_curves + 63) / 64, 1, 1);
+        gpu.barrier(cmd, gpu.Scope.compute_write, gpu.Scope.compute_read);
+        gpu.Shader.bindCompute(cmd, r.raster);
+        gpu.Heap.push(cmd, &push);
+        cmd.dispatch((size[0] + 15) / 16, (size[1] + 15) / 16, 1);
+    }
+};
+
+test "svg → scene: shapes, curves, paints" {
+    const svg =
+        \\<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
+        \\  <rect x="2" y="2" width="28" height="28" fill="#ff0000"/>
+        \\  <circle cx="48" cy="16" r="12" fill="#0000ff" stroke="#00ff00" stroke-width="2"/>
+        \\</svg>
+    ;
+    const d = try Doc.load(svg, .svg);
+    defer d.deinit();
+    try std.testing.expectEqual([2]f32{ 64, 32 }, d.size());
+    var s = try d.scene(std.testing.allocator);
+    defer s.deinit();
+    try std.testing.expectEqual(@as(usize, 2), s.shapes.items.len);
+    try std.testing.expect(s.shapes.items[0].fill_paint != none and s.shapes.items[0].stroke_paint == none);
+    try std.testing.expect(s.shapes.items[1].stroke_paint != none);
+    try std.testing.expect(s.segments > 4 + 4 * cubic_segments - 1); // rect edges + circle cubics
+}
+
+test "GPU render matches ThorVG's CPU reference" {
+    const gpa = std.testing.allocator;
+    const svg = @embedFile("test_shapes_svg");
+    const d = try Doc.load(svg, .svg);
+    defer d.deinit();
+    var s = try d.scene(gpa);
+    defer s.deinit();
+
+    var single: gpu.Single = undefined;
+    try single.init(gpa, .{});
+    defer single.deinit(gpa);
+    const ctx = &single.ctx;
+    var heap = try gpu.Heap.init(ctx, gpa);
+    defer heap.deinit(ctx, gpa);
+    var rec = try gpu.Recorder.init(ctx, gpa, ctx.main);
+    defer rec.deinit(ctx);
+    var r = try Renderer.init(ctx);
+    defer r.deinit(ctx);
+
+    const n = 128;
+    const img_id = try ctx.resources.createImage(ctx, "test: vector target", .{ .format = .r16g16b16a16_sfloat, .extent = .{ .width = n, .height = n }, .usage = .{ .storage = true } });
+    defer ctx.resources.destroy(ctx, .image, img_id);
+    const img = ctx.resources.get(.image, img_id);
+    const slot = try heap.image(ctx, .storage, img.handle, img.format);
+    defer heap.release(slot);
+    const cmd = try rec.begin(ctx);
+    img.initBarrier(cmd, gpu.Scope.compute_write);
+    heap.bind(cmd);
+    try r.record(ctx, &rec, cmd, &s, slot, .{ n, n }, Renderer.fit(d.size(), .{ n, n }));
+    try rec.wait(ctx, try rec.submit(ctx, &.{}, &.{}));
+    var half: [n * n * 4]f16 = undefined;
+    try img.readback(ctx, std.mem.sliceAsBytes(&half));
+
+    var ref: [n * n]u32 = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.nvv_render_reference(d.handle, &ref, n, n));
+
+    // Compare as 8-bit sRGB, straight alpha. ThorVG blends in sRGB space and we
+    // blend in linear light, so anti-aliased edges differ by design; interiors match.
+    var sum: f64 = 0;
+    var big: usize = 0;
+    for (0..n * n) |i| {
+        const ra: f32 = @floatFromInt(ref[i] >> 24);
+        if (ra == 0 and half[i * 4 + 3] == 0) continue;
+        for (0..3) |ch| {
+            const shift: u5 = @intCast(16 - 8 * ch);
+            const rv: f32 = if (ra > 0) @as(f32, @floatFromInt((ref[i] >> shift) & 0xff)) / ra * 255 else 0;
+            const a: f32 = @floatCast(half[i * 4 + 3]);
+            const lin: f32 = if (a > 0) @as(f32, @floatCast(half[i * 4 + ch])) / a else 0;
+            const ours = gpu.color.srgbEncode(lin) * 255;
+            const diff = @abs(rv - ours) * @min(1.0, ra / 255.0 + a);
+            sum += diff;
+            if (diff > 48) big += 1;
+        }
+    }
+    {
+        // Debug: both images side by side, as straight sRGB on black (PAM).
+        var out: [n * 2 * n * 4]u8 = undefined;
+        for (0..n) |y| for (0..n) |x| {
+            const i = y * n + x;
+            const ra: f32 = @floatFromInt(ref[i] >> 24);
+            const a: f32 = @floatCast(half[i * 4 + 3]);
+            for (0..3) |ch| {
+                const shift: u5 = @intCast(16 - 8 * ch);
+                out[(y * 2 * n + x) * 4 + ch] = @truncate((ref[i] >> shift) & 0xff);
+                const lin: f32 = if (a > 0) @as(f32, @floatCast(half[i * 4 + ch])) / a else 0;
+                out[(y * 2 * n + n + x) * 4 + ch] = @intFromFloat(@round(gpu.color.srgbEncode(lin) * a * 255));
+            }
+            out[(y * 2 * n + x) * 4 + 3] = @intFromFloat(ra);
+            out[(y * 2 * n + n + x) * 4 + 3] = @intFromFloat(@round(a * 255));
+        };
+        // NURNAMI_DUMP=out.pam: write reference | ours side by side, to look at.
+        if (std.c.getenv("NURNAMI_DUMP")) |path| {
+            const f = std.c.fopen(path, "wb");
+            var hdr: [96]u8 = undefined;
+            const h = std.fmt.bufPrint(&hdr, "P7\nWIDTH {d}\nHEIGHT {d}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", .{ 2 * n, n }) catch unreachable;
+            _ = std.c.fwrite(h.ptr, 1, h.len, f.?);
+            _ = std.c.fwrite(&out, 1, out.len, f.?);
+            _ = std.c.fclose(f.?);
+        }
+    }
+    const mean = sum / (n * n * 3);
+    std.debug.print("vector vs reference: mean |Δ| {d:.2}/255, {d} channel values off by > 48\n", .{ mean, big });
+    try std.testing.expect(mean < 1.0);
+    try std.testing.expectEqual(@as(usize, 0), big);
+}

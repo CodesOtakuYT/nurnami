@@ -1,0 +1,114 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_descriptor_heap : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "vector_common.glsl"
+// Per pixel: every shape in paint order (bbox-culled) — fill coverage as the exact
+// area each segment covers inside the pixel (signed, accumulated as winding;
+// non-zero or even-odd), stroke coverage from the distance to the segments; the
+// paint (solid / linear / radial gradient) composited "over" in registers.
+// Blending happens on sRGB-encoded values, as SVG/CSS/Lottie (and ThorVG) define
+// it; the result is converted once at the end. Output: linear, premultiplied.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(descriptor_heap) uniform writeonly image2D images[];
+
+// Antiderivative of g(u) = clamp(1 − u, 0, 1): the fraction of a pixel row lying
+// to the right of an edge at u (u = edge x − pixel left).
+float H(float u) { return u <= 0.0 ? u : (u < 1.0 ? u - 0.5 * u * u : 0.5); }
+
+// Signed area of pixel `px` (unit box) right of segment a→b: its winding
+// contribution — the y-extent inside the pixel times the average covered fraction.
+float area(vec2 a, vec2 b, vec2 px) {
+    float y0 = max(min(a.y, b.y), px.y), y1 = min(max(a.y, b.y), px.y + 1.0);
+    if (y1 <= y0) return 0.0;
+    float dir = b.y > a.y ? 1.0 : -1.0;
+    float inv = (b.x - a.x) / (b.y - a.y);
+    float xa = a.x + (y0 - a.y) * inv - px.x, xb = a.x + (y1 - a.y) * inv - px.x;
+    float lo = min(xa, xb), hi = max(xa, xb);
+    float avg = hi - lo < 1e-4 ? clamp(1.0 - 0.5 * (lo + hi), 0.0, 1.0) : (H(hi) - H(lo)) / (hi - lo);
+    return dir * (y1 - y0) * avg;
+}
+
+float distSeg(vec2 q, vec2 a, vec2 b) {
+    vec2 ab = b - a;
+    float t = clamp(dot(q - a, ab) / max(dot(ab, ab), 1e-12), 0.0, 1.0);
+    return length(q - (a + t * ab));
+}
+
+vec3 srgbDecode(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+
+float spreadT(float t, uint spread) {
+    if (spread == 1u) { float m = mod(t, 2.0); return m > 1.0 ? 2.0 - m : m; }
+    if (spread == 2u) return fract(t);
+    return clamp(t, 0.0, 1.0);
+}
+
+// Paint at shape-space point `q` (straight sRGB).
+vec4 paint(uint idx, vec2 q) {
+    Paint pt = p.paints.p[idx];
+    if (pt.kind == 1u) return pt.color;
+    // Shape space → gradient space (inverse of the gradient's affine).
+    float det = pt.m0.x * pt.m1.y - pt.m1.x * pt.m0.y;
+    float id = abs(det) > 1e-12 ? 1.0 / det : 0.0;
+    vec2 r = q - pt.m2;
+    vec2 g = vec2(pt.m1.y * r.x - pt.m1.x * r.y, -pt.m0.y * r.x + pt.m0.x * r.y) * id;
+    float t;
+    if (pt.kind == 2u) {
+        vec2 a = pt.g0.xy, d = pt.g0.zw - pt.g0.xy;
+        t = dot(g - a, d) / max(dot(d, d), 1e-12);
+    } else {
+        t = length(g - pt.g0.xy) / max(pt.g0.z, 1e-6);
+    }
+    t = spreadT(t, pt.spread);
+    if (pt.stop_count == 0u) return vec4(0);
+    Stop prev = p.stops.s[pt.stop_start];
+    if (t <= prev.offset) return prev.color;
+    for (uint k = 1; k < pt.stop_count; k++) {
+        Stop s = p.stops.s[pt.stop_start + k];
+        if (t <= s.offset) return mix(prev.color, s.color, (t - prev.offset) / max(s.offset - prev.offset, 1e-6));
+        prev = s;
+    }
+    return prev.color;
+}
+
+// Premultiplied "over" on sRGB-encoded values.
+vec4 over(vec4 dst, vec4 srgb_straight, float cov) {
+    float a = srgb_straight.a * cov;
+    vec4 src = vec4(srgb_straight.rgb * a, a);
+    return src + dst * (1.0 - src.a);
+}
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(id, p.size))) return;
+    vec2 px = vec2(id);
+    vec2 c = px + 0.5;
+    vec4 acc = vec4(0);
+    for (uint i = 0; i < p.n_shapes; i++) {
+        ShapeOut o = p.outs.s[i];
+        if (c.x < o.bbox.x || c.y < o.bbox.y || c.x > o.bbox.z || c.y > o.bbox.w) continue;
+        Shape s = p.shapes.s[i];
+        vec2 q = apply(o.inv0, o.inv1, o.inv2, c);
+        if (s.fill_paint != none) {
+            float w = 0.0;
+            for (uint k = 0; k < s.seg_count; k++) {
+                vec4 sg = p.segs.s[s.seg_start + k];
+                w += area(sg.xy, sg.zw, px);
+            }
+            float cov = s.fill_rule == 1u ? 1.0 - abs(1.0 - mod(abs(w), 2.0)) : min(abs(w), 1.0);
+            if (cov > 0.0) acc = over(acc, paint(s.fill_paint, q), cov * s.opacity);
+        }
+        if (s.stroke_paint != none && o.stroke_half > 0.0) {
+            float d = 1e30;
+            for (uint k = 0; k < s.stroke_segs; k++) {
+                vec4 sg = p.segs.s[s.seg_start + k];
+                d = min(d, distSeg(c, sg.xy, sg.zw));
+            }
+            float cov = clamp(o.stroke_half - d + 0.5, 0.0, 1.0);
+            if (cov > 0.0) acc = over(acc, paint(s.stroke_paint, q), cov * s.opacity);
+        }
+    }
+    // sRGB-encoded premultiplied → linear premultiplied (what the compositor expects).
+    vec3 lin = acc.a > 0.0 ? srgbDecode(acc.rgb / acc.a) * acc.a : vec3(0);
+    imageStore(images[p.target], ivec2(id), vec4(lin, acc.a));
+}

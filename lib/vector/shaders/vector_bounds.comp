@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "vector_common.glsl"
+// Per shape: pixel bounding box (convex hull of the control points, grown by the
+// stroke) and the inverse transform (pixels → shape space) paints are evaluated in.
+layout(local_size_x = 64) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n_shapes) return;
+    Shape s = p.shapes.s[i];
+    vec2 lo = vec2(1e30), hi = vec2(-1e30);
+    for (uint k = 0; k < s.pt_count; k++) {
+        vec2 q = toPixels(s, p.points.p[s.pt_start + k]);
+        lo = min(lo, q);
+        hi = max(hi, q);
+    }
+    // Pixel-space transform M = view · shape: columns.
+    vec2 c0 = s.m0 * p.view_scale, c1 = s.m1 * p.view_scale, c2 = s.m2 * p.view_scale + p.view_offset;
+    float det = c0.x * c1.y - c1.x * c0.y;
+    float half_w = 0.0;
+    if (s.stroke_paint != none) half_w = 0.5 * s.stroke_width * sqrt(abs(det));
+    // Miter joins can reach out further; grow by 2× the half width (+1 px AA).
+    float grow = 2.0 * half_w + 1.0;
+    ShapeOut o;
+    o.bbox = vec4(lo - grow, hi + grow);
+    float id = abs(det) > 1e-12 ? 1.0 / det : 0.0;
+    o.inv0 = vec2(c1.y, -c0.y) * id;
+    o.inv1 = vec2(-c1.x, c0.x) * id;
+    o.inv2 = -(o.inv0 * c2.x + o.inv1 * c2.y);
+    o.stroke_half = half_w;
+    p.outs.s[i] = o;
+}
